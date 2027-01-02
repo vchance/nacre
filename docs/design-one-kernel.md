@@ -63,7 +63,7 @@ root ── console
 | `root` | As today in `shell-net` | Keeps nothing of USB after the hand-over |
 | `usbroot` | The boot information; the controller's function (`CONTROL`) and BAR; the console capability that may send `KEYS` and nothing else, only where `usb-keyboard=` names a port (`KEYS` carries scan codes as a keyboard's: its holder types at whatever has the console, and can read nothing and write nothing else); the stick endpoint, all rights; the images `xhci`, `usbkbd`, `usbdisk`, `usbread`, `options` | Device control: it can claim nothing else. No console output, files, network, entropy or clock |
 | `xhci`, `usbkbd`, `usbdisk` | As today (`docs/design-usb.md` 3.2) | |
-| `usbread` | One block session on its `usbdisk`, with a badge that reads; `RECEIVE` on the stick endpoint; a signal that says it is alive | Any device, the console, files |
+| `usbread` | One block session on its `usbdisk`, with a badge that reads; `RECEIVE` on an endpoint of its own; a signal that says it is alive | Any device, the console, files |
 | `shell` | As today, and a capability to call the stick endpoint, in slot 4 (free today: `user/src/link.rs:201-209`) | What it runs gets none of it, as with files and the network |
 
 Root claims the controller itself, with `claim` as it is (`root/usb.rs:96`), and gives
@@ -121,7 +121,9 @@ meet an ordinary stick.
 
 ### 3.2 The interface
 
-Calls on the stick endpoint; one session, the shell's. The shell brings a buffer of 16
+Calls on the reader's endpoint; one session, the shell's. (Since `nacre-stick` version 5 each stick's reader has an endpoint of its own,
+which ends with it; the stick endpoint is the supervisor's, and gives the shell the way to the reader: `docs/plan-more-programs.md` 5.2.
+The table below says what `OPEN` answers; what `usbroot` answered there for a reader, it now answers to `TAKE`.) The shell brings a buffer of 16
 pages, **its own memory**, so that a `usbread` that dies takes nothing from under the
 shell. `usbread` touches it only through `user::guarded`.
 
@@ -142,7 +144,7 @@ shell. `usbread` touches it only through `user::guarded`.
   that is not can be listed and not copied.
 - Every call but `OPEN` carries the session number, which is new for each `usbread`. So a
   copy can never go on with **another** stick.
-- `usbroot` answers `OPEN` itself when no `usbread` runs: no stick, or it is still being
+- `usbroot` answers `TAKE` with why there is no reader when no `usbread` runs: no stick, or it is still being
   started.
 - **A volume that cannot be read** does not end `usbread`: it stays, and `OPEN` says
   why. Nothing is counted against the port.

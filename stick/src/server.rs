@@ -10,7 +10,7 @@ use nacre_fat::{Device, Error, Fault, File, Volume};
 
 use crate::{
     flag, op, split_path, Entry, Facts, Status, BUFFER, GRANTS, MAX_DEPTH, MAX_PATH, NO_NEXT, PAUSE_NS, PIECE, PROGRAM_NS,
-    PROGRAM_READS, REQUEST_NS, ROOTS, SHELL_TURN_NS, VERSION,
+    PROGRAM_READS, REQUEST_NS, ROOTS, SHELL_TURN_NS, VERSION, ATTACH_OLDEST,
 };
 
 /// The badge of the shell's capability.
@@ -450,7 +450,7 @@ impl<'a, D: Stepped, B: Buffer> Server<'a, D, B> {
             return Err(Status::Invalid);
         }
         if label == op::ATTACH {
-            if words[0] != VERSION {
+            if !(ATTACH_OLDEST..=VERSION).contains(&words[0]) {
                 return Err(Status::Invalid);
             }
             let buffer = brought.ok_or(Status::BadBuffer)?;

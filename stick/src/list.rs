@@ -1,5 +1,5 @@
-//! Which sticks are there (`docs/plan-more-programs.md` 5.2, `docs/design-volumes.md` 4.7): one read-only question on an endpoint of the USB
-//! supervisor's own, answered from the list it already keeps, whether or not a `usbread` is serving. It is the shell's alone; no program holds
+//! Which sticks are there (`docs/plan-more-programs.md` 5.2, `docs/design-volumes.md` 4.7): one read-only question on the stick endpoint, on
+//! which the USB supervisor alone receives, answered from the list it already keeps, whether or not a `usbread` is serving. It is the shell's alone; no program holds
 //! a capability to it. One call asks for one stick by its number, and the answer says how many there are, so that the shell asks at most
 //! [`MOST`] times, each for [`WAIT_NS`] at most. Everything is pure: the programs bring the system calls.
 //!
@@ -9,8 +9,8 @@
 //!
 //! The label of an answer is [`OK`] when there is a stick of that number, and [`NONE`] when there is not (the number is past the last).
 
-/// The question.
-pub const WHICH: u32 = 1;
+/// The question. Its number is apart from [`crate::op`]'s: it is asked on the same endpoint as they are.
+pub const WHICH: u32 = 16;
 /// The most sticks one answer counts.
 pub const MOST: usize = 8;
 /// How long the shell waits for an answer after the first: the supervisor waits for the next question a moment, so that they follow at once.

@@ -4,8 +4,11 @@
 //! put in has a new pair, and a new endpoint under `usbread`'s block session.
 //!
 //! The stick endpoint is one for the whole boot, so that the shell keeps its
-//! capability from one stick to the next. While no `usbread` runs the root task
-//! answers there itself, that there is no stick.
+//! capability from one stick to the next, and the USB supervisor alone receives
+//! on it (`docs/plan-more-programs.md` 5.2): it says which sticks are there, gives
+//! the way to the one that is served, and ejects. **Each `usbread` has an
+//! endpoint of its own**, which ends with it, and so does the file service of a
+//! Pearl stick: the shell is given a capability to it for the asking.
 //!
 //! `usbread` says between requests that it is alive, and once, at its start,
 //! if the volume cannot be read. One that says nothing for [`SILENT_NS`] is
@@ -24,7 +27,7 @@
 use nacre_stick::Status;
 #[cfg(feature = "stick-save")]
 use user::link::usb::SUPERVISOR_SAVE;
-use user::link::usb::{SUPERVISOR_LIST, SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
+use user::link::usb::{SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
 use user::rights::{ALL, GRANT, READ, RECEIVE, SEND, SIGNAL, WRITE};
 use user::spawn::{Give, DEEP_STACK_PAGES};
 use user::{
@@ -33,7 +36,7 @@ use user::{
 };
 
 use super::disk::{Clients, Running};
-use super::Boot;
+use super::{Boot, Served};
 use super::super::{give, start_on_kept};
 
 /// What a supervised driver's capabilities are made for: one client.
@@ -70,9 +73,7 @@ const _: () = assert!(SILENT_NS <= nacre_stick::SAVE_SILENT_NS);
 /// one look.
 const LOOK_NS: u64 = 500_000_000;
 const LOOKS: usize = 8;
-/// How often the list endpoint is looked at while nothing else wakes the supervisor.
-const LIST_LOOK_NS: u64 = 500_000_000;
-/// How long the next question of the shell is waited for after an answer that was not the last: it asks at once.
+/// How long the next question of the shell's list is waited for after an answer that was not the last: it asks at once.
 const LIST_FOLLOW_NS: u64 = 60_000_000;
 /// The rules by which `xhci` turns off a port that lists its stick too often,
 /// and resets no stick for now that it has reset often.
@@ -108,11 +109,20 @@ pub(super) struct Saver {
     heard: u64,
     /// When it is ended, whatever it says.
     until: u64,
+    /// For a `usbread`: the capability to call its endpoint, from which what the shell is given comes. `NO_SLOT`: none.
+    calls: u64,
+    /// The `usbread` has said that its stick is not a Pearl one, and answers for itself from now on.
+    classified: bool,
 }
 
 impl Saver {
     pub(super) fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// What the shell may be given a way to, once it is known what it reads.
+    pub(super) fn calls(&self) -> Option<u64> {
+        (self.classified && self.calls != u64::from(NO_SLOT)).then_some(self.calls)
     }
 
     /// Takes what came on the drivers' notification of life: whether it has
@@ -142,6 +152,11 @@ impl Saver {
         destroy(self.budget).map_err(|_| "could not destroy the budget of the stick's reader")?;
         for slot in [self.domain, self.budget] {
             delete(slot).map_err(|_| "could not delete")?;
+        }
+        if self.calls != u64::from(NO_SLOT) {
+            // With it go the shell's copy and what the shell made for programs: the endpoint ends with its reader.
+            let _ = user::revoke(self.calls);
+            delete(self.calls).map_err(|_| "could not delete")?;
         }
         Ok(())
     }
@@ -261,9 +276,19 @@ impl Reports {
             return Ok(false);
         };
         running.place_page = page;
+        // This reader's own endpoint: `usbread` receives on it, and the shell is given a capability to call it for the asking.
+        let endpoint = create_endpoint(BUDGET).ok();
+        let calls = endpoint.and_then(|made| derive(made, SEND | GRANT, 0).ok());
+        let (Some(endpoint), Some(calls)) = (endpoint, calls) else {
+            for held in [Some(disk), endpoint].into_iter().flatten() {
+                let _ = delete(held);
+            }
+            println!("root: usb: port {}: no endpoint for the stick's reader: this stick is not served now", user::link::usb::At(running.place));
+            return Ok(false);
+        };
         let gives: &[Give] = &[
             give(disk, 0, SEND | GRANT, 0),
-            give(SUPERVISOR_STICK, 1, RECEIVE, 0),
+            give(endpoint, 1, RECEIVE, 0),
             give(alive, 2, SIGNAL, BIT_ALIVE),
             give(note, 3, SIGNAL, BIT_UNREADABLE),
             give(note, user::stick::wiring::PEARL, SIGNAL, BIT_PEARL),
@@ -284,12 +309,14 @@ impl Reports {
             argument | closed[0].max(closed[1]).div_ceil(1_000_000_000) << 32
         };
         let started = start_on_kept(boot, "usbread", argument, gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
-        // `usbread` has the only one now.
+        // `usbread` has the only one now, and nothing but it receives on its endpoint.
         delete(disk).map_err(|_| "could not delete")?;
+        delete(endpoint).map_err(|_| "could not delete")?;
         let Some((domain, budget)) = started else {
+            delete(calls).map_err(|_| "could not delete")?;
             return Ok(false);
         };
-        watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: NEVER }, note, bit)
+        watched(running, Saver { name: "usbread", domain, budget, heard: clock(), until: clock().saturating_add(SILENT_NS), calls, classified: false }, note, bit)
     }
 
     /// `usbread` said that the stick holds one Pearl partition, and where (`nacre_stick::pearl`). The page is
@@ -321,6 +348,10 @@ impl Reports {
         };
         running.place_page = none;
         if words[0] == nacre_stick::pearl::NOT_PEARL {
+            // From now on the shell may be given the way to this reader.
+            if let Some(reader) = &mut running.saver {
+                (reader.classified, reader.until) = (true, NEVER);
+            }
             // A FAT stick (or one that is refused by `usbread` itself): what only a Pearl partition needs is given up, so that
             // an ordinary stick holds no more places than before once it is classified. While `usbread` starts and reads the peak is as
             // before this step (they are made with the driver: its clients endpoint is deleted when it has started, and only it derives badges).
@@ -404,7 +435,7 @@ impl Reports {
         let Some((domain, budget, grants)) = started else {
             return Ok(refused(running, Status::PearlNoService));
         };
-        let service = Saver { name: "files", domain, budget, heard: clock(), until: NEVER };
+        let service = Saver { name: "files", domain, budget, heard: clock(), until: NEVER, calls: u64::from(NO_SLOT), classified: false };
         if !watched(running, service, note, bit)? {
             let _ = user::revoke(grants);
             delete(grants).map_err(|_| "could not delete")?;
@@ -458,29 +489,6 @@ impl Reports {
                 let _ = delete(grants);
                 None
             }
-        }
-    }
-
-    /// Answers the calls that are waiting, while a Pearl partition is not served: each is told why (`why`), and
-    /// every one that is not an `OPEN` is of a session that is not there.
-    #[inline(never)]
-    pub(super) fn answer_refused(&mut self, why: Status) {
-        for _ in 0..LOOKS {
-            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
-                break;
-            };
-            if got.message.slots[0] != NO_SLOT {
-                let _ = delete(u64::from(got.message.slots[0]));
-            }
-            if !got.message.called() {
-                continue;
-            }
-            if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                self.answer_eject(false, got.message.words[0] != 0);
-                continue;
-            }
-            let status = if got.badge == 0 && got.message.label == nacre_stick::op::OPEN { why } else { Status::NoSession };
-            let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
         }
     }
 
@@ -576,43 +584,6 @@ impl Reports {
         end
     }
 
-    /// Answers the calls that are waiting, while a Pearl volume is served: the shell's `OPEN` is given a
-    /// grant on the file service (badged for the shell, derived from `grants`, which is revoked with the
-    /// stick), every other call is of a session that is not there.
-    #[inline(never)]
-    pub(super) fn answer_pearl(&mut self, grants: u64) {
-        for _ in 0..LOOKS {
-            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, clock()) else {
-                break;
-            };
-            if got.message.slots[0] != NO_SLOT {
-                let _ = delete(u64::from(got.message.slots[0]));
-            }
-            if !got.message.called() {
-                continue;
-            }
-            if got.badge == 0 && got.message.label == nacre_stick::op::EJECT {
-                self.answer_eject(true, got.message.words[0] != 0);
-                continue;
-            }
-            let opens = got.badge == 0 && got.message.label == nacre_stick::op::OPEN;
-            let grant = if opens { derive(grants, SEND | GRANT, super::super::SHELL_GRANT).ok() } else { None };
-            let mut message = match grant {
-                Some(_) => Message::new(Status::Pearl as u32, [0; 4]),
-                None if opens => Message::new(Status::NoStick as u32, [0; 4]),
-                None => Message::new(Status::NoSession as u32, [0; 4]),
-            };
-            if let Some(slot) = grant {
-                message = message.with_capabilities(&[slot as u16], true);
-            }
-            if reply(self.answer, &message).is_err() {
-                if let Some(slot) = grant {
-                    let _ = delete(slot);
-                }
-            }
-        }
-    }
-
     /// Starts the `usbput` of the save there is, on a disk that may be written.
     #[cfg(feature = "stick-save")]
     #[inline(never)]
@@ -642,7 +613,7 @@ impl Reports {
             return Ok(false);
         };
         let until = clock().saturating_add(PUT_NS);
-        watched(running, Saver { name: "usbput", domain, budget, heard: clock(), until }, note, bit)
+        watched(running, Saver { name: "usbput", domain, budget, heard: clock(), until, calls: u64::from(NO_SLOT), classified: false }, note, bit)
     }
 
     /// The clients of the next driver.
@@ -654,12 +625,6 @@ impl Reports {
     /// The reply object, which also answers the network's supervisor.
     pub(super) fn answer(&self) -> u64 {
         self.answer
-    }
-
-    /// Answers the calls that are waiting, while no `usbread` runs: every one,
-    /// so that a call that was queued for one that ended ends too.
-    pub(super) fn refuse(&mut self) {
-        self.refuse_on(SUPERVISOR_STICK);
     }
 
     /// The shell may call for a `usbput` from now on, whether one comes or not.
@@ -678,48 +643,35 @@ impl Reports {
         if clock() >= self.hear {
             return NEVER;
         }
-        self.refuse_on(SUPERVISOR_SAVE);
-        clock().saturating_add(LOOK_NS)
-    }
-
-    fn refuse_on(&mut self, endpoint: u64) {
         for _ in 0..LOOKS {
-            // One capability is taken, the shell's buffer, or an `OPEN` would
+            // One capability is taken, the shell's buffer, or a `BEGIN` would
             // be refused at the sender.
-            let Ok(got) = receive(endpoint, self.answer, 1, clock()) else {
+            let Ok(got) = receive(SUPERVISOR_SAVE, self.answer, 1, clock()) else {
                 break;
             };
             if got.message.slots[0] != NO_SLOT {
                 let _ = delete(u64::from(got.message.slots[0]));
             }
-            if got.message.called() && got.badge == 0 && got.message.label == nacre_stick::op::EJECT && endpoint == SUPERVISOR_STICK {
-                self.answer_eject(false, got.message.words[0] != 0);
-                continue;
-            }
             if got.message.called() {
-                let status = Status::NoStick;
-                // The shell asks again. No program has a grant during a save.
-                #[cfg(feature = "stick-save")]
-                let status = if got.badge == 0 && self.switch.switching() { Status::Switching } else { status };
+                let status = self.none(got.badge == 0);
                 // A caller that has ended is not there to hear it.
                 let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
             }
         }
+        clock().saturating_add(LOOK_NS)
     }
 
-    /// Answers the calls on the list endpoint (`nacre_stick::list`): which sticks are there, from `sticks`, the shell's question and nobody's
-    /// else. It holds nothing, asks nothing of any device and changes nothing; at most [`LOOKS`] calls a time, and a call that is not the one
-    /// question with badge 0 is answered that there is none.
-    pub(super) fn answer_list(&mut self, sticks: &[nacre_stick::list::Listed], more: bool) {
-        use nacre_stick::list;
-        if !super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        // The first question is taken if it is there; after an answer that is not the last the next is waited for a moment, for the shell asks at
-        // once, and a pass that found it gone would answer it only a pass later.
+    /// Answers the calls on the stick endpoint (`nacre_stick`): which sticks are there, from `sticks` (`nacre_stick::list`), the way to the one
+    /// that is served, and an eject. They are the shell's, with badge 0. It asks nothing of any device; at most [`LOOKS`] calls a time. While
+    /// the reader has not said what it holds (`Served::Later`) the list is answered and everything else is told to ask again.
+    #[inline(never)]
+    pub(super) fn answer_stick(&mut self, served: Served, sticks: &[nacre_stick::list::Listed], more: bool) {
+        use nacre_stick::{list, op};
+        // The first call is taken if it is there; after an answer of the list that is not the last the next is waited for a moment, for the shell
+        // asks at once, and a pass that found it gone would answer it only a pass later.
         let mut next = clock();
         for _ in 0..LOOKS {
-            let Ok(got) = receive(SUPERVISOR_LIST, self.answer, 1, next) else {
+            let Ok(got) = receive(SUPERVISOR_STICK, self.answer, 1, next) else {
                 break;
             };
             next = clock();
@@ -729,29 +681,74 @@ impl Reports {
             if !got.message.called() {
                 continue;
             }
-            let asked = if got.badge == 0 && got.message.label == list::WHICH { usize::try_from(got.message.words[0]).ok() } else { None };
-            let answer = match asked.and_then(|at| sticks.get(at).map(|one| (at, one))) {
-                Some((at, one)) => {
-                    if at + 1 < sticks.len().min(list::MOST) {
-                        next = clock().saturating_add(LIST_FOLLOW_NS);
-                    }
-                    Message::new(list::OK, list::encode(sticks.len().min(list::MOST), at, one, more))
+            let shell = got.badge == 0;
+            match got.message.label {
+                list::WHICH if shell => {
+                    let asked = usize::try_from(got.message.words[0]).ok();
+                    let answer = match asked.and_then(|at| sticks.get(at).map(|one| (at, one))) {
+                        Some((at, one)) => {
+                            if at + 1 < sticks.len().min(list::MOST) {
+                                next = clock().saturating_add(LIST_FOLLOW_NS);
+                            }
+                            Message::new(list::OK, list::encode(sticks.len().min(list::MOST), at, one, more))
+                        }
+                        None => Message::new(list::NONE, [0; 4]),
+                    };
+                    // A caller that has ended is not there to hear it.
+                    let _ = reply(self.answer, &answer);
                 }
-                None => Message::new(list::NONE, [0; 4]),
-            };
-            // A caller that has ended is not there to hear it.
-            let _ = reply(self.answer, &answer);
+                _ if matches!(served, Served::Later) => {
+                    let _ = reply(self.answer, &Message::new(Status::Later as u32, [0; 4]));
+                }
+                op::EJECT if shell => self.answer_eject(matches!(served, Served::Pearl(_)), got.message.words[0] != 0),
+                // The one stick that is served is number 0.
+                op::TAKE if shell && got.message.words[0] == 0 => self.answer_take(served),
+                _ => {
+                    let status = match served {
+                        Served::Pearl(_) | Served::Refused(_) => Status::NoSession,
+                        _ => self.none(shell),
+                    };
+                    let _ = reply(self.answer, &Message::new(status as u32, [0; 4]));
+                }
+            }
         }
     }
 
-    /// When the list endpoint is looked at again: it is asked rarely, and by one program.
-    pub(super) fn list_wake(&self) -> u64 {
-        if super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) { clock().saturating_add(LIST_LOOK_NS) } else { NEVER }
+    /// What is said where there is no stick to be had: one that is being switched is asked for again. No program has a grant during a save.
+    fn none(&self, shell: bool) -> Status {
+        #[cfg(feature = "stick-save")]
+        if shell && self.switch.switching() {
+            return Status::Switching;
+        }
+        let _ = shell;
+        Status::NoStick
     }
 
-    /// When the root task has to look again. `reader`: whether one runs.
-    pub(super) fn wake(&self, reader: bool) -> u64 {
-        if reader { NEVER } else { clock().saturating_add(LOOK_NS) }
+    /// The answer to `TAKE`: with a capability to call the reader of the stick, or the grant on a Pearl volume's file service (badged for the
+    /// shell, derived from what is revoked with the stick); or why there is neither.
+    #[inline(never)]
+    fn answer_take(&mut self, served: Served) {
+        let (status, made) = match served {
+            Served::Reader(calls) => (Status::Ok, derive(calls, SEND | GRANT, 0).ok()),
+            Served::Pearl(grants) => (Status::Pearl, derive(grants, SEND | GRANT, super::super::SHELL_GRANT).ok()),
+            Served::Refused(why) => (why, None),
+            Served::None | Served::Later => (self.none(true), None),
+        };
+        let status = if made.is_none() && matches!(served, Served::Reader(_) | Served::Pearl(_)) { Status::NoStick } else { status };
+        let mut message = Message::new(status as u32, [0; 4]);
+        if let Some(slot) = made {
+            message = message.with_capabilities(&[slot as u16], true);
+        }
+        if reply(self.answer, &message).is_err()
+            && let Some(slot) = made
+        {
+            let _ = delete(slot);
+        }
+    }
+
+    /// When the root task has to look again: the shell asks at any time, whether a reader runs or not.
+    pub(super) fn wake(&self, _reader: bool) -> u64 {
+        clock().saturating_add(LOOK_NS)
     }
 
     pub(super) fn tick(&mut self, _xhci: u64, _driver: Option<u64>, _reader: Option<u64>) {}
