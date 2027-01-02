@@ -171,9 +171,9 @@ def self_test():
     # A name that only holds one of these is another file.
     assert on("docs/tls/x.md", "docs/ring/x.md", "kernel/src/arch/aarch64/user.rs") == set()
     assert on(".github/workflows/ci.yml") == on("scripts/ci-parts.py") == set()
-    assert {p for p, on_ in needed(None).items() if on_ is True} == every
+    assert {p for p, on_ in needed(None).items() if on_ is True} == every | {"fuzz"}
     # The daily run has everything.
-    assert {p for p, on_ in needed(None, daily=True).items() if on_ is True} == every | {"daily"}
+    assert {p for p, on_ in needed(None, daily=True).items() if on_ is True} == every | {"fuzz", "daily"}
     assert set(needed(None, daily=True)["host"]) == set(needed(None)["host"]) == {"core", "rest", *HOST}
     assert needed(None, daily=True)["kernels"] == RELEASE + DEBUG
     # Every pattern still names a file that exists, so that a moved one is noticed.
