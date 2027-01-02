@@ -983,12 +983,17 @@ fn a_map_of_a_devices_registers_stops_when_their_destroy_begins() {
     w.rig.scheduler.global().map_step = 1;
     w.rig.paused = true;
     assert_eq!(w.rig.call(x, call::MAP, [held, AT, 0, 0]), Outcome::Blocked);
-    assert!(w.rig.can_read(x, AT as usize));
+    let d = w.rig.domain(x);
+    let mapped = |w: &World| {
+        let all = w.rig.scheduler.progress(d);
+        all.into_iter().find(|m| m.0 as u64 == AT).map(|m| m.1)
+    };
+    assert_eq!(mapped(&w), Some(1));
     let (p, slot) = (w.p, w.sub);
     assert_eq!(w.rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Blocked);
     assert!(w.rig.exists(object), "the steps have not come to it");
     assert_eq!(w.rig.step(x), failed(status::GONE));
-    assert!(!w.rig.can_read(x, AT as usize));
+    assert_eq!(mapped(&w), None);
     w.rig.check();
 }
 
