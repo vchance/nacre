@@ -7239,7 +7239,7 @@ def run_driver_giveup(machine, name, log, timeout):
         "nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing",
         "all programs done, kernel still running",
     ) if line not in text]
-    # This boot expects one `WRONG` of the client, and only that one.
+    # This boot expects a `WRONG` of the client, and not the one about its stack.
     deep = re.search(r"^files: WRONG, .* of the client's stack used.*$", text, re.MULTILINE)
     if deep:
         problems.append(f"saw '{deep.group(0)}'")
