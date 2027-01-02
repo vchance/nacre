@@ -1551,14 +1551,15 @@ impl State {
                     self.streams.drop_lent();
                     self.reap();
                 }
-                // A program that changes how lines are read, or has ended,
-                // leaves no half-typed line that would hold a question back:
-                // the keys a raw program read were not one.
-                if matches!(decoded, Ok(Request::Mode(_) | Request::Reset)) {
+                let waits = self.protocol(&protocol, cap, from);
+                // The keys a raw program read were no line: once the mode is
+                // changed or the program has ended, and the editor holds
+                // nothing, no line holds a question back. One typed ahead in
+                // line mode stays.
+                if matches!(decoded, Ok(Request::Mode(_) | Request::Reset)) && !self.console.is_editing() {
                     self.question.line_over();
                     self.ask_tick();
                 }
-                let waits = self.protocol(&protocol, cap, from);
                 if waits {
                     self.reader_lent = badge != 0;
                 }

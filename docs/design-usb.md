@@ -433,7 +433,7 @@ above for these two kinds; never for sticks or network adapters). In a kernel wi
   that is a keyboard already in use and also a mouse can answer for its own mouse: it is trusted to type). The
   question is shown, and answered, on the text face only, and not before a line that is being typed on the text has
   ended (one left half typed before going to the windows too): Enter, Ctrl-C, Ctrl-D and Ctrl-U end it, and so does
-  the end of a program. For a keyboard it says that it can type anything the
+  a program's end, if no line is begun. For a keyboard it says that it can type anything the
   person can. One USB keyboard and one USB mouse are served at a time, so a yes puts the new one in place of the
   one served.
 - One question at a time; a port that was said no to is not asked about again until the next start; at most four

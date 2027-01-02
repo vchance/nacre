@@ -114,7 +114,7 @@ impl Question {
         }
     }
 
-    /// The line there was is gone: how lines are read has changed.
+    /// The editor holds no line any more, whatever was typed for it.
     pub fn line_over(&mut self) {
         self.begun = 0;
     }
