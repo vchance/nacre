@@ -656,16 +656,17 @@ before format version 3 has another label, and is); writes
 zeros in commands of at most the controller's largest transfer through
 `Controller::write` (every command is the gate's to judge); sends Flush; reads
 the whole window back and checks every byte is zero; prints `nvz: complete`;
-and shuts the drive down (S3). Nothing is kept on the drive or the stick, so
-running it again over a zero window does the same. The two builds never share an
+and shuts the drive down (S3). Nothing is kept of a run that was cut, so the next
+start does all of it again, over a zero window too; after one that ended it finds
+the new volume (below) and stops. The two builds never share an
 image: `laptop-stick.py` refuses either's kernel if it holds the other's driver
 line (`driver build: write ...` against `driver build: zero (...)`), and the
 kernel does not compile with both features. Tests: the `zero` unit tests
 against the fake controller (chunking covers the window exactly, order of
 write, flush and read-back, a nonzero read-back, a window the gate does not
-name, no gate); the matrix's `x86-nvme-zero` (window zero afterwards, every
-byte outside it unchanged, again over zero, a label at either end, tables one
-block off).
+name, no gate); the matrix's `x86-nvme-zero` (an empty volume and zeros
+afterwards, every byte outside the window unchanged, started again, a label at
+either end, tables one block off).
 
 **B2 since 2027-01-02: it asks, and makes the volume.** Until then the stick
 zeroed the window as soon as it was started, and a second stick made the volume.

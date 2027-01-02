@@ -6564,6 +6564,15 @@ def run_clear_stick(machine, name, log, timeout):
               ("nvz: the partition table does not say this is the window: more than one partition has the Nacre type", CLEAR_SAFE),
               lambda b: b.until(r"nvz: end$"))
 
+    # A window that is zero already, as a cut after the last block was zeroed leaves it: it asks all the same, and makes the volume.
+    make_disk(disk, layout)
+    text, found = clear_boot(command, log, timeout, clear_all)
+    texts.append(f"===== a window of zeros =====\n{text}")
+    found += expect_lines(text, clear_lines(layout, "zeros at both ends: no volume", "32.0 MiB")) + cleared_volume(disk, layout)
+    if content_digest(disk, window_of(layout)) != outside:
+        found.append("THE DISK CHANGED outside the window")
+    problems.extend(f"a window of zeros: {p}" for p in found)
+
     def cut(after, since):
         """Types the line and has the power go once the drive has completed `after` writes and flushes more than when `since` was said."""
         def script(b):

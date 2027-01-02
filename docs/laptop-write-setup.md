@@ -346,23 +346,24 @@ format: **everything in the two is erased by these steps**, and nothing copies i
 ### A. Clear the laptop's partition
 
 1. Windows: shut it down fully, `shutdown /s /t 0`. Not sleep, not restart. Put the charger in.
-2. On the Mac: take every `EFI` folder off the stick `NACRE` (keep its `EFI/BOOT/NACRE.CFG` aside, on the Mac), copy the folder `EFI` of `nvmezero-<rev>/` on
-   it, eject it.
+2. On the Mac: keep the stick's `EFI/BOOT/NACRE.CFG` aside, take its `EFI` folder off, copy the folder `EFI` of `nvmezero-<rev>/` on it, and put `NACRE.CFG`
+   back into `EFI/BOOT/`, unchanged: a line in it may be one that the drive or the ports need. Eject the stick.
 3. Stick into the laptop, in a port that is not Thunderbolt; power on; F12; choose the stick.
 4. The screen ends with a question. **Compare before you type:**
    - `the drive:` is the laptop's own drive, its model and size (not a stick, not another drive);
    - `the partition:` is `the Nacre partition, 20.0 GiB`;
    - `it holds:` is `a Nacre volume of an earlier format, ...`.
 
-   If one of them is different, type nothing and switch the laptop off: nothing was written.
+   If one of them is different, type nothing and switch the laptop off: nothing was written. (Only when this stick was already told to erase and the power went:
+   `it holds:` may then also be `zeros at both ends: no volume`, `data that is no Nacre volume ...` or `a Nacre volume whose making was cut short ...`. That is right.)
 5. Type the line it shows, exactly, `20.0 GiB ERASE`, and Enter. It says `erasing: leave the computer on`, then `zeroed` and `verified` in ten steps
    each, some minutes.
 6. Wait for these three: `a new, empty Nacre volume of format version 3 was made and opened`, `nvz: complete`, `safe to power off`. Then hold the power button.
 
 **Stop, and send a photograph, if** it says `STOPPED`, `nothing was written`, or ends without `nvz: complete`. Two of these are harmless: `that is not the
 line` (type it again, three times in all), and, when the stick is started once more after it was finished, `the window holds a formatted pool` (the work is
-done; go on with B). If the power went or the laptop was switched off in the middle, start the same stick again and answer the question again. Do not start the
-everyday version before `nvz: complete` was seen once.
+done; go on with B). If the power went or the laptop was switched off in the middle, start the same stick again and answer the question again. Go on with B only
+after `nvz: complete`, or after `the window holds a formatted pool` on a start that came after you had typed the line.
 
 ### B. The first start of the everyday version
 
@@ -431,7 +432,8 @@ Then on the laptop, with the everyday version running (its own stick may be pull
 
 The boots do all of A and B, and the Pearl stick of C, on QEMU with a drive laid out as the laptop's (`x86-everyday-laptop`, `x86-clear-stick`,
 `x86-nvme-zero`). They do not show: the laptop's own drive taking 20 GiB of writes at once, and how long that takes; a drive whose cache loses what it said
-was flushed; the question on the laptop's own screen; the Pearl stick's making on a real stick with the erasing of step 5 before it. **No report compares the drive before and after**
+was flushed; the question on the laptop's own screen, or its end after ten minutes; a drive of 4096-byte blocks; either stick with the laptop's own `NACRE.CFG`
+(the boots have none); the Pearl stick's making on a real stick with the erasing of step 5 before it. **No report compares the drive before and after**
 unless the owner wants one: it is one start of the report stick before A and one after B, before Windows starts (section 7), and it is the only way to see
 on the real drive that nothing else changed.
 
