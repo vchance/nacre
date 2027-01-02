@@ -146,6 +146,32 @@ fn destroying_the_budget_that_paid_for_a_context_gives_its_core_back() {
     rig.check();
 }
 
+/// More is derived from a context than one hold of a `DELETE` hands up, and the
+/// thread that deletes it is stopped after the first: the core and the share
+/// are free of it with the last of the others, though the slot is still taken.
+#[test]
+fn a_context_goes_with_its_last_usable_capability_though_a_delete_is_never_finished() {
+    let (mut rig, p, _) = one();
+    let d = rig.domain(p);
+    let sc = context(&mut rig, p);
+    assert_eq!(set(&mut rig, p, sc, 1, 4 * MS, 16 * MS), OK);
+    let (cap, _) = thread(&mut rig, p, NO_SLOT);
+    rig.ok(p, call::CONTEXT_BIND, [sc, cap, 0, 0]);
+    let others = rig.derive_many(p, sc, rights::ALL);
+    let deleter = rig.second_thread(p);
+    rig.delete_and_stop(p, deleter, sc, |_| {});
+    assert_eq!(rig.scheduler.load_of(1), load(&[(4 * MS, 16 * MS)]), "others hold it");
+    for (q, slots) in others {
+        for slot in slots {
+            rig.ok(q, call::DELETE, [slot, 0, 0, 0]);
+        }
+    }
+    assert_eq!(rig.scheduler.load_of(1), CoreLoad::EMPTY);
+    assert_eq!(share(&rig, d), (2 * WHOLE as u32, 0, 0));
+    rig.ok(p, call::DELETE, [sc, 0, 0, 0]);
+    rig.check();
+}
+
 #[test]
 fn a_share_is_split_off_the_giver_spent_at_set_and_returned() {
     let (mut rig, p, _) = one();

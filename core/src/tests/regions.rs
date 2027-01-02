@@ -551,6 +551,42 @@ fn paged(c: &mut Client, endpoint: u64, _: usize) {
     attached(c, endpoint, crate::scheduler::HANDLER_BATCH as u64 + 4);
 }
 
+/// The first hold of a `DELETE` lets go of a region's source, memory that
+/// nobody else holds and that takes steps to free, and children are left to
+/// hand up: the call answers only when the pages are free.
+#[test]
+fn a_delete_in_steps_answers_when_the_source_of_its_region_is_free() {
+    let mut c = Client::new();
+    let source = c.rig.ok(c.p, call::ALLOCATE, [B, 600, 0, 0])[1];
+    let object = c.rig.object_in(c.p, source).unwrap();
+    let args = [c.region, source, abi::NO_SLOT, EP, 0, 0, 0, 0];
+    assert_eq!(c.rig.call8(c.p, call::REGION_ATTACH, args), Outcome::Reply(OK));
+    c.delete(source);
+    assert!(c.rig.exists(object), "the region keeps it");
+    let other = c.rig.budget(300);
+    let q = c.rig.spawn(&[], other);
+    let (mine, theirs) = (c.rig.domain(c.p), c.rig.domain(q));
+    c.rig.scheduler.global().drop_step = (16, 4);
+    for _ in 0..10 {
+        c.rig.scheduler.give(mine, c.region, theirs, rights::READ);
+    }
+    c.rig.paused = true;
+    assert_eq!(c.rig.call(c.p, call::DELETE, [c.region, 0, 0, 0]), Outcome::Blocked);
+    assert!(!c.rig.exists(object), "gone in the first hold");
+    assert_ne!(c.rig.scheduler.freeing_frames(Some(c.budget)), 0);
+    c.rig.check();
+    let mut outcome = Outcome::Blocked;
+    for _ in 0..1000 {
+        if outcome != Outcome::Blocked {
+            break;
+        }
+        outcome = c.rig.step(c.p);
+        c.rig.check();
+    }
+    assert_eq!(outcome, Outcome::Reply(OK));
+    assert_eq!(c.rig.scheduler.freeing_frames(Some(c.budget)), 0, "all free when it answers");
+}
+
 #[test]
 fn a_sender_is_told_though_a_delete_that_hands_up_is_never_finished() {
     stopped_in_a_delete(derived, false);
