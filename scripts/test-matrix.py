@@ -14475,6 +14475,11 @@ def wasm4_machine():
                 note="`run FILE` of a compiled WebAssembly component: told by content, the runner started with the file handed over")
 
 
+# The fewest pages the shell of the smallest pool (16 MiB) may have free before it has run anything: a little under what it had
+# when this was written. 46 pages lost unnoticed were enough to refuse a program of 12 MiB.
+SHELL_FREE_PAGES_LEAST = 3400
+
+
 def run_wasm4(machine, name, log, timeout):
     """One boot of `full` with `/bin/wasm-run`, a component and files that are not one, on the pool."""
     folder = os.environ.get("W1_DIR")
@@ -14513,7 +14518,9 @@ def run_wasm4(machine, name, log, timeout):
     posix_pool(disk, files)
     run = "run --mem 11M"
     script = [
-        (["nacre shell; type help", "> "], f"{run} /bin/cli.cwasm hello world\r"),
+        # Before anything has run: what the shell of 16 MiB has free by itself (`SHELL_FREE_PAGES_LEAST`).
+        (["nacre shell; type help", "> "], "stats\r"),
+        (["memory for programs: ", "pages free)", "> "], f"{run} /bin/cli.cwasm hello world\r"),
         # The component's name is the one in the lines; the first argument is the path as typed.
         (["cli: 3 arguments", "cli: argument 0: [/bin/cli.cwasm]", "cli: argument 1: [hello]", "cli: done", "cli.cwasm exited with code 0", "> "],
          f"{run} /bin/tool exit 3\r"),
@@ -14530,7 +14537,9 @@ def run_wasm4(machine, name, log, timeout):
         # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
         (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
         # Said, and less than that: refused.
-        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        # 11M and not 12M: at 12M (3072 pages) the shell of 16 MiB had 3076 of its 4096 pages free (2027-01-02), and how many a start
+        # finds moves by some with where things are mapped. `SHELL_FREE_PAGES_LEAST` watches the shell's own size.
+        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"{run} --read /in --write /out /bin/cli.cwasm fs\r"),
         (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
@@ -14580,6 +14589,10 @@ def run_wasm4(machine, name, log, timeout):
     # Said once, for the one run that came after the runner was replaced (and not again at the next, the runner being the same).
     if text.count("is not the runner that was started before in this boot") != 1:
         problems.append("the notice of another runner was not said exactly once")
+    free = re.search(r"\((\d+) pages free\)", text)
+    if not free or int(free[1]) < SHELL_FREE_PAGES_LEAST:
+        problems.append(f"the shell grew: {free and free[1]} pages of the smallest pool (4096) are free at its first prompt, "
+                        f"wanted {SHELL_FREE_PAGES_LEAST} or more; what it holds leaves that much less for programs on a small computer")
     problems += host_check(disk)
     os.remove(disk)
     return text, problems
@@ -14610,7 +14623,11 @@ def run_policy_wasm(machine, name, log, timeout):
             other = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
-    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": WASM_POLICY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+    # 11 MiB and not the 12 of `WASM_POLICY`: at 12 MiB (3072 pages) the shell of 16 MiB had 3076 of its 4096 pages free
+    # (2027-01-02), and how many a start finds moves by some with where things are mapped. `x86-full-wasm4` watches the shell's size.
+    policy = WASM_POLICY.replace(b'"12MiB"', b'"11MiB"')
+    assert policy != WASM_POLICY
+    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": policy, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
             "bin/other": other, "bin/keep": runner}
     start = ["nacre shell; type help", "> "]
     rights = "cli.cwasm runs with its policy: read /in, read /in/sub"
