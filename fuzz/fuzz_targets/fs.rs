@@ -45,15 +45,19 @@ fn base(two: bool) -> &'static Base {
             retention: Retention::DEFAULT,
             stamp: Stamp { boot: [1; 16], monotonic: 1, wall: Some(1) },
         };
-        let mut fs = Fs::format(MemDevice::new(512), options).unwrap();
+        let mut fs = Fs::format(MemDevice::new(if two { 300 } else { 512 }), options).unwrap();
         let root = fs.root();
         for round in 0..4u8 {
             if two && round == 1 {
-                // What is written from here on lies on both.
                 fs.set_smallest_part(256);
                 fs.join(MemDevice::new(400), [7; 16]).unwrap();
             }
             let mut t = fs.begin();
+            if two && round > 0 {
+                // So much that it lies on both.
+                let f = fs.create_file(&mut t, &root, &format!("more{round}")).unwrap();
+                fs.write(&mut t, &f, 0, &bytes(round, 200_000)).unwrap();
+            }
             if round == 0 {
                 let d = fs.create_dir(&mut t, &root, "d").unwrap();
                 for i in 0..40u8 {

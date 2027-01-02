@@ -396,7 +396,8 @@ impl Kept {
                 let aside = fs.aside().first().and_then(|id| fs.take_aside(id));
                 match fs.join(aside.unwrap_or(Part { drive, n: all - 1 }), [all as u8; 16]) {
                     Ok(_) => (kept.parts, kept.allowed) = (all, BTreeSet::from([first])),
-                    Err(Error::NotJoined(_)) => return Ok(None),
+                    // For this reason and no other.
+                    Err(Error::NotJoined(why)) if why.contains("was a part of this volume") => return Ok(None),
                     Err(e) => return went(e),
                 }
             }
@@ -558,6 +559,7 @@ fn a_partition_joins_wherever_it_is_cut() {
         }
     }
     println!("{cuts} cuts around a joining, {refused} refused");
+    assert!(refused * 100 <= cuts, "{refused} refused of {cuts}");
     assert!(cuts > 1000, "{cuts}");
 }
 

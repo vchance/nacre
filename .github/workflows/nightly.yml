@@ -129,7 +129,8 @@ jobs:
           key: pearl-openings
       - run: NACRE_FS_CRASH=full NACRE_FS_PART=${{ matrix.part }}/8 cargo test --locked --release -p nacre-fs --test crash -- --nocapture two_openings_in_a_row_cut_anywhere
       # The same for a volume of two parts takes a day of a runner: nine nights together are all.
-      - run: NACRE_FS_PART=$(( ${{ github.run_number }} % 9 * 8 + ${{ matrix.part }} ))/72 cargo test --locked --release -p nacre-fs --test promises -- --nocapture two_openings_of_several_parts
+      - if: ${{ !cancelled() }}
+        run: NACRE_FS_PART=$(( ${{ github.run_number }} % 9 * 8 + ${{ matrix.part }} ))/72 cargo test --locked --release -p nacre-fs --test promises -- --nocapture two_openings_of_several_parts
 
   # TCP over the seeded lossy link (docs/design-network.md 8.2, stage N5): our
   # TCP against itself for 100 000 seeds, and against smoltcp (a host-only

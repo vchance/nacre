@@ -852,7 +852,8 @@ impl<D: BlockDevice> Fs<D> {
     /// As [`Fs::open`], with every partition that may be a part of the pool,
     /// in any order. Each must have a label, and all the same pool's. One that
     /// the root does not name (a joining that was cut left it) is kept aside
-    /// and not touched ([`Fs::aside`]).
+    /// ([`Fs::aside`]). Nothing is written to it, but that going back to an
+    /// older root erases what is newer there too.
     // Out of line, with the other rare and large frames below: a service
     // runs on a small stack.
     #[inline(never)]

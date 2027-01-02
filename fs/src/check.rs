@@ -309,7 +309,11 @@ impl<D: BlockDevice> Fs<D> {
             // What a cut left that came while the next root was written to one
             // part after another (format note, 7.2). The take-over erases it.
             if record.sequence == self.seq + 1 && self.doubt.is_some() && !complete(&record) {
-                report.notes.push(format!("root {} is not on all the parts that it names, and does not count", record.sequence));
+                report.notes.push(format!(
+                    "root {} is not on all the parts that it names, and does not count: the power went while it was written, or, \
+                     if it had been answered as durable, a part has lost it",
+                    record.sequence
+                ));
                 continue;
             }
             if known.insert(record.sequence, record).is_some_and(|other| other != record) {
