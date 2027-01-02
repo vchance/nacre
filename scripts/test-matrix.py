@@ -259,6 +259,8 @@ NVME_KERNELS = {
     # The first desktop (docs/design-ui.md stage 1), whose screen program changes, hangs or ends at a key and whose file service
     # answers one marked change late (`x86-full-desk`). Never a kernel a stick is made from.
     "fulldesk": ("full-desk-test", {}),
+    # The desktop with a USB keyboard and mouse (docs/design-ui.md stage 5; `x86-full-desk-mouse`).
+    "fulldeskusb": ("full-desk-usb", {}),
     "fullcrash": ("full-crash", {}),
     # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
@@ -7856,6 +7858,207 @@ def desk_text_session(screen):
     screen.command("access", "window  one, as its console")
     screen.to_windows()
     screen.windows("15+copied", [text(number, said) for number in range(8, 16)])
+
+
+def desk_mouse_machine():
+    """A USB keyboard and a USB mouse (docs/design-ui.md stage 5), on the ports the options name: the arrow, focus by press, moving a window by
+    its title, marking text in a text window and in the shell's pane, what a program with a window is told of the pointer, five programs and
+    no sixth. The screen is compared with what the host draws, the arrow with it."""
+    machine = desk_windows_machine()
+    command = [a if a != "qemu-xhci" else "qemu-xhci,id=usb,addr=3" for a in machine["command"]]
+    command[command.index("-m") + 1] = "1G"
+    command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", "usb-mouse,id=m1,bus=usb.0,port=3"]
+    return dict(machine, command=command, name="x86-full-desk-mouse", kernel="fulldeskusb", runner=run_desk_mouse, ram=1024,
+                note="a USB keyboard and mouse: the arrow, focus by press, swapping windows, marking text, what a program hears, five programs")
+
+
+def run_desk_mouse(machine, name, log, timeout):
+    os.makedirs(OUT, exist_ok=True)
+    stick = os.path.join(OUT, name + "-stick.img")
+    make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, b"usb-keyboard=6\nusb-mouse=7\n")
+    command = [a.replace(nvme_file(STICK, "fulldesk"), stick) for a in machine["command"]]
+    result = run_desk_windows(dict(machine, command=command), name, log, timeout, session=desk_mouse_session)
+    os.remove(stick)
+    return result
+
+
+class DeskMouse:
+    """The guest's USB mouse, moved from the monitor, and where the console then has the arrow: it starts in the middle of its part."""
+
+    def __init__(self, screen):
+        self.monitor, self.width, self.height = screen.monitor, screen.seen["width"], screen.seen["height"]
+        self.x, self.y = self.width // 2, self.height // 2
+
+    def to(self, x, y):
+        scale = min(max(self.width // 960, 1), 4)
+        # A count of the mouse's is a dot of the font, so the place asked for must be a whole number of dots away.
+        assert (x - self.x) % scale == 0 and (y - self.y) % scale == 0, (x, y)
+        self.monitor.command(f"mouse_move {(x - self.x) // scale} {(y - self.y) // scale}")
+        self.x, self.y = x, y
+        time.sleep(0.5)
+
+    def button(self, down):
+        self.monitor.command(f"mouse_button {1 if down else 0}")
+        time.sleep(0.5)
+
+    def at(self):
+        return f"@{self.x},{self.y}"
+
+
+def desk_mouse_session(screen):
+    monitor = screen.monitor
+    screen.said("root: usb: port 6: the keyboard types", 0)
+    screen.said("root: usb: port 7: the mouse moves the pointer", 0)
+    screen.start()
+    width, height = screen.seen["width"], screen.seen["height"]
+    mouse = DeskMouse(screen)
+    # Where the console and the screen program put things (`console::window`).
+    scale = min(max(width // 960, 1), 4)
+    line, cell = 2 * 16 * scale, 16 * scale
+    rows = max((height - line) // cell // 3, 1)
+    tiles = (height // cell - rows) * cell - line - 4 * scale
+
+    def content(index, count=2):
+        """The content of tile `index` of two, in the console's part: x, y, width, height."""
+        wide = width // count
+        return index * wide + 4 * scale, line + 24 * scale, wide - 8 * scale, tiles - 28 * scale
+
+    def windows(focus, specs, arrow=True):
+        return screen.windows(f"{focus}{mouse.at() if arrow else ''}", specs)
+
+    # No arrow until the mouse says something; then it is on the still picture.
+    screen.to_windows()
+    screen.space()
+    mouse.to(mouse.x + 10, mouse.y + 6)
+    windows("0", [])
+    screen.to_text()
+    screen.command("run --window panes left", "started 1")
+    screen.command("run --window panes right", "started 2")
+    screen.to_windows()
+
+    def panes(number, word, typed="", told=None):
+        return f"{number}:panes:{word}:{typed}::{told}" if told else f"{number}:panes:{word}:{typed}:"
+
+    windows(2, [panes(1, "left"), panes(2, "right")])
+    # Over the first window: its program hears where, and the keys stay.
+    x, y, _, _ = content(0)
+    mouse.to(x + 100, y + 150)
+    windows(2, [panes(1, "left", told="100,150,0"), panes(2, "right")])
+    # A press gives it the keys, and what is typed on the USB keyboard goes there.
+    mouse.button(True)
+    windows(1, [panes(1, "left", told="100,150,1"), panes(2, "right")])
+    mouse.button(False)
+    monitor.type("a")
+    windows(1, [panes(1, "left", "a", "100,150,0"), panes(2, "right")])
+    # Held and moved over the other window: still the first's, cut to its edges, and the second hears nothing.
+    mouse.button(True)
+    other_x, other_y, wide, _ = content(1)
+    mouse.to(other_x + 200, y + 150)
+    windows(1, [panes(1, "left", "a", f"{wide - 1},150,1"), panes(2, "right")])
+    mouse.button(False)
+    first = f"{wide - 1},150,0"
+    windows(1, [panes(1, "left", "a", first), panes(2, "right")])
+    # Up to the titles, on the frame between the two. What the programs are told on the way is whatever the path crosses, so these two
+    # are ended and new ones started for the drag, which then goes along frames and titles only.
+    mouse.to(width // 2, line + 10 * scale)
+    screen.to_text()
+    for number in (1, 2):
+        mark = screen.type_line(f"end {number}")
+        screen.prompt(mark, f"`end {number}`")
+    screen.command("run --window panes one", "started 3")
+    screen.command("run --window panes two", "started 4")
+    screen.to_windows()
+    windows(4, [panes(3, "one"), panes(4, "two")])
+    # The title of the first dragged onto the second: they change places, and no program is told.
+    mouse.to(x + 300, line + 10 * scale)
+    mouse.button(True)
+    mouse.to(other_x + 300, line + 10 * scale)
+    mouse.button(False)
+    windows(3, [panes(4, "two"), panes(3, "one")])
+
+    # A press on the shell's pane gives the keys to the shell.
+    pane_y = line + tiles + 4 * scale + 3 * cell
+    mouse.to(width // 2, line + 10 * scale)
+    mouse.to(width // 2, pane_y)
+    mouse.button(True)
+    mouse.button(False)
+    windows("shell", [panes(4, "two"), panes(3, "one")])
+    screen.to_text()
+    for number in (3, 4):
+        mark = screen.type_line(f"end {number}")
+        screen.prompt(mark, f"`end {number}`")
+
+    # Text windows: a drag marks, Alt-C takes the mark, Alt-V types it.
+    said = b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[0m\r\n" + b"".join(b"line %d\r\n" % n for n in range(1, 41))
+    stem = os.path.join(OUT, screen.seen["name"])
+
+    def text(number, data, marked=None):
+        with open(f"{stem}-text{number}", "wb") as f:
+            f.write(data)
+        return f"{number}:panes:@{stem}-text{number}:0" + (f":{marked}" if marked else "")
+
+    screen.command("run --term panes talk", "started 5")
+    screen.command("run --term panes talk", "started 6")
+    screen.to_windows()
+    windows(6, [text(5, said), text(6, said)])
+    x, y, _, tall = content(0)
+    # The top line the window shows: 42 lines were written, the last empty with the cursor.
+    top = 42 - tall // cell
+    mouse.to(x + 4 * scale, y + 4 * scale)
+    mouse.button(True)
+    mouse.to(x + 6 * 8 * scale + 4 * scale, y + 4 * scale)
+    mouse.button(False)
+    windows(5, [text(5, said, "0,0,6,0"), text(6, said)])
+    monitor.key("alt-c")
+    windows("5+copied", [text(5, said, "0,0,6,0"), text(6, said)])
+    monitor.key("alt-v")
+    monitor.type("\r")
+    copied = b"line %d" % top
+    heard = said + copied + b"\r\nheard [" + copied + b"]\r\n"
+    picture = windows("5+copied", [text(5, heard), text(6, said)])
+    save_png(picture, stem + "-stage5.png")
+
+    # Marked in the shell's pane: the word `started` of a line there, pasted at the prompt.
+    def pane_row(words):
+        def ready():
+            for row, shown in enumerate(read_screen(screen.shot())[0].split("\n")):
+                if shown.strip() == words:
+                    return row
+            return None
+        return screen.wait(ready, f"a line '{words}' in the shell's pane", 30)
+
+    row = pane_row("started 6")
+    # The dump's lines are the screen's grid of cells from its top, and the console's part begins there.
+    mouse.to(4 * scale, row * cell + cell // 2)
+    mouse.button(True)
+    mouse.to(6 * 8 * scale + 4 * scale, row * cell + cell // 2)
+    mouse.button(False)
+    monitor.key("alt-c")
+    monitor.key("alt-v")
+    screen.wait(lambda: screen.output().endswith("started"), "what was marked in the pane, at the prompt", 30)
+    for _ in "started":
+        monitor.key("backspace")
+
+    screen.to_text("text   keys: Nacre   copied")
+    # On the text face the pointer is not shown and does nothing; back on the windows it is where it was moved to.
+    mouse.to(width // 2, height // 2)
+    mouse.button(True)
+    mouse.button(False)
+    screen.text_face("text   keys: Nacre   copied")
+    screen.to_windows()
+    windows("shell+copied", [text(5, heard), text(6, said)])
+
+    # The mouse pulled out: the arrow goes, and the keys stay as they were.
+    monitor.command("device_del m1")
+    screen.said("root: usb: port 7: the mouse left", 0)
+    windows("shell+copied", [text(5, heard), text(6, said)], arrow=False)
+
+    # Five programs with a keyboard and a mouse, and no sixth.
+    screen.to_text("text   keys: Nacre   copied")
+    for number in range(7, 10):
+        screen.command("run --window panes more", f"started {number}")
+    screen.command("run panes", "5 programs run already")
+    screen.command("list", "running:")
 
 
 def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
@@ -23268,6 +23471,7 @@ def main():
         desk_machine(),
         desk_windows_machine(),
         desk_text_machine(),
+        desk_mouse_machine(),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),

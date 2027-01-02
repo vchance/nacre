@@ -170,5 +170,7 @@ fn a_patch_keeps_its_part_of_what_is_written() {
     assert!(arrow.bounds().width * arrow.bounds().height <= ARROW_PIXELS);
     assert_eq!(arrow.at(5, 5), Some(0), "the tip");
     assert_eq!(arrow.at(4, 5), None);
-    assert_eq!(arrow.at(9, 9), Some(0x00ff_ffff));
+    // The third line of the arrow is black, white, black.
+    assert_eq!(arrow.at(7, 9), Some(0x00ff_ffff));
+    assert_eq!(arrow.at(9, 9), Some(0));
 }
