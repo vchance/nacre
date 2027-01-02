@@ -162,11 +162,18 @@ pub mod call {
     /// slot in the window holds a capability when it is delivered, is not
     /// delivered: the sender gets `REFUSED` and the receiver goes on waiting.
     /// `INVALID` if `accept` is more than `MAX_ACCEPT` or the window is not
-    /// all slots (`base + accept` above `SLOTS`).
+    /// all slots (`base + accept` above `SLOTS`). `GONE` if the endpoint is
+    /// destroyed, from the step of the `DESTROY` that closes it on, as for a
+    /// `SEND`.
     pub const RECEIVE: u64 = 16;
     /// (reply, info, slots, -, m0..m3): answers the caller bound to the reply.
     pub const REPLY: u64 = 17;
-    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call.
+    /// `REPLY` then `RECEIVE`, with the arguments of both, in one call. One
+    /// refused with `GONE` because its endpoint is destroyed has not answered
+    /// the caller: `REPLY` still can. One whose answer moved away the last
+    /// capability to receive from that endpoint has: the answer is given, and
+    /// then the call answers `GONE` and takes no message (a `REPLY` after it
+    /// answers `GONE` too).
     pub const REPLY_RECEIVE: u64 = 18;
     /// () -> (major, minor, features), as the words after the status: the
     /// ABI version of the kernel and a bitmap of `super::feature`. The major
@@ -1409,6 +1416,12 @@ pub mod info {
     /// goes with the capability (version 3.0; before, it was unmapped): the
     /// receiver's `REVOKE` of it removes those mappings, and its `DELETE`
     /// leaves them to the capability it was derived from.
+    /// A thread of the sender's domain that waits on the object (`WAIT`,
+    /// `RECEIVE`) is woken with `status::GONE` when the message is delivered,
+    /// unless the domain keeps another capability to it with the right to
+    /// (`rights::WAIT`, `rights::RECEIVE`); one whose own message is still
+    /// queued through the moved capability when the call is done, always. So with
+    /// `DELETE` and `REVOKE`, whoever holds the object then.
     pub const MOVE: u64 = 1 << 32;
     /// Received: a reply is expected, through the reply object.
     pub const CALLED: u64 = 1 << 33;

@@ -559,12 +559,13 @@ fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
     c.rig.check();
     c.rig.ok(q, call::DELETE, [held, 0, 0, 0]);
     c.rig.check();
-    // It is closed all the same: nothing is sent, and who waits is told.
+    // It is closed all the same: nothing is sent, and nobody waits for it.
     let sent = [copy, 0, crate::scheduler::NONE, NEVER];
     assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
     let reply = c.rig.ok(q, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
     let receive = [copy | reply << 16, 0, crate::scheduler::NONE, NEVER];
-    assert_eq!(c.rig.call(q, call::RECEIVE, receive), Outcome::Blocked);
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), failed(status::GONE));
+    assert_eq!(c.rig.call(q, call::REPLY_RECEIVE, receive), failed(status::GONE));
     c.rig.check();
     for _ in 0..8 {
         if c.rig.step(c.p) != Outcome::Blocked {
@@ -574,12 +575,60 @@ fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
     }
     c.rig.paused = false;
     assert!(!c.rig.exists(object));
-    assert_eq!(c.rig.woken(q), Some([status::GONE, 0, 0]));
     assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), failed(status::GONE));
     c.rig.check();
     for region in regions {
         c.delete(region);
     }
+}
+
+/// The program that destroys the endpoint ends between two steps, and nobody
+/// carries on. Whoever else may receive from it was told in the first step,
+/// does not wait on it again, can answer the caller it has, and can let go.
+#[test]
+fn pager_an_endpoint_whose_destroy_was_abandoned_keeps_nobody_waiting() {
+    let mut c = Client::new();
+    let top = c.rig.budget(300);
+    let boss = c.rig.spawn(&[], top);
+    let budget = c.rig.ok(boss, call::SPLIT, [B, 8, 0, 0])[1];
+    let made = c.rig.ok(boss, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+    let object = c.rig.object_in(boss, made).unwrap();
+    let mine = (c.rig.domain(boss), made);
+    let endpoint = c.rig.scheduler.give(mine.0, mine.1, c.rig.domain(c.p), rights::ALL);
+    let (one, two) = (c.rig.budget(300), c.rig.budget(300));
+    let (q, client) = (c.rig.spawn(&[], one), c.rig.spawn(&[], two));
+    let held = c.rig.scheduler.give(mine.0, mine.1, c.rig.domain(q), rights::ALL);
+    let way = c.rig.scheduler.give(mine.0, mine.1, c.rig.domain(client), rights::SEND);
+    let batch = crate::scheduler::HANDLER_BATCH as u64;
+    attached(&mut c, endpoint, batch + 4);
+    // `q` has a call to answer, and waits for the next.
+    let none = crate::scheduler::NONE;
+    let busy = c.rig.ok(q, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    let free = c.rig.ok(q, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    assert_eq!(c.rig.call(client, call::CALL, [way, 1, none, NEVER]), Outcome::Blocked);
+    let first = c.rig.call(q, call::RECEIVE, [held | busy << 16, 0, none, NEVER]);
+    assert!(matches!(first, Outcome::Reply([status::OK, ..])), "{first:?}");
+    let receive = [held | free << 16, 0, none, NEVER];
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), Outcome::Blocked);
+    c.rig.paused = true;
+    assert_eq!(c.rig.call(boss, call::DESTROY, [budget, 0, 0, 0]), Outcome::Blocked);
+    assert_eq!(c.rig.woken(q), Some([status::GONE, 0, 0]));
+    // Its domain is ended in the middle of it.
+    c.rig.scheduler.end(boss, format_args!("ended by the test"));
+    c.rig.scheduler.interrupted(c.rig.scheduler.id(boss));
+    assert!(c.rig.exists(object), "nobody carries on");
+    c.rig.check();
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), failed(status::GONE));
+    // Nothing is done of a call that is refused: the caller is still there.
+    let both = [held | busy << 16, 5, none, NEVER];
+    assert_eq!(c.rig.call(q, call::REPLY_RECEIVE, both), failed(status::GONE));
+    assert!(!c.rig.is_woken(client));
+    assert_eq!(c.rig.call(q, call::REPLY, [busy, 5, none, 0]), Outcome::Reply(OK));
+    assert!(matches!(c.rig.woken(client), Some([status::OK, 5, _])));
+    c.rig.check();
+    c.rig.ok(q, call::DELETE, [held, 0, 0, 0]);
+    c.rig.check();
 }
 
 #[derive(Clone, Copy, Debug)]
