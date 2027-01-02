@@ -1229,6 +1229,54 @@ After each drawing the shell tells the console, which copies it at once.
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up
 (`docs/plan-more-programs.md`).
 
+## 9f. Stage 7: the space, to act in
+
+Approved by the owner in the emulator on 2027-01-02, with a condition: **every act that changes something asks first, on the text face, with the
+real names, and only a typed `yes` does it.** Acting in the space gives no program a right that the same typed command would not, and goes
+around none of the shell's checks. This replaces the confirming Enter in the line (2.6).
+
+**One way for all acts.** An act is a command of the shell's, chosen with keys in the space instead of typed:
+
+1. A key in the space names an act on what the person is at. The shell's drawing thread writes it down, as the command's parts and not as text,
+   and tells the console (a request between our two programs, which only the shell's own capability, badge 0, may make).
+2. The console shows the text face and ends the shell's waiting read with an empty line. It does so only if the shell is reading, nothing is typed
+   on the line, no program has the terminal and no question about a device is there. Otherwise nothing happens, and the line says "busy".
+3. The shell's first thread, at its prompt, takes what was written down, writes the command as it would be typed, and runs the same function that
+   the typed one runs. An empty line answers every question with "no", so one that comes at a wrong moment does nothing. A line that is typed
+   throws away what was written down.
+4. The command says what it will do and asks, through the one function that asks (`ask`): it forgets all that was typed before the question, so
+   neither a held key nor the key of the space answers it.
+5. The person stays on the text face with the answer. Ctrl-] leads back.
+
+The space itself never changes anything, and has no question in it.
+
+**Parts, in this order.** Each is a PR of its own with a boot in the daily run.
+
+| Part | In the space | The command | What it changes | What is new |
+|---|---|---|---|---|
+| A. Peel (R7, R8) | `u` on a pane | `undo N` | Puts back what run N changed, as a run of its own, which can be undone. The words "undo, not a trial" stand before the question | The way above |
+| B. Names | Right on a slab goes into its names, Up and Down along them | none | Nothing | The place in a slab; needed by C and D |
+| C. Versions (R16) | `v` on a file: its versions on the text face; `r`: bring one back | `versions F`; `restore F N` | `restore` makes the old content the newest version; the one before it stays a version | `restore` asks when it comes from the space; typed it does not, as today |
+| D. Hand-over at a start (R10) | `g` on a folder or file takes it up, then a program of the list, then "read" or "change" | `run --read F P` or `run --write F P` | Starts P with that one thing; its run can be undone | The list of programs; the question "start it?" with the true path, the program's path and "read" or "change". A program that already runs is given nothing (D7) |
+| E. Cut (R11) | `x` on a program | `cut N`, which can be typed too | The program loses **all** files and folders of the pool that it holds, at once; its run is closed and its pane appears. What it has read or copied stays with it | The command: `SYNC`, then `UNDERIVE`, as at a program's end |
+| F. Kept hand-overs (R12) | Chips below the slabs; Enter on one | `run P`, the plain start a kept policy is for | Starts P with what was allowed it; refused as today if the file is another one | The chips, read from the kept list; the question before the start |
+| G. Copy and paste | Alt-C copies the path the person is at | none | Only the copied text. Alt-C and Alt-V exist for the text face and the windows since stage 3 | The path, as it would be typed |
+
+**Different from the rules in 1.1, and why.** R11 cuts one thread. A program's things are one grant at the file service, which can be taken away
+only as a whole, so E cuts all of them and the question lists each. Cutting one alone would change the file service, and is not proposed here.
+R10's dropping on a running program stays out.
+
+**Names.** A command line has no way to write some names (one with both a blank and a quote in it, say). Since the parts of an act are not read
+from text, they would reach the right file all the same; but the person could not check the written line by typing it. Such a name is refused in the
+space, with the reason. In what is written, a name is escaped as everywhere.
+
+**What can have changed between the key and the yes.** The act names a run by its number, a program by its number, and a file by its path. Runs'
+and programs' numbers are not used again until the next start, so a wrong one is refused. A path is looked up anew by the command, before the
+question, as if typed: if another file lies there by then, the question is about that one.
+
+**Needs no** change of the kernel's ABI, of a kernel limit or of the disk's format. The boots drive each act with keys alone, answer once with `no`
+and once with `yes`, and look at the files after each; they hold the act's key down through the question, and press it while a command works.
+
 ## 10. Questions for the owner
 
 **Answered: the owner accepted the recommended answer to all five on 2027-01-01**, and approved building stages 0 and
