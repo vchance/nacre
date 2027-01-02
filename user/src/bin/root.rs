@@ -266,10 +266,12 @@ const SHELL_USB: [u8; 3] = [4, 16, 0];
 /// Without USB the shell runs eight programs (`RUNNING`): its own domain and
 /// theirs, four threads each and four of its own (the last is the network time's).
 const SHELL_ALONE: [u8; 3] = [9, 36, 0];
+/// The same in a desktop, with the two threads that show the space (docs/design-ui.md 9e).
+const SHELL_DESK: [u8; 3] = [9, 38, 0];
 /// In a desktop with USB (`full-desk-usb`), which has no network and no stick (docs/design-ui.md 6.2, kernel B; D13): the shell runs five programs
 /// (`RUNNING_DESK_USB` in shell.rs), and `usbroot` holds itself, `xhci`, `usbkbd` and `usbmouse`. With `desk`, `term`, the console, the disk's two
-/// and this program that is all 16 domains.
-const SHELL_DESK_USB: [u8; 3] = [6, 24, 0];
+/// and this program that is all 16 domains. Of its own it has the six threads of [`SHELL_DESK`].
+const SHELL_DESK_USB: [u8; 3] = [6, 26, 0];
 const USBROOT_DESKTOP: [u8; 3] = [4, 15, 1];
 
 /// Whether the shell has the USB share: set before it is started.
@@ -362,7 +364,7 @@ const _: () = {
             0 => top_total(SHELL_ALONE, None, TOP),
             1 => top_total(SHELL_USB, Some(share_const("usbroot")), TOP),
             // The desktop: eight programs without USB and network.
-            2 => top_total(SHELL_ALONE, None, TOP_DESKTOP),
+            2 => top_total(SHELL_DESK, None, TOP_DESKTOP),
             // And five with a USB keyboard and mouse.
             _ => top_total(SHELL_DESK_USB, Some(USBROOT_DESKTOP), TOP_DESKTOP),
         };
@@ -399,7 +401,8 @@ const _: () = {
     assert!(1 + xhci[0] + kbd[0] + mouse[0] <= USBROOT_DESKTOP[0]);
     assert!(3 + xhci[1] + kbd[1] + mouse[1] <= USBROOT_DESKTOP[1]);
     assert!(xhci[2] <= USBROOT_DESKTOP[2]);
-    assert!(SHELL_DESK_USB[0] >= 1 + 5 && SHELL_DESK_USB[1] >= 4 + 5 * 4);
+    assert!(SHELL_DESK_USB[0] >= 1 + 5 && SHELL_DESK_USB[1] >= 6 + 5 * 4);
+    assert!(SHELL_DESK[0] >= 1 + 8 && SHELL_DESK[1] >= 6 + 8 * 4);
     // The first start of the file system, before the shell: the storage manager
     // takes what the shell will, and is gone before it (`virtio_steps`).
     let store = share_const("store");
@@ -416,7 +419,7 @@ const _: () = {
 /// The share of the program `name`, if it is not the default.
 fn share_of(name: &str) -> Option<[u8; 3]> {
     if name == "shell" && !SHELL_WITH_USB.load(Relaxed) {
-        return Some(SHELL_ALONE);
+        return Some(if DESKTOP.load(Relaxed) { SHELL_DESK } else { SHELL_ALONE });
     }
     if DESKTOP.load(Relaxed) && name == "shell" {
         return Some(SHELL_DESK_USB);
@@ -1160,8 +1163,9 @@ const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 /// `user::link::shell::PAGES`, or more ([`choose_pages`]).
 const CONSOLE_PAGES: usize = 256;
 /// What the console has beside them where there is a desktop: a thread's
-/// stack and the page tables of the screen program's picture.
-const CONSOLE_DESKTOP_PAGES: usize = 64;
+/// stack and the page tables of two pictures, the screen program's and the
+/// space's (docs/design-ui.md 9e): at most 32 each.
+const CONSOLE_DESKTOP_PAGES: usize = 96;
 /// What the screen program has beside its picture: itself, and the page
 /// tables of the windows' pictures, which stay once made: eight places of
 /// 64 MiB are at most 32 tables each.
@@ -1461,15 +1465,6 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         argument |= user::link::shell::WITH_STICK;
         count += 1;
     }
-    // The question which sticks are there: a capability to send, that no program is given.
-    #[cfg(not(feature = "usb-report"))]
-    let list = LIST_CAP.swap(u64::MAX, Relaxed);
-    #[cfg(feature = "usb-report")]
-    let list = u64::MAX;
-    if terminal.stick.is_some() && list != u64::MAX {
-        capabilities[count] = give(list, user::stick::wiring::SHELL_LIST, SEND, 0);
-        count += 1;
-    }
     #[cfg(feature = "stick-save")]
     if let Some(save) = terminal.save {
         capabilities[count] = give(save, user::stick::wiring::SHELL_SAVE, SEND | GRANT, 0);
@@ -1490,9 +1485,6 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     let (desk, term) = ((desk != 0).then_some(desk), (term != 0).then_some(term));
     for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy, desk, term].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
-    }
-    if list != u64::MAX {
-        delete(list).map_err(|_| "could not delete")?;
     }
     // `log`, `tls` and `time` are the shell's alone from here.
     forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls", "time"])?;
@@ -1642,10 +1634,6 @@ fn start_usb(
     };
     #[cfg(not(feature = "stick-save"))]
     let save = None;
-    // The shell's question which sticks are there has an endpoint of its own, which only the USB supervisor receives on. Without it the shell
-    // says what it knows and no more. A kernel with no stick's driver has none: nobody asks, and the supervisor would wake to look.
-    let list_endpoint = if boot.image("usbdisk").is_empty() { None } else { create_endpoint(BUDGET).ok() };
-    let list = list_endpoint.and_then(|made| derive(made, SEND, 0).ok());
     let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); SUPERVISOR_GIVES];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
@@ -1656,13 +1644,6 @@ fn start_usb(
         gives[count] = give(save_endpoint, wire::SUPERVISOR_SAVE, user::rights::RECEIVE, 0);
         count += 1;
     }
-    let lists = if let (Some(made), Some(_)) = (list_endpoint, list) {
-        gives[count] = give(made, wire::SUPERVISOR_LIST, user::rights::RECEIVE, 0);
-        count += 1;
-        true
-    } else {
-        false
-    };
     // What types at the shell is given only where a keyboard is named.
     if usb::keyboard_named(boot) {
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
@@ -1674,9 +1655,6 @@ fn start_usb(
         count += 1;
     }
     let mut argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
-    if lists {
-        argument |= wire::SUPERVISOR_LISTS;
-    }
     // The link the network's supervisor calls on, for a USB network adapter.
     if let Some(link) = network {
         gives[count] = give(link, wire::SUPERVISOR_NET_LINK, user::rights::RECEIVE, 0);
@@ -1698,15 +1676,9 @@ fn start_usb(
     }
     #[cfg(feature = "stick-save")]
     delete(save_endpoint).map_err(|_| "could not delete")?;
-    if let Some(made) = list_endpoint {
-        delete(made).map_err(|_| "could not delete")?;
-    }
     let Some((child, budget)) = started else {
         if let Some(save) = save {
             delete(save).map_err(|_| "could not delete")?;
-        }
-        if let Some(list) = list {
-            delete(list).map_err(|_| "could not delete")?;
         }
         delete(stick).map_err(|_| "could not delete")?;
         return Err("the USB supervisor did not start");
@@ -1714,35 +1686,24 @@ fn start_usb(
     for held in [child, budget] {
         delete(held).map_err(|_| "could not delete")?;
     }
-    // A kernel with no stick's driver (a desktop's) has nothing behind the endpoint, and no list was made for it.
+    // A kernel with no stick's driver (a desktop's) has nothing behind the endpoint.
     if boot.image("usbdisk").is_empty() {
         delete(stick).map_err(|_| "could not delete")?;
         return Ok((None, save));
     }
-    // The shell's capability to the list endpoint is kept for the shell, if there is one.
-    LIST_CAP.store(list.unwrap_or(u64::MAX), core::sync::atomic::Ordering::SeqCst);
     Ok((Some(stick), save))
 }
 
 /// The images the USB supervisor is given, where the boot volume has them.
 #[cfg(not(feature = "usb-report"))]
 const SUPERVISOR_IMAGES: [&str; 8] = ["xhci", "usbkbd", "usbmouse", "usbdisk", "usbread", "usbput", "files", "options"];
-/// Room for every capability the supervisor can be given: info, function, bar, stick, save, list, keys, pointer, the network link, and the
+/// Room for every capability the supervisor can be given: info, function, bar, stick, save, keys, pointer, the network link, and the
 /// images. Whoever gives it one more adds it here.
 #[cfg(not(feature = "usb-report"))]
-const SUPERVISOR_GIVES: usize = 9 + SUPERVISOR_IMAGES.len();
+const SUPERVISOR_GIVES: usize = 8 + SUPERVISOR_IMAGES.len();
 // `start_image_kept` adds the budget and what prints.
 #[cfg(not(feature = "usb-report"))]
 const _: () = assert!(SUPERVISOR_GIVES + 2 <= abi::SLOTS);
-
-/// The USB supervisor has the list endpoint (`wire::SUPERVISOR_LISTS`): set at its start.
-// The look of `usb-report` names it too (through `usbreader.rs`), and never sets it.
-#[allow(dead_code)]
-static LIST_ENDPOINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// The shell's capability to ask which sticks are there, if the USB supervisor has an endpoint for it; `u64::MAX`: none.
-#[cfg(not(feature = "usb-report"))]
-static LIST_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
 /// `usbdisk`'s (1,024), 2,048 in `usbread`'s place (`usbput`'s where files are saved, the file service of a stick's
@@ -1759,7 +1720,7 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         boot,
         wire::SUPERVISOR_FUNCTION,
         wire::SUPERVISOR_BAR,
-        ((argument & !(wire::SUPERVISOR_NETWORK | wire::SUPERVISOR_LISTS)) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
+        ((argument & !wire::SUPERVISOR_NETWORK) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
         usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
         (usb::mouse_named(boot) && !boot.image("usbmouse").is_empty()).then_some(wire::SUPERVISOR_MOUSE),
         true,
@@ -3247,11 +3208,6 @@ fn main(argument: usize) {
         user::slots::reserve(wire::SUPERVISOR_SAVE);
         if argument as u64 & wire::SUPERVISOR_NETWORK != 0 {
             user::slots::reserve(wire::SUPERVISOR_NET_LINK);
-        }
-        // The list endpoint is this program's only where it was given: that slot is reserved, and answered on, only then.
-        if argument as u64 & wire::SUPERVISOR_LISTS != 0 {
-            user::slots::reserve(wire::SUPERVISOR_LIST);
-            LIST_ENDPOINT.store(true, Relaxed);
         }
         // Looked at before anything is made that could take the empty slot.
         if usb::keyboard_named(&boot) {

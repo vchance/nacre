@@ -1652,7 +1652,7 @@ fn run_service<D: Rewirable>(
             match attachment.call(Caller::Supervisor, rewiring) {
                 Verdict::Rewire => {
                     let ranges: Vec<u64> = all.into_iter().flatten().collect();
-                    rewire(&mut server, &mut current, &mut attachment, answer, &ranges, words);
+                    rewire(&mut server, &mut current, &mut attachment, answer, &ranges, accept as usize, words);
                 }
                 _ => {
                     for slot in all.into_iter().flatten() {
@@ -1861,13 +1861,15 @@ fn wait_gap_and_flush<D: Rewirable>(server: &mut Server<D>, attachment: &mut Att
 /// partition of the volume in the order they were given at the start. Joins them,
 /// flushes, opens the pool again in place and answers the supervisor; then the
 /// request the loss interrupted and the calls that waited are answered, in
-/// order.
+/// order. `room`: how many capabilities could come with the call, which takes
+/// free slots in a row.
 fn rewire<D: Rewirable>(
     server: &mut Server<D>,
     current: &mut Vec<D>,
     attachment: &mut Attachment<Waiting>,
     answer: u64,
     ranges: &[u64],
+    room: usize,
     words: [u64; 4],
 ) {
     let (read_only, driver) = (words[0] != 0, words[1]);
@@ -1883,6 +1885,10 @@ fn rewire<D: Rewirable>(
         }
         let _ = reply(answer, &Message::new(status, [0; 4]));
     };
+    if room < current.len() {
+        refuse(status::FULL, "too few free capability slots in a row for a range of each partition");
+        return;
+    }
     if ranges.len() != current.len() {
         refuse(status::INVALID, "there is not one range for each partition of the volume");
         return;
@@ -1920,7 +1926,9 @@ fn rewire<D: Rewirable>(
         let _ = delete(old);
     }
     DRIVER_LOST.store(false, Ordering::Relaxed);
-    let flushed = joined.iter().all(|(_, flushed)| *flushed);
+    // One drive under them all: a flush through any partition is the drive's,
+    // and nothing was written since. One that takes no writes cannot ask for it.
+    let flushed = joined.iter().any(|(_, flushed)| *flushed);
     *current = joined.into_iter().map(|(part, _)| part).collect();
     let opened = server.service.rewire_parts(current.clone(), flushed);
     WORK_UNTIL.store(0, Ordering::Relaxed);

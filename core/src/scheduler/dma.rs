@@ -401,6 +401,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // drive another.
         let capability = self.capability(d, memory, needed, is_ram::<H>)?;
         self.refuse_doomed(capability.object)?;
+        self.refuse_closed(d, memory)?;
         let g = &mut *self.g;
         let object = g.objects.get(capability.object).expect("checked above");
         let pages = object.page_count();
@@ -603,6 +604,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
+        // Most domains hold none, and then nobody else's tables matter.
+        if count == 0 {
+            return;
+        }
         let doomed = self.doomed_domains();
         for e in every_domain().filter(|&e| e != d && doomed[e]) {
             for slot in 0..cap::SLOTS {
@@ -666,7 +671,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let mut n = 0;
         for t in every_thread() {
             let thread = self.s.thread(t);
-            if let (true, Some(Work::Destroy(root))) = (thread.alive, thread.work) {
+            if let (true, Some(Work::Destroy(root, _))) = (thread.alive, thread.work) {
                 roots[n] = Some(root);
                 n += 1;
             }

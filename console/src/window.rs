@@ -13,6 +13,7 @@
 //! | 5 picture | width \| height << 32 | 2: the pixels, a notification | |
 //! | 6 show | x \| y << 32, width \| height << 32 | 0 | |
 //! | 7 bare | | 0 | |
+//! | 13 space | width \| height << 32 | 1: a picture (`crate::picture`) | |
 //!
 //! Who may ask what is [`gate`]'s to say.
 
@@ -82,6 +83,13 @@ pub enum Request {
     /// person dragged one window onto another. The numbers, then zeros. It is
     /// sent, not called: nothing answers it.
     Order { numbers: [u32; MOST] },
+    /// The shell's, to the console: the memory of its picture of the space
+    /// (docs/design-ui.md 9e), laid out as `crate::picture` says, `width` by
+    /// `height` pixels. The console enlarges it by a whole number.
+    Space { width: u32, height: u32 },
+    /// The shell's, to the console: that picture has another frame, which its
+    /// header tells of.
+    Drawn,
 }
 
 /// The badge of the capability the console is given to the screen program,
@@ -113,7 +121,7 @@ impl Request {
     pub fn caps(&self) -> u8 {
         match self {
             Request::Ring | Request::Picture { .. } | Request::Open { .. } => 2,
-            Request::Copied { .. } => 1,
+            Request::Copied { .. } | Request::Space { .. } => 1,
             _ => 0,
         }
     }
@@ -164,6 +172,11 @@ impl Request {
                 }
                 12
             }
+            Request::Space { width, height } => {
+                words[0] = pair(width as usize, height as usize);
+                13
+            }
+            Request::Drawn => 14,
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -215,6 +228,8 @@ impl Request {
                 }
                 Request::Order { numbers }
             }
+            13 if w[1..] == [0; 3] => Request::Space { width: low(w[0]), height: high(w[0]) },
+            14 if *w == [0; 4] => Request::Drawn,
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -314,7 +329,10 @@ pub enum Server {
 /// The request, if `badge` may make it of `server`:
 ///
 /// - the shell, with no badge: add and remove; ask the console where the last
-///   line was typed; have `term` open a window or say its program ended;
+///   line was typed; have `term` open a window or say its program ended; and,
+///   at the console, for the space: hand over the ring of its keys, ask the
+///   size, hand over its picture, or say with [`Request::Bare`] that there is
+///   no memory for one;
 /// - a window's badge, at the console: hand over its ring, and answer a copy;
 /// - a window's badge, at the screen program: ask its size, hand over its
 ///   picture, say what of it changed, and let it go;
@@ -331,7 +349,10 @@ pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
     let request = Request::decode(message)?;
     let allowed = match (request, number_of(badge)) {
         (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0 && server != Server::Term,
-        (Request::Where, None) => badge == 0 && server == Server::Console,
+        (
+            Request::Where | Request::Ring | Request::Size | Request::Bare | Request::Space { .. } | Request::Drawn,
+            None,
+        ) => badge == 0 && server == Server::Console,
         (Request::Open { .. } | Request::Ended { .. }, None) => badge == 0 && server == Server::Term,
         (Request::Ring | Request::Copied { .. }, Some(_)) => server == Server::Console,
         (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {
@@ -645,6 +666,9 @@ pub enum Event {
     /// The pointer, over this window's content or held from there: where it
     /// is in the content's own pixels, and the buttons that are down.
     Pointer { x: u16, y: u16, buttons: u8 },
+    /// The shell's alone: the space is on the screen now, or no longer. Each
+    /// time it is, the console waits for its picture to be handed in.
+    Seen { shown: bool },
 }
 
 impl Event {
@@ -667,6 +691,7 @@ impl Event {
             Event::Scroll { up } => [4, u32::from(up), 0, 0, 0],
             Event::Copy => [5, 0, 0, 0, 0],
             Event::Pointer { x, y, buttons } => [6, u32::from(x), u32::from(y), u32::from(buttons), 0],
+            Event::Seen { shown } => [7, u32::from(shown), 0, 0, 0],
         }
     }
 
@@ -683,6 +708,7 @@ impl Event {
             4 => Event::Scroll { up: words[1] != 0 },
             5 => Event::Copy,
             6 => Event::Pointer { x: words[1] as u16, y: words[2] as u16, buttons: words[3] as u8 & 7 },
+            7 => Event::Seen { shown: words[1] != 0 },
             _ => return None,
         })
     }

@@ -165,6 +165,11 @@ impl<W: Copy> Console<W> {
         self.waiting.is_some()
     }
 
+    /// Whether Ctrl-C has somebody to signal while nobody reads.
+    pub fn is_watched(&self) -> bool {
+        self.watch.is_some()
+    }
+
     pub fn counters(&self) -> Counters {
         Counters {
             bytes_in: self.bytes_in,

@@ -12,6 +12,9 @@
 #  - linker, net_dhcp (after their seeds), policy, stick_put and files_damage (version 1
 #    images only) are from a run of 240 to 300 seconds on GitHub; the others from the
 #    two nights.
+#  - syscall: from runs of 2027-01-02 on GitHub, after its eight-byte seeds (53262362818:
+#    3211 runs in 100 s; its inputs became longer, so there are fewer of them, and
+#    coverage went from about 5000 to 10154).
 # A target without a line here fails the pull request that adds it (ci.yml) and its own
 # job of the night, so that none runs unwatched. Measure a new one before it is merged.
 blk_vector 21000 270
@@ -48,7 +51,7 @@ ring 830000 230
 start 9100000 230
 stick_put 110000 1100
 stick_server 250000 860
-syscall 3100 3000
+syscall 1900 6100
 tls_chain 28000 950
 tls_records 56000 1600
 tls_session 40000 2700

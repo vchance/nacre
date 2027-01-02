@@ -14,7 +14,23 @@ const HEIGHT: usize = 716;
 
 fn layout(windows: &[u32]) -> Layout<'_> {
     let line = bar::height(WIDTH);
-    Layout { width: WIDTH, area: HEIGHT - line, line, windows }
+    Layout { width: WIDTH, area: HEIGHT - line, line, windows, space: false }
+}
+
+#[test]
+fn in_the_space_only_a_left_press_is_told() {
+    let space = Layout { space: true, ..layout(&[3, 4]) };
+    let line = bar::height(WIDTH);
+    let mut at = At::new();
+    assert_eq!(at.to(100, line + 50, 0, &space), []);
+    assert_eq!(at.to(100, line + 50, LEFT, &space), [Action::Space { x: 100, y: 50 }]);
+    // Held, moved and let go, and another button: nothing.
+    assert_eq!(at.to(200, line + 90, LEFT, &space), []);
+    assert_eq!(at.to(200, line + 90, 0, &space), []);
+    assert_eq!(at.to(200, line + 90, 2, &space), []);
+    assert_eq!(at.to(200, line + 90, 0, &space), []);
+    // The console's line is not the space's.
+    assert_eq!(at.to(200, line - 1, LEFT, &space), []);
 }
 
 /// The content of the tile `index` of two, in the console's part.

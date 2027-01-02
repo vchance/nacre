@@ -286,10 +286,14 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 2 |
 | Destroying an object that every table is full of capabilities to | places read | 68, whatever D | 65 |
 | `DELETE` of a capability, C derived from it | links | C + 24, C up to all places | 964 for 960 |
+| `REVOKE`, a hold that only closes what is to go (docs/revocation.md section 9), 6 cores | links, and marks made | 160c + 336 for c cores, whatever D | 1 202 |
+| `REVOKE`, a hold that takes, C in one branch | links | C + 160c + 520 (C + 200 before it closed anything) | 1 104 for 960 |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
 | The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
-| A step of a `DESTROY`, the other domains paid for 16 budgets down | turns over domains | 7D | 112 |
-| | objects looked up | 34D | 514 |
+| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112) | turns over domains | 4D + 16 | 80 |
+| | objects looked up (before: 34D, 516) | 304, whatever D | 275 |
+| The same where nothing runs on the budget (before: 5D, 80) | turns over domains | 2D + 16 | 48 |
+| | objects looked up (before: 34D, 550) | 304, whatever D | 284 |
 | Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |
 | | turns over threads | (D - 2) x S x T + 24T | 57 928 |

@@ -69,8 +69,11 @@ mod waiting;
 mod desktop;
 #[path = "shell/undo.rs"]
 mod undo;
+#[path = "shell/space.rs"]
+mod space;
 #[path = "shell/parts.rs"]
 mod parts;
+use console::space::How;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -446,12 +449,14 @@ struct Folders {
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     /// Whether they are of a Pearl stick's file service and not of the pool's.
     pearl: bool,
+    /// Where each is in the pool, in the same order; none of a stick's.
+    there: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// The folders of the stick that a program is handed to read: one grant of its
 /// reader's (`docs/design-posix.md` 8.2).
 struct OnStick {
-    /// The stick endpoint, badged with the grant's number.
+    /// The endpoint of the stick's reader, badged with the grant's number.
     capability: u64,
     number: u64,
     /// What the program opens each as, in the order of the grant.
@@ -1123,6 +1128,7 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
+                space::ended(job.number);
                 // The window itself goes by what heard of the end.
                 if let Some(window) = job.window {
                     drop_window(window);
@@ -1137,7 +1143,7 @@ impl Jobs {
                     self.stale_on_pearl.extend(job.folders);
                 } else if let Some(grant) = job.folders {
                     // Its grant is taken away by what asks it who else wrote.
-                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, before, grant));
+                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, job.name.text(), before, grant));
                     if !gone {
                         self.stale.push(grant);
                     }
@@ -1166,9 +1172,13 @@ impl Jobs {
             if silent {
                 return true;
             }
-            let answer = user::stick::ungrant(STICK, number);
+            // With no way to a reader, the one that gave the grant is gone.
+            let Some(reader) = user::stick::reader() else {
+                return false;
+            };
+            let answer = user::stick::ungrant(reader, number);
             silent = matches!(answer, Err(Error::Call(Failed::TimedOut)));
-            !matches!(answer, Ok(()) | Err(Error::Status(Status::NoGrant | Status::NoStick)))
+            !matches!(answer, Ok(()) | Err(Error::Status(Status::NoGrant | Status::NoStick) | Error::Call(Failed::Gone)))
         });
     }
 
@@ -1212,7 +1222,8 @@ impl Jobs {
     fn watch_keys(&mut self) {
         if let Ok(endpoint) = derive(CONSOLE, SEND | GRANT, LENT) {
             if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
-                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+                // With a desktop Ctrl-] only changes what the screen shows.
+                println!("shell: Ctrl-C will not stop this; {} will", if self.desktop { "Ctrl-\\" } else { "Ctrl-]" });
             }
             let _ = delete(endpoint);
         }
@@ -1355,6 +1366,13 @@ impl Jobs {
         let text = start.console
             && self.argument & user::link::shell::WITH_TERM != 0
             && (self.term_asked || desktop::from_pane());
+        // Then the shell's own console is not lent, and its place in the table is free for the start.
+        let lent = if text {
+            let _ = delete(lent);
+            None
+        } else {
+            Some(lent)
+        };
         // Its window is there, at the console and in the picture, before it runs.
         let window = match (start.window, text) {
             (false, false) => None,
@@ -1367,7 +1385,9 @@ impl Jobs {
                     let _ = writeln!(self, "{ERROR}no window for it: eight are open (Enter closes an ended one), or it is not taken{PLAIN}");
                     let _ = destroy(budget);
                     let _ = delete(budget);
-                    let _ = delete(lent);
+                    if let Some(lent) = lent {
+                        let _ = delete(lent);
+                    }
                     return Err(RunError::Failed);
                 };
                 Some(window)
@@ -1376,8 +1396,9 @@ impl Jobs {
         // The console, the budget and the files of the command line, and
         // nothing else.
         let mut capabilities = alloc::vec![Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 }];
-        if start.console {
-            let from = window.filter(|w| w.text).and_then(|w| w.caps[0]).unwrap_or(lent);
+        if start.console
+            && let Some(from) = window.filter(|w| w.text).and_then(|w| w.caps[0]).or(lent)
+        {
             capabilities.push(Give { from, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
         }
         for (i, &(_, memory)) in start.files.iter().enumerate() {
@@ -1555,8 +1576,8 @@ impl Jobs {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
                 if start.console && !text {
-                    self.lent = Some(lent);
-                } else {
+                    self.lent = lent;
+                } else if let Some(lent) = lent {
                     // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
                     let _ = revoke(lent);
                     let _ = delete(lent);
@@ -1592,8 +1613,10 @@ impl Jobs {
                 if let Some(status) = status {
                     let _ = delete(status);
                 }
-                let _ = revoke(lent);
-                let _ = delete(lent);
+                if let Some(lent) = lent {
+                    let _ = revoke(lent);
+                    let _ = delete(lent);
+                }
                 match failure {
                     Failure::Call(e) => Err(why(e.error)),
                     _ => Err(RunError::Failed),
@@ -1621,6 +1644,17 @@ impl Jobs {
             return Err(RunError::NoRoom);
         };
         Ok(Some(Notes { page, grant, writable }))
+    }
+
+    /// A path as it was typed, as the space shows it: by where it is in the
+    /// pool, or as it is if it names another volume, or may be on one.
+    fn held(&self, path: &str, how: How) -> space::Held {
+        let at = At::typed(path);
+        let full = nacre_posix::path::Full::of(at.path.as_bytes()).ok().filter(|_| at.volume.is_none() && self.default.is_none());
+        match full.as_ref().and_then(|full| core::str::from_utf8(full.bytes()).ok()) {
+            Some(there) => space::Held { path: there.into(), how, here: true },
+            None => space::Held { path: path.into(), how, here: false },
+        }
     }
 
     /// Starts `start` and keeps it among the jobs.
@@ -1664,6 +1698,24 @@ impl Jobs {
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         let remembered = core::mem::take(&mut self.from_remembered);
+        if self.desktop {
+            // The same for the space, by where each thing is in the pool.
+            let how = |write| if write { How::Change } else { How::Read };
+            let mut holds = alloc::vec::Vec::new();
+            for folders in start.folders {
+                holds.extend(folders.paths.iter().enumerate().map(|(n, (opened, write))| match folders.there.get(n) {
+                    Some(path) => space::Held { path: path.clone(), how: how(*write), here: true },
+                    None => space::Held { path: opened.clone(), how: how(*write), here: false },
+                }));
+            }
+            let files = start.files.iter().filter(|(path, _)| input.is_none() || *path != INPUT_NAME).map(|(path, _)| *path);
+            holds.extend(files.chain(input.as_deref()).map(|path| self.held(path, How::Read)));
+            holds.extend(output.as_deref().map(|path| self.held(path, How::Change)));
+            // A library that the system ships is named, and not by its path.
+            let others = start.on_stick.iter().flat_map(|stick| &stick.paths).chain(&libraries);
+            holds.extend(others.map(|path| space::Held { path: path.clone(), how: How::Read, here: false }));
+            space::started(self.number, start.name.text(), domain, holds);
+        }
         if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered || window.is_some() {
             self.handed.push((self.number, Handed { input, output, paths: handed, libraries, remembered }));
         }
@@ -1842,7 +1894,8 @@ impl Jobs {
                     println!("shell: what this run changes will not be remembered");
                 }
             }
-            *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
+            let there = there.into_iter().map(|(path, _)| path).collect();
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: false, there });
         }
         if let Some((_, _, called, volume, path)) = pearl_folders.first() {
             if pearl_folders.iter().any(|(_, _, other, _, _)| other != called) {
@@ -1867,7 +1920,7 @@ impl Jobs {
             let slot = grant.slot();
             let (capability, number) = self.attended(|_| storage::grant(&paths, 0, slot).map_err(storage::stick_failure))?;
             let opened_as = pearl_folders.into_iter().map(|(_, opened, _, _, _)| (opened, false)).collect();
-            *folders = Some(Folders { capability, number, paths: opened_as, pearl: true });
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: true, there: alloc::vec::Vec::new() });
         }
         if let Some(&(volume, path, _)) = stick_folders.first() {
             // The session of the last look was replaced by the reading of any
@@ -1893,7 +1946,7 @@ impl Jobs {
                 self.stale_on_stick.push(number);
                 return Err(stick::said_on(self, &alloc::format!("{called}:"), failure).into());
             }
-            let Ok(capability) = derive(STICK, SEND | GRANT, number) else {
+            let Some(Ok(capability)) = user::stick::reader().map(|reader| derive(reader, SEND | GRANT, number)) else {
                 self.stale_on_stick.push(number);
                 self.ungrant();
                 return Err(Refusal::Said("no room to hand the folders over"));
@@ -2478,7 +2531,6 @@ impl Jobs {
             files: self.files.then_some(FILES),
             off: self.off.files_off(),
             stick: self.stick.then_some(STICK),
-            list: self.stick.then_some(user::stick::wiring::SHELL_LIST),
             argument: self.argument,
         }
     }
@@ -3695,15 +3747,24 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             writeln!(self, "console: {bytes} bytes in {batches} batches from rings: {taken} taken on, {refused} refused")?;
         }
         // Only where there is a screen and it has been drawn on.
-        if let Ok([last, longest, count]) = self.console.pictures()
+        if let Ok([last, longest, count, key]) = self.console.pictures()
             && count != 0
         {
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
+            if key != 0 {
+                writeln!(self, "console: the space's last key was on the screen after {key} us")?;
+            }
         }
         // What one start of a machine says of how fast its screen is written.
-        if let Ok(([width, height, stride, bytes], [blank, copy, picture])) = self.console.screen()
+        if let Ok(([width, height, stride, bytes], [blank, copy, picture, space])) = self.console.screen()
             && bytes != 0
         {
+            if let Some((us, blended)) = space::drawn() {
+                writeln!(self, "console: the space drawn in {us} us, {blended} pixels blended; copied whole in {space} us")?;
+            }
+            if let Some([draws, reads]) = space::stacks_free() {
+                writeln!(self, "console: the space's stacks: {draws} bytes of the drawing one never used, {reads} of the reading one")?;
+            }
             if picture != 0 {
                 writeln!(self, "console: screen program's picture copied whole in {picture} us")?;
             }
@@ -3738,7 +3799,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_STICK, user::stick::wiring::SHELL_LIST), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }
@@ -3759,6 +3820,9 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     let faults = hear_crashes(&boot)?;
     if argument & user::link::shell::WITH_DESK != 0 && desktop::start().is_err() {
         println!("shell: no program gets a window");
+    }
+    if argument & user::link::shell::WITH_DESK != 0 && space::start().is_err() {
+        println!("shell: no space is shown");
     }
     if waiting::start().is_err() {
         println!("shell: a long wait for a stick will not be said");
@@ -3894,6 +3958,7 @@ const _: () = assert!(user::mapping::apart(&[
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     desktop::SPOTS,
+    space::SPOTS,
     user::gui::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,

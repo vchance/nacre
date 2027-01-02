@@ -364,6 +364,8 @@ pub struct Session {
     /// A call was not answered within [`set_patience`]'s time: the session
     /// is gone, and whether that call's change was made is not known.
     pub silent: bool,
+    /// Opened by [`Session::open_apart`].
+    apart: bool,
 }
 
 /// The generation an answer to `label` carries, if it carries one: word 0 of
@@ -564,15 +566,29 @@ impl Session {
     /// call of the session: for one that must not wait for a service that
     /// does not answer.
     pub fn open_by(grant: u64, deadline: u64) -> Result<Session, Error> {
+        Self::open_as(grant, deadline, false)
+    }
+
+    /// As [`Self::open_by`], for a thread beside the one that the person's
+    /// commands run in: what was given up on in a command ([`set_patience`])
+    /// does not hold for it, only `deadline` does, and nothing that it gives
+    /// up on holds for a command. An answer it gets does tell the next command
+    /// that the service answers again.
+    pub fn open_apart(grant: u64, deadline: u64) -> Result<Session, Error> {
+        Self::open_as(grant, deadline, true)
+    }
+
+    fn open_as(grant: u64, deadline: u64, apart: bool) -> Result<Session, Error> {
         if !ARMED.swap(true, Relaxed) {
             guarded::arm().map_err(Error::Call)?;
         }
-        if given_up() {
+        if !apart && given_up() {
             return Err(Error::Call(crate::Error::TimedOut));
         }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
         let by = match PROBE.load(Relaxed) {
+            _ if apart => deadline,
             probe if probe != 0 && UNANSWERED.load(Relaxed) => deadline.min(clock().saturating_add(probe)),
             _ => until(deadline),
         };
@@ -611,6 +627,7 @@ impl Session {
             restarted: false,
             reopened: false,
             silent: false,
+            apart,
         })
     }
 
@@ -647,13 +664,13 @@ impl Session {
 
     /// One call on the session, given up as [`set_patience`] says.
     fn ask(&mut self, message: &Message, accept: u64) -> Result<Message, crate::Error> {
-        if given_up() {
+        if !self.apart && given_up() {
             // Not sent.
             self.silent = true;
             self.drop_side();
             return Err(crate::Error::TimedOut);
         }
-        let by = until(self.deadline);
+        let by = if self.apart { self.deadline } else { until(self.deadline) };
         let answer = call(self.endpoint, message, accept, by);
         if heard(&answer, by, self.deadline) {
             self.silent = true;

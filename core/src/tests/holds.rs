@@ -19,7 +19,7 @@
 use super::harness::{OK, Outcome, Rig};
 use crate::cap::{self, ObjectId, rights};
 use crate::object::Object;
-use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, call, kind, status};
+use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, MAX_THREADS, NO_SLOT, NONE, SWEEP_STEP, call, kind, status};
 use crate::space::USER_BASE;
 use crate::tally::{Tally, watch};
 use crate::timer::NEVER;
@@ -51,6 +51,8 @@ fn row(what: &str, counted: usize, bound: usize) {
 fn one() -> (Rig, usize) {
     let mut rig = Rig::new(8192);
     rig.scheduler.set_cores(2);
+    // As a kernel has it: the rig makes it less.
+    rig.scheduler.global().sweep_step = SWEEP_STEP;
     let budget = rig.budget(4000);
     let p = rig.spawn(&[], budget);
     (rig, p)
@@ -144,6 +146,16 @@ fn split(rig: &mut Rig, p: usize, pages: u64) -> (u64, ObjectId) {
     (slot, rig.object_in(p, slot).expect("a budget"))
 }
 
+/// Domains paid for as many budgets down as there can be, until `free` places
+/// are left.
+fn others_deep_down(rig: &mut Rig, p: usize, free: usize) {
+    let mut deep = B;
+    for k in 0..abi::budget::MAX_DEPTH {
+        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 20 * k, 0, 0])[1];
+    }
+    domains(rig, p, deep, free);
+}
+
 /// The longest hold of the `DESTROY` by `p` of the budget in `slot`.
 fn destroyed(rig: &mut Rig, p: usize, slot: u64) -> Tally {
     longest(|| assert_eq!(rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Reply(OK)))
@@ -231,6 +243,48 @@ fn deleting_a_capability_with_many_children() {
     row("deleting a capability: links", did.links, children + 24);
 }
 
+/// A `REVOKE` of one branch through every other table, each derived from the
+/// one before: what a hold that only closes looks at is the same however many
+/// there are. The hold that ends the first pass goes on to the leaf, which is
+/// as many links away as the branch is long, as the first hold always was.
+#[test]
+fn a_revoke_of_a_long_branch() {
+    const CORES: usize = 6;
+    let (mut rig, p) = one();
+    rig.scheduler.set_cores(CORES);
+    let others = domains(&mut rig, p, B, 0);
+    let root = made(&mut rig, p, B, kind::NOTIFICATION, 0);
+    let (mut from, mut at) = (rig.domain(p), root);
+    for &d in &others {
+        for _ in 0..S {
+            at = rig.scheduler.give(from, at, d, rights::ALL);
+            from = d;
+        }
+    }
+    let branch = (D - 1) * S;
+    rig.paused = true;
+    let (mut closing, mut taking) = (Tally::default(), Tally::default());
+    let (mut outcome, mut holds) = (Outcome::Blocked, 0);
+    while outcome == Outcome::Blocked {
+        let taken = rig.scheduler.metrics().capabilities_revoked();
+        let hold = longest(|| {
+            outcome = if holds == 0 { rig.call(p, call::REVOKE, [root, 0, 0, 0]) } else { rig.step(p) };
+        });
+        holds += 1;
+        if rig.scheduler.metrics().capabilities_revoked() == taken {
+            closing = closing.most(hold);
+        } else {
+            taking = taking.most(hold);
+        }
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, branch as u64, 0]));
+    let marks = 32 * CORES + 64;
+    // Four links for each mark it may make, and the mark.
+    row("a REVOKE that closes: links", closing.links, 5 * marks + 16);
+    println!("hold: a REVOKE that takes: links: {}, at most {}", taking.links, branch + 5 * marks + 200);
+    assert!(taking.links <= branch + 5 * marks + 200, "{} links", taking.links);
+}
+
 /// The contexts a domain paid for are looked for in every table when it ends.
 #[test]
 fn the_end_of_a_domain_that_pays_for_a_context() {
@@ -248,22 +302,33 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
     row("a payer's end: places", did.places, D * S + 9 * S);
 }
 
-/// Each step of a `DESTROY` looks at every domain, and at the budgets above
-/// each, for the ones that go.
+/// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
+/// for the ones that go: 17 objects each where all are as deep as can be. To end
+/// one looks at every domain besides, three times for what it asked or paid
+/// for, and each hold once for what is unmapped.
 #[test]
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
     let (sub, _) = split(&mut rig, p, 200);
-    // The others are paid for as many budgets down as there can be, and stay.
-    let mut deep = B;
-    for k in 0..abi::budget::MAX_DEPTH {
-        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 20 * k, 0, 0])[1];
-    }
-    domains(&mut rig, p, deep, 1);
+    others_deep_down(&mut rig, p, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY: domains", did.domains, 7 * D);
-    row("a step of a DESTROY: objects", did.objects, 2 * 17 * D);
+    row("a step of a DESTROY: domains", did.domains, 4 * D + 16);
+    row("a step of a DESTROY: objects", did.objects, 17 * 16 + 32);
+}
+
+/// The same where nothing runs on the budget: the pass over the domains, then
+/// its objects. The last reference to one and the end of the hold each look at
+/// every domain for what is unmapped.
+#[test]
+fn a_step_of_a_destroy_that_ends_nothing() {
+    let (mut rig, p) = one();
+    let (sub, _) = split(&mut rig, p, 20);
+    made(&mut rig, p, sub, kind::REPLY, 0);
+    others_deep_down(&mut rig, p, 0);
+    let did = destroyed(&mut rig, p, sub);
+    row("a step of a DESTROY that ends nothing: domains", did.domains, 2 * D + 16);
+    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 32);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading
@@ -273,6 +338,8 @@ fn the_end_of_a_domain_during_a_destroy() {
     let (mut rig, p) = one();
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
     let (_, t) = worker(&mut rig, p, child);
+    let space = rig.ok(p, call::DMA_CREATE, [B, 0, 0, 0])[1];
+    rig.ok(p, call::DOMAIN_GIVE, [child, space, 9, rights::ALL.into()]);
     let (sub, _) = split(&mut rig, p, 400);
     let doomed = domains(&mut rig, p, sub, 0).len();
     rig.paused = true;
