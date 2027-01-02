@@ -1245,6 +1245,8 @@ impl State {
             (Some(WindowRequest::Bare), Some(desktop)) => {
                 if desktop.no_space() {
                     self.text_again();
+                } else {
+                    notify(DESK_FRAMES, SHOWN);
                 }
                 true
             }

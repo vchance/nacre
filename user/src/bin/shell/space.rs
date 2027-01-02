@@ -56,26 +56,38 @@ const ROWS: usize = console::space::ROWS;
 /// The things held that are looked at, to see whether each is a folder.
 const LOOKED: usize = 64;
 
-/// The bits of the drawing thread's notification.
-const KEYS: u64 = 1;
-const NEWS: u64 = 2;
+// The shell has 64 places for capabilities, and eight programs in windows need
+// nearly all that are free: of its own the space keeps three while it is not
+// shown, its notification, what the threads are told by, and their stacks.
 
+/// The bits of the one notification: bit 0 is the lock's
+/// (`Mutex::with_first_bit`), then the console's signal and news for the
+/// drawing thread, and the reading thread's.
+const KEYS: u64 = 2;
+const NEWS: u64 = 4;
+const LOOK: u64 = 8;
+
+/// The pages of the two stacks, and of what lies between them. They are one
+/// object: under the lower one, the drawing thread's, nothing is mapped, so
+/// that an overflow faults; under the other lie `APART` pages that are
+/// nobody's, as many as it has itself.
 const DRAW_PAGES: usize = 16;
+const APART: usize = 8;
 const READ_PAGES: usize = 8;
-const DRAW_STACK: Spot = user::spot!(0x8004_0000, DRAW_PAGES * 4096);
-const READ_STACK: Spot = user::spot!(0x8006_0000, READ_PAGES * 4096);
+const STACK_PAGES: usize = DRAW_PAGES + APART + READ_PAGES;
+const STACKS: Spot = user::spot!(0x8004_0000, STACK_PAGES * 4096);
 const RING_AT: Spot = user::spot!(0x8008_0000, PAGE);
 const PICTURE: Spot = user::spot!(0x6400_0000, HEADER + (64 << 20));
 /// Where this module maps (`mapping::apart`).
-pub const SPOTS: &[Spot] = &[DRAW_STACK, READ_STACK, RING_AT, PICTURE];
+pub const SPOTS: &[Spot] = &[STACKS, RING_AT, PICTURE];
 
-/// The notification of the lock; 0 while there is no space.
-static LOCK: AtomicU64 = AtomicU64::new(0);
-/// What the drawing thread waits on, a capability that tells it of news, and
-/// what the reading thread waits on.
-static DRAWS: AtomicU64 = AtomicU64::new(0);
-static DRAW: AtomicU64 = AtomicU64::new(0);
-static READ: AtomicU64 = AtomicU64::new(0);
+/// The notification; 0 while there is no space.
+static NOTE: AtomicU64 = AtomicU64::new(0);
+/// The capability that signals both threads; each then looks whether it was
+/// meant: by [`FRESH`] the drawing thread, by [`WANTED`] the reading one.
+static TELLS: AtomicU64 = AtomicU64::new(0);
+static FRESH: AtomicU32 = AtomicU32::new(0);
+static WANTED: AtomicU32 = AtomicU32::new(0);
 /// Whether the space is on the screen.
 static SEEN: AtomicU32 = AtomicU32::new(0);
 /// Microseconds the last drawing took, and the pixels it blended.
@@ -157,14 +169,19 @@ static SPACE: Mutex<Space> = Mutex::new(Space::new());
 /// Runs `f` with what the threads share, and has both look at it again; not at
 /// all where there is no space.
 fn tell(f: impl FnOnce(&mut Shared)) {
-    let lock = LOCK.load(SeqCst);
-    if lock == 0 {
+    let note = NOTE.load(SeqCst);
+    if note == 0 {
         return;
     }
-    SHARED.with(lock, f);
-    for note in [&DRAW, &READ] {
-        let _ = signal(note.load(SeqCst));
-    }
+    SHARED.with_first_bit(note, f);
+    WANTED.store(1, SeqCst);
+    news();
+}
+
+/// There is something else to draw.
+fn news() {
+    FRESH.store(1, SeqCst);
+    let _ = signal(TELLS.load(SeqCst));
 }
 
 /// The program `number` runs, and was handed `holds`.
@@ -181,7 +198,7 @@ pub fn ended(number: u32) {
 /// The run `number` of `program` is remembered: what it changed, as far as it
 /// was looked at, of `total`, which is all of it if `whole`.
 pub fn remembered(number: u32, program: &str, folders: Vec<String>, lines: &[Line], total: usize, whole: bool, others: bool) {
-    if LOCK.load(SeqCst) == 0 {
+    if NOTE.load(SeqCst) == 0 {
         return;
     }
     let mut changes = Vec::new();
@@ -286,8 +303,7 @@ fn is_silent(error: &FileError) -> bool {
 /// that remembered runs were handed, the newest first, then the top of the
 /// pool and its folders. Each once.
 fn look(before: impl Fn(Folders)) -> Folders {
-    let lock = LOCK.load(SeqCst);
-    let (running, held, handed) = SHARED.with(lock, |shared| {
+    let (running, held, handed) = SHARED.with_first_bit(NOTE.load(SeqCst), |shared| {
         let running: Vec<u32> = shared.running().map(|program| program.number).collect();
         let here = shared.running().flat_map(|program| &program.holds).filter(|held| held.here);
         let held: Vec<String> = here.map(|held| held.path.clone()).take(LOOKED).collect();
@@ -363,32 +379,38 @@ fn look(before: impl Fn(Folders)) -> Folders {
 }
 
 extern "C" fn reader(note: usize) -> ! {
-    let lock = LOCK.load(SeqCst);
+    let note = note as u64;
     let put = |folders: Folders| {
-        let news = SHARED.with(lock, |shared| {
-            let news = shared.folders != folders;
+        let other = SHARED.with_first_bit(note, |shared| {
+            let other = shared.folders != folders;
             shared.folders = folders;
-            news
+            other
         });
-        if news {
-            let _ = signal(DRAW.load(SeqCst));
+        if other {
+            news();
         }
     };
+    let mut next = NEVER;
     loop {
-        let shown = SEEN.load(SeqCst) != 0;
-        let until = if shown { clock().saturating_add(AGAIN) } else { NEVER };
-        match wait_until(note as u64, 0, until) {
+        match wait_until(note, LOOK, next) {
             Ok(_) | Err(Error::TimedOut) => {}
             Err(_) => user::thread_exit(),
         }
-        if SEEN.load(SeqCst) != 0 {
-            let found = look(|early| {
-                if SHARED.with(lock, |shared| shared.folders.paths.is_empty()) {
-                    put(early);
-                }
-            });
-            put(found);
+        if SEEN.load(SeqCst) == 0 {
+            next = NEVER;
+            continue;
         }
+        // Told, or the time has come; else the signal was the other thread's.
+        if WANTED.swap(0, SeqCst) == 0 && clock() < next {
+            continue;
+        }
+        let found = look(|early| {
+            if SHARED.with_first_bit(note, |shared| shared.folders.paths.is_empty()) {
+                put(early);
+            }
+        });
+        put(found);
+        next = clock().saturating_add(AGAIN);
     }
 }
 
@@ -595,38 +617,91 @@ fn arrow(key: &[u8]) -> Option<Arrow> {
     })
 }
 
+/// Hands the console a new ring for the space's keys: the page's slot if it
+/// was taken, which it is at the start and while the space is on the screen.
+fn hand_ring(note: u64) -> Result<u64, Error> {
+    let page = allocate(1)?;
+    let handed = map(page, RING_AT.at(PAGE)).and_then(|()| {
+        let ring = derive(page, rights::READ | rights::WRITE, 0)?;
+        let keys = derive(note, rights::SIGNAL, KEYS).inspect_err(|_| {
+            let _ = delete(ring);
+        })?;
+        let taken = ask(CONSOLE, Request::Ring, [Some(ring), Some(keys)], clock().saturating_add(CONSOLE_PATIENCE));
+        for slot in [ring, keys] {
+            let _ = delete(slot);
+        }
+        if taken == Some(Reply::Done) { Ok(page) } else { Err(Error::Refused) }
+    });
+    if handed.is_err() {
+        drop_ring(page);
+    }
+    handed
+}
+
+/// The console keeps what signals it, and writes to the page no more.
+fn drop_ring(page: u64) {
+    let _ = revoke(page);
+    let _ = delete(page);
+}
+
+/// Has the console say that there is no memory for the space, if it waits.
+fn bare() {
+    let _ = ask(CONSOLE, Request::Bare, [None, None], clock().saturating_add(CONSOLE_PATIENCE));
+}
+
 extern "C" fn drawer(packed: usize) -> ! {
     // The screen's part, and how it keeps a colour.
     let (width, height) = (packed & 0xffff, packed >> 16 & 0xffff);
     let layout = font::Layout::from_code((packed >> 32) as u64);
-    let (note, lock) = (DRAWS.load(SeqCst), LOCK.load(SeqCst));
-    // SAFETY: the page mapped there by `start`, which stays.
-    let ring: Mapped<Plain> = unsafe { Mapped::new(RING_AT.here()) };
-    let mut keys = Receiver::default();
+    let note = NOTE.load(SeqCst);
+    let mut ring: Option<(u64, Receiver)> = None;
     let mut numbers = Numbers::default();
     let mut picture: Option<(Picture, usize)> = None;
     let mut at = None;
-    let (mut shown, mut beat) = (false, 0);
+    let (mut shown, mut beat, mut again) = (false, 0, false);
     loop {
         let until = if shown { beat } else { NEVER };
-        let bits = match wait_until(note, 0, until) {
-            Ok(bits) => bits,
-            Err(Error::TimedOut) => 0,
-            Err(_) => user::thread_exit(),
+        let bits = match core::mem::take(&mut again) {
+            true => KEYS,
+            false => match wait_until(note, KEYS | NEWS, until) {
+                Ok(bits) => bits,
+                Err(Error::TimedOut) => 0,
+                Err(_) => user::thread_exit(),
+            },
         };
+        let before = ring.is_some();
+        if !before {
+            if bits & KEYS == 0 {
+                continue;
+            }
+            match hand_ring(note) {
+                Ok(page) => ring = Some((page, Receiver::default())),
+                // The space is not on the screen.
+                Err(Error::Refused) => {}
+                Err(_) => bare(),
+            }
+        }
         // All that is there is taken before anything is done for it: only the
         // last face counts.
         let (mut came, mut arrows) = (false, Vec::new());
-        while let Ok(Some(event)) = keys.next(&ring) {
-            match event {
-                Event::Seen { shown: now } => {
-                    came |= now;
-                    shown = now;
+        if let Some((_, keys)) = &mut ring {
+            // SAFETY: the page is mapped there for as long as there is a ring.
+            let page: Mapped<Plain> = unsafe { Mapped::new(RING_AT.here()) };
+            while let Ok(Some(event)) = keys.next(&page) {
+                match event {
+                    Event::Seen { shown: now } => {
+                        came |= now;
+                        shown = now;
+                    }
+                    // What was lost may have been the face: a new ring begins
+                    // with it.
+                    Event::Lost => {
+                        shown = false;
+                        break;
+                    }
+                    Event::Key { len, bytes } => arrows.extend(arrow(&bytes[..usize::from(len).min(bytes.len())])),
+                    _ => {}
                 }
-                // What was lost may have been that it is shown.
-                Event::Lost => (shown, came) = (true, true),
-                Event::Key { len, bytes } => arrows.extend(arrow(&bytes[..usize::from(len).min(bytes.len())])),
-                _ => {}
             }
         }
         SEEN.store(u32::from(shown), SeqCst);
@@ -634,25 +709,34 @@ extern "C" fn drawer(packed: usize) -> ! {
             if let Some((picture, _)) = picture.take() {
                 picture.give_up();
             }
+            if let Some((page, _)) = ring.take() {
+                drop_ring(page);
+                // It may be on the screen again already: then the signal was
+                // taken with the one before.
+                again = before;
+            }
             continue;
         }
         if came {
             // The names of now are read.
-            let _ = signal(READ.load(SeqCst));
+            WANTED.store(1, SeqCst);
+            let _ = signal(TELLS.load(SeqCst));
         }
         let fresh = picture.is_none();
         if fresh {
             picture = Picture::new(width, height);
         }
         let Some((picture, dot)) = &mut picture else {
-            let _ = ask(CONSOLE, Request::Bare, [None, None], clock().saturating_add(CONSOLE_PATIENCE));
+            // The console goes to another face, and says so in the ring.
+            bare();
             shown = false;
             SEEN.store(0, SeqCst);
             continue;
         };
-        SPACE.with(lock, |space| {
-            if fresh || bits & NEWS != 0 {
-                SHARED.with(lock, |shared| build(space, shared, &mut numbers));
+        SPACE.with_first_bit(note, |space| {
+            let other = FRESH.swap(0, SeqCst) != 0 || fresh;
+            if other {
+                SHARED.with_first_bit(note, |shared| build(space, shared, &mut numbers));
             }
             let places = Places::of(space, picture.width, picture.height, *dot);
             let was = at;
@@ -660,7 +744,7 @@ extern "C" fn drawer(packed: usize) -> ! {
             for arrow in &arrows {
                 at = space.moved(at, *arrow, &places);
             }
-            if fresh || bits & NEWS != 0 || at != was {
+            if other || at != was {
                 picture.draw(space, at, layout, *dot);
             }
         });
@@ -683,27 +767,20 @@ pub fn start() -> Result<(), Error> {
     let Some(Reply::Size { width, height, layout }) = ask(CONSOLE, Request::Size, [None, None], deadline) else {
         return Err(Error::Refused);
     };
-    let (draw, read) = (create_notification(BUDGET)?, create_notification(BUDGET)?);
-    LOCK.store(create_notification(BUDGET)?, SeqCst);
-    DRAWS.store(draw, SeqCst);
-    DRAW.store(derive(draw, rights::SIGNAL, NEWS)?, SeqCst);
-    READ.store(read, SeqCst);
-    let page = allocate(1)?;
-    map(page, RING_AT.at(PAGE))?;
-    for (stack, pages, entry, argument) in [
-        (DRAW_STACK, DRAW_PAGES, drawer as extern "C" fn(usize) -> !, width as usize | (height as usize) << 16 | usize::from(layout) << 32),
-        (READ_STACK, READ_PAGES, reader as extern "C" fn(usize) -> !, read as usize),
+    let note = create_notification(BUDGET)?;
+    TELLS.store(derive(note, rights::SIGNAL, NEWS | LOOK)?, SeqCst);
+    map(allocate(STACK_PAGES)?, STACKS.at(STACK_PAGES * 4096))?;
+    // That there is a space: the console keeps the signal. Before the threads,
+    // which have the ring's place from then on.
+    drop_ring(hand_ring(note)?);
+    NOTE.store(note, SeqCst);
+    for (top, entry, argument) in [
+        (DRAW_PAGES, drawer as extern "C" fn(usize) -> !, width as usize | (height as usize) << 16 | usize::from(layout) << 32),
+        (STACK_PAGES, reader as extern "C" fn(usize) -> !, note as usize),
     ] {
-        map(allocate(pages)?, stack.at(pages * 4096))?;
         let thread = thread_create(BUDGET)?;
-        thread_start(thread, entry, stack.here() + pages * 4096, argument)?;
+        thread_start(thread, entry, STACKS.here() + top * 4096, argument)?;
         delete(thread)?;
     }
-    // Last, so that the key goes to the space only once it is there.
-    let (ring, note) = (derive(page, rights::READ | rights::WRITE, 0)?, derive(draw, rights::SIGNAL, KEYS)?);
-    let taken = ask(CONSOLE, Request::Ring, [Some(ring), Some(note)], deadline) == Some(Reply::Done);
-    for slot in [ring, note] {
-        let _ = delete(slot);
-    }
-    if taken { Ok(()) } else { Err(Error::Refused) }
+    Ok(())
 }

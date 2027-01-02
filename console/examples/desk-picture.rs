@@ -13,7 +13,8 @@
 //! fed the bytes of `FILE`, scrolled back `PAGES` and marked between two cells.
 //! `FOCUS`, which may end in `@X,Y` for the mouse's arrow there, is
 //! the number of the one with the keys, `shell` for the shell's pane or `0`
-//! for nobody, with `+copied` while copied text is held and then `+mark` for
+//! for nobody, with `+copied` while copied text is held (or `+bare` where there
+//! was no memory for the space) and then `+mark` for
 //! the test's square. A PPM picture of the
 //! screen QEMU emulates, whose first byte of a pixel is blue. **The shell's
 //! pane is not drawn**: what is below the strip over it is not compared.
@@ -176,9 +177,10 @@ fn main() {
         Some(focus) => (focus, true),
         None => (focus, rest.iter().any(|word| word == "mark")),
     };
-    let (focus, copied) = match focus.strip_suffix("+copied") {
-        Some(focus) => (focus, bar::COPIED),
-        None => (focus, ""),
+    let (focus, copied) = match (focus.strip_suffix("+copied"), focus.strip_suffix("+bare")) {
+        (Some(focus), _) => (focus, bar::COPIED),
+        (_, Some(focus)) => (focus, bar::NO_MEMORY),
+        _ => (focus, ""),
     };
     // `shell:NAME`: the shell's pane, and program NAME has the terminal.
     let (focus, lent) = match focus.split_once(':') {

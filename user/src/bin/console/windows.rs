@@ -73,6 +73,11 @@ impl Events {
         }
     }
 
+    /// Signals whoever reads it, also where nothing could be written.
+    pub fn wake(&self) {
+        let _ = signal(self.note);
+    }
+
     /// As [`Events::send`], for what may be dropped.
     fn send_spare(&mut self, event: Event) {
         // SAFETY: as for `send`.
@@ -82,7 +87,7 @@ impl Events {
         }
     }
 
-    fn give_up(self) {
+    pub fn give_up(self) {
         // Deleting what it was mapped through takes the mapping.
         let _ = delete(self.memory);
         let _ = delete(self.note);

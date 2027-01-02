@@ -1360,6 +1360,13 @@ impl Jobs {
         let text = start.console
             && self.argument & user::link::shell::WITH_TERM != 0
             && (self.term_asked || desktop::from_pane());
+        // Then the shell's own console is not lent, and its place in the table is free for the start.
+        let lent = if text {
+            let _ = delete(lent);
+            None
+        } else {
+            Some(lent)
+        };
         // Its window is there, at the console and in the picture, before it runs.
         let window = match (start.window, text) {
             (false, false) => None,
@@ -1372,7 +1379,9 @@ impl Jobs {
                     let _ = writeln!(self, "{ERROR}no window for it: eight are open (Enter closes an ended one), or it is not taken{PLAIN}");
                     let _ = destroy(budget);
                     let _ = delete(budget);
-                    let _ = delete(lent);
+                    if let Some(lent) = lent {
+                        let _ = delete(lent);
+                    }
                     return Err(RunError::Failed);
                 };
                 Some(window)
@@ -1381,8 +1390,9 @@ impl Jobs {
         // The console, the budget and the files of the command line, and
         // nothing else.
         let mut capabilities = alloc::vec![Give { from: budget, to: abi::BUDGET_SLOT as u64, rights: SPEND, badge: 0 }];
-        if start.console {
-            let from = window.filter(|w| w.text).and_then(|w| w.caps[0]).unwrap_or(lent);
+        if start.console
+            && let Some(from) = window.filter(|w| w.text).and_then(|w| w.caps[0]).or(lent)
+        {
             capabilities.push(Give { from, to: LENT_CONSOLE, rights: SEND | GRANT, badge: 0 });
         }
         for (i, &(_, memory)) in start.files.iter().enumerate() {
@@ -1560,8 +1570,8 @@ impl Jobs {
             Ok(spawned) => {
                 let _ = delete(spawned.thread);
                 if start.console && !text {
-                    self.lent = Some(lent);
-                } else {
+                    self.lent = lent;
+                } else if let Some(lent) = lent {
                     // Nobody was lent it: a slot of the shell's own table is not kept for each helper.
                     let _ = revoke(lent);
                     let _ = delete(lent);
@@ -1597,8 +1607,10 @@ impl Jobs {
                 if let Some(status) = status {
                     let _ = delete(status);
                 }
-                let _ = revoke(lent);
-                let _ = delete(lent);
+                if let Some(lent) = lent {
+                    let _ = revoke(lent);
+                    let _ = delete(lent);
+                }
                 match failure {
                     Failure::Call(e) => Err(why(e.error)),
                     _ => Err(RunError::Failed),

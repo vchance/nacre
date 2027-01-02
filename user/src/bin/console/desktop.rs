@@ -43,6 +43,8 @@ pub struct Desktop {
     space_keys: Option<Events>,
     /// When the space was last gone to.
     opened: u64,
+    /// It came in the place of the last window, and nobody asked for it.
+    after_windows: bool,
     /// Why it was left without the person's asking, until they go somewhere.
     space_says: &'static str,
     /// What is said of a command of the shell's that has worked for a while.
@@ -71,6 +73,7 @@ impl Desktop {
             space: Source::new(SPACE),
             space_keys: None,
             opened: 0,
+            after_windows: false,
             space_says: "",
             busy: "",
             windows: Manager::default(),
@@ -167,6 +170,7 @@ impl Desktop {
     /// Goes to `face`: false if there is no picture to show there.
     fn go(&mut self, face: Face, now: u64) -> bool {
         self.space_says = "";
+        self.after_windows = false;
         if face == Face::Work && !self.desk.begin(now) {
             self.line();
             return false;
@@ -185,6 +189,10 @@ impl Desktop {
         if face == Face::Space {
             self.opened = now;
             self.space_event(Event::Seen { shown: true });
+            // The shell may have no ring now: it then hands in a new one.
+            if let Some(events) = &self.space_keys {
+                events.wake();
+            }
         }
         self.line();
         true
@@ -196,14 +204,24 @@ impl Desktop {
         self.face != Face::Text && self.go(Face::Text, clock())
     }
 
-    /// Takes on the ring of the space's keys, once: the capabilities are the
-    /// desktop's if it answers true.
+    /// Takes on the ring of the space's keys: the first says that the shell
+    /// can show the space, and while that is shown each new one takes the
+    /// place of the one before, as the shell has a ring only then. The
+    /// capabilities are the desktop's if it answers true.
     pub fn attach_space(&mut self, memory: u64, note: u64) -> bool {
-        if self.space_keys.is_some() {
+        let first = self.space_keys.is_none();
+        if !first && self.face != Face::Space {
             return false;
         }
+        if let Some(before) = self.space_keys.take() {
+            before.give_up();
+        }
         self.space_keys = Events::open(memory, note, Events::SPACE);
-        self.line();
+        if first {
+            self.line();
+        } else {
+            self.space_event(Event::Seen { shown: true });
+        }
         self.space_keys.is_some()
     }
 
@@ -239,14 +257,20 @@ impl Desktop {
         self.leave_space(bar::NO_MEMORY)
     }
 
+    /// Where the space came in the last window's place, the screen program's
+    /// still picture takes its own: the person did not ask for the text, and
+    /// what they are still typing would be a command there.
     fn leave_space(&mut self, why: &'static str) -> bool {
         if self.face != Face::Space {
             return false;
         }
-        self.go(Face::Text, clock());
+        let text = !(self.after_windows && self.go(Face::Work, clock()));
+        if text {
+            self.go(Face::Text, clock());
+        }
         self.space_says = why;
         self.line();
-        true
+        text
     }
 
     /// What is said of a command of the shell's that works, empty for none.
@@ -391,6 +415,7 @@ impl Desktop {
             // text, where what the person is still typing would be a command.
             if self.windows.is_empty() && self.face == Face::Work && self.space_keys.is_some() {
                 self.go(Face::Space, clock());
+                self.after_windows = true;
             }
         }
         removed
@@ -496,8 +521,8 @@ impl Desktop {
                 } else {
                     Step::Gone
                 };
-                if step == Step::Gone {
-                    self.leave_space(bar::NO_SPACE);
+                if step == Step::Gone && !self.leave_space(bar::NO_SPACE) {
+                    return Step::More;
                 }
                 step
             }

@@ -7993,8 +7993,20 @@ def desk_windows_session(screen):
     monitor.type("g")
     windows(64, (64, "late", "g", ""))
 
-    # A program that ends takes its window with it, with nobody typing a command; the space comes in the last one's place.
+    # A program that ends takes its window with it, with nobody typing a command. The space would come in the last one's place,
+    # but this small machine has no memory for it: a program with a window has 2 MiB and its picture, and keeps them until the
+    # shell's next command, so the one that crashed and this one still have theirs. What comes then is the still picture, not the
+    # prompt, and the line says why.
     monitor.type("Q")
+    windows("0+bare")
+    before = len(screen.output())
+    monitor.type("list\r")
+    time.sleep(2)
+    if "running:" in screen.output()[before:]:
+        raise OSError("a line typed where the last window was reached the shell")
+    to_text()
+    screen.command("list", "running:")
+    monitor.key("ctrl-bracket_right")
     screen.space(["slab|", "name|big"])
     to_text()
     screen.command("list", "running:")
