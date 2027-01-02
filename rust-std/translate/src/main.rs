@@ -111,7 +111,7 @@ fn main() {
         if room < sys::OUTPUT_MOST {
             let most = sys::OUTPUT_MOST >> 20;
             end(format_args!(
-                "the compiled file has {size} bytes, more than the output holds ({holds} MiB); `run FILE.wasm` takes up to {most} MiB where the computer has the memory"
+                "the compiled file has {size} bytes, more than the output holds ({holds} MiB): `run FILE.wasm` makes a translation of up to {most} MiB where the computer has the memory for it"
             ));
         }
         end(format_args!("the compiled file has {size} bytes, more than the output holds ({holds} MiB), which is the most there is"));

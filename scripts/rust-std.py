@@ -157,6 +157,7 @@ FILES = [
     ("abi/src/lib.rs", "pal/nacre/abi.rs"),
     ("start/src/lib.rs", "pal/nacre/start.rs"),
     ("start/src/wasm.rs", "pal/nacre/start/wasm.rs"),
+    ("start/src/translation_most.rs", "pal/nacre/start/translation_most.rs"),
     ("rt/src/blocks.rs", "pal/nacre/blocks.rs"),
     ("rust-std/sys/alloc.rs", "alloc/nacre.rs"),
     ("rust-std/sys/stdio.rs", "stdio/nacre.rs"),
@@ -191,7 +192,7 @@ PORTED = [
 PLACE = "loader/src/place.rs"
 # Every file of the repository that goes into `std` or into a program from outside rust-std/, or that a check here reads
 # (scripts/ci-changed.py).
-COPIED = [name for name, _ in FILES] + [name for name, _, _ in PORTED] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", "start/src/translation_most.rs", *PINNED_WITH.values()]
+COPIED = [name for name, _ in FILES] + [name for name, _, _ in PORTED] + [PLACE, "abi/Cargo.toml", "wasm/engine/src/config.rs", "wasm/engine/src/kind.rs", *PINNED_WITH.values()]
 
 
 # What may pass to rustup and cargo, as the build of `tls` (kernel/build.rs, TLS_ENV): nothing else of the caller's can

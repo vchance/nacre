@@ -2224,6 +2224,19 @@ impl Jobs {
     }
 
     /// Prints why the program is not started with what it was to have.
+    /// A compiled WebAssembly program, or one just translated, that `pages` do not hold: it needs `least` bytes. Said in the words of a
+    /// run under a policy where `policy`.
+    fn short_of_memory(&mut self, pages: usize, least: usize, policy: bool) -> Refusal {
+        let how = if policy {
+            alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
+        } else {
+            alloc::format!("give it --mem {}M or more", least >> 20)
+        };
+        self.cannot(format_args!(
+            "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
+            pages * 4
+        ))
+    }
     fn cannot(&mut self, why: core::fmt::Arguments<'_>) -> Refusal {
         self.failed += 1;
         match writeln!(self, "{ERROR}{why}{PLAIN}") {
@@ -3193,15 +3206,8 @@ impl System for Jobs {
                         }
                         if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
-                            let how = if shell.showing.is_some() {
-                                alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
-                            } else {
-                                alloc::format!("give it --mem {}M or more", least >> 20)
-                            };
-                            return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
-                                pages * 4
-                            )));
+                            let policy = shell.showing.is_some();
+                            return Err(shell.short_of_memory(pages, least, policy));
                         }
                         // A guard: the read of the file refuses first, at the same number (`storage::PROGRAM_MOST`).
                         if file.bytes > COMPONENT_MOST {
@@ -3318,6 +3324,13 @@ impl System for Jobs {
                 }
                 // Watched as a command is: Ctrl-C stops the translation (the watch of the reading ended with it).
                 let (translated, length, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                // Memory that was said, by `--mem` or a policy, and is too little for a compiled file of these bytes: refused as one is.
+                // Only now are the bytes known; the translation is kept, so the next start is quick.
+                let least = component_least(length);
+                if (launch.mem.is_some() || by_policy) && pages < least / 4096 {
+                    let _ = delete(translated);
+                    return Err(self.short_of_memory(pages, least, by_policy));
+                }
                 // The runner runs it where it lies: nobody may be able to write it from here on (`seal_component`); this shell gives up its own right, and
                 // the translator has ended.
                 let translated = self.seal_component(translated, OUTPUT_AT, length, plain.component, None)?;
