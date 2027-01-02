@@ -15,6 +15,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --full [--nvme-off] REVISION
        scripts/laptop-stick.py --full-pearl REVISION
        scripts/laptop-stick.py --full-desk REVISION
+       scripts/laptop-stick.py --full-desk-usb REVISION
        scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION
        scripts/laptop-stick.py --everyday RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full-write --wasm RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
@@ -46,6 +47,10 @@ With --full-desk the kernel is REVISION's `full-desk`, the first desktop (docs/d
 the files, with no network and no USB driver, and the built-in PS/2 keyboard. Its NVMe driver is read-only and it holds no serial number. It is built
 with no NACRE_* variable of the caller's, says its revision at the start, and is refused unless `check_desk_image` passes: see there. It leaves
 target/laptop/fulldesk-<rev>/EFI and target/laptop/nacre-fulldesk-<rev>.img; `pearl-stick.yml` builds it on a hosted runner too.
+
+With --full-desk-usb the kernel is REVISION's `full-desk-usb` (docs/design-ui.md 9d): the same desktop with a USB keyboard and a USB mouse on the
+ports that `usb-keyboard=` and `usb-mouse=` of the stick's EFI/BOOT/NACRE.CFG name, and no network and no stick's driver. It is refused by the same
+check, which asks for the mouse's driver in it and refuses it in `--full-desk`'s. It leaves fulldeskusb-<rev>/EFI and nacre-fulldeskusb-<rev>.img.
 
 With --full-wasm the kernel is the same plain read-only `full`, built with the SHA-256 of two files
 (RUNNER, the WebAssembly runner, and TRANSLATOR, the translator: docs/design-wasm-direct.md section 7), which it
@@ -698,15 +703,21 @@ def check_pearl_image(image, matrix):
 
 # A line of the screen program `desk` (user/src/bin/desk.rs), which only a desktop kernel embeds.
 DESK_MARK = b"the console refused the picture"
+# A line of `usbmouse` (user/src/bin/usbmouse.rs), which only `full-desk-usb` embeds.
+USB_MOUSE_MARK = b"usbmouse: the mouse is gone"
 
 
-def check_desk_image(image, matrix, revision):
-    """Raises `Refused` unless the kernel image is `full-desk` of `revision`: the desktop (the screen program in it), all that `check_full_image`
-    holds of a plain `full` (the read-only NVMe driver, no serial number and no write gate, none of the write marks, no test's hooks or stops), no
-    options compiled in, and the revision said exactly once."""
+def check_desk_image(image, matrix, revision, usb=False):
+    """Raises `Refused` unless the kernel image is `full-desk` of `revision`, or with `usb` its `full-desk-usb`: the desktop (the screen program in
+    it), the USB mouse's driver exactly if `usb`, all that `check_full_image` holds of a plain `full` (the read-only NVMe driver, no serial number
+    and no write gate, none of the write marks, no test's hooks or stops), no driver of a network or of a stick, no options compiled in, and the
+    revision said exactly once."""
     check_full_image(image, matrix)
+    refuse_marks(image, matrix.NET_STICK_MARKS)
     if DESK_MARK not in image:
         raise Refused("the image holds no screen program: not a desktop")
+    if (USB_MOUSE_MARK in image) != usb:
+        raise Refused("the image holds no driver of a USB mouse" if usb else "the image holds the driver of a USB mouse: not `full-desk`")
     if image.count(NO_BUILT_IN) != 1:
         raise Refused("the image does not say that no options are compiled in")
     built = f"built from revision {revision};".encode()
@@ -717,6 +728,11 @@ def check_desk_image(image, matrix, revision):
 DESK_INSTRUCTIONS = """
 This kernel writes nothing: no drive, no stick, no firmware variable. Copy the EFI folder onto an ordinary FAT32 stick. Start the PC, press F12 and
 choose the stick. What to type and what to look at: docs/hardware.md, "The desktop"."""
+
+
+DESK_USB_INSTRUCTIONS = """
+This kernel writes nothing: no drive, no stick, no firmware variable. Copy the EFI folder onto an ordinary FAT32 stick. The USB mouse and keyboard
+work only on the ports EFI/BOOT/NACRE.CFG names: docs/hardware.md, "The desktop with a USB mouse", says how to find them."""
 
 
 def never_in_full(matrix, wasm=False):
@@ -983,7 +999,8 @@ def main():
     bench = arguments[:1] == ["--nvme-bench"]
     full_wasm = arguments[:1] == ["--full-wasm"]
     full_pearl = arguments[:1] == ["--full-pearl"]
-    full_desk = arguments[:1] == ["--full-desk"]
+    desk_usb = arguments[:1] == ["--full-desk-usb"]
+    full_desk = arguments[:1] == ["--full-desk"] or desk_usb
     full = arguments[:1] == ["--full"] or full_wasm or full_pearl or full_desk
     everyday = arguments[:1] == ["--everyday"]
     full_write = arguments[:1] == ["--full-write"] or everyday
@@ -1047,19 +1064,19 @@ def main():
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
     what = "reporting with" if report or nvme or usb or save or nvme_save or rt else "writing with" if write else \
-        "building `full-pearl` of" if full_pearl else "building `full-desk` of" if full_desk else "building `full` of" if full else "building the everyday kernel, which writes the drive and Pearl sticks, of" if everyday else \
+        "building `full-pearl` of" if full_pearl else "building `full-desk-usb` of" if desk_usb else "building `full-desk` of" if full_desk else "building `full` of" if full else "building the everyday kernel, which writes the drive and Pearl sticks, of" if everyday else \
         "building the `full` that writes the drive, of" if full_write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "fullpearl" if full_pearl else "fulldesk" if full_desk else "full" if full else "everyday" if everyday else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "fullpearl" if full_pearl else "fulldeskusb" if desk_usb else "fulldesk" if full_desk else "full" if full else "everyday" if everyday else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
     build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or rt or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("nvme-save", "NACRE_NVME_SAVE_REV") if nvme_save else \
         ("rt-report", "NACRE_RT_REPORT_REV") if rt else \
-        ("hw-report", "NACRE_REPORT_REV") if report else (("full-pearl" if full_pearl else "full-desk" if full_desk else "full"), "NACRE_FULL_REV") if full else ("full-everyday" if everyday else "full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
+        ("hw-report", "NACRE_REPORT_REV") if report else (("full-pearl" if full_pearl else "full-desk-usb" if desk_usb else "full-desk" if full_desk else "full"), "NACRE_FULL_REV") if full else ("full-everyday" if everyday else "full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
     environment = {k: v for k, v in os.environ.items() if not compiles(k)}
     environment[variable] = short
     # Options in the shell are not this stick's.
@@ -1116,7 +1133,7 @@ def main():
             sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
     if full_desk:
         try:
-            check_desk_image(data, matrix, short)
+            check_desk_image(data, matrix, short, desk_usb)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's PC")
     if full and not full_pearl and not full_desk:
@@ -1179,6 +1196,9 @@ def main():
         print("made: `full-pearl`: it reads the Nacre pool of the PC's NVMe drive and cannot write it (no serial number, no write gate in it), and writes inside a Pearl pool on a USB stick and nothing else")
     elif nvme_off:
         print("made: `full` with nvme=off compiled in: it claims no NVMe drive, with or without Secure Boot")
+    elif desk_usb:
+        print("made: `full-desk-usb`: it reads the Nacre pool of the PC's NVMe drive and cannot write it; a USB mouse and keyboard on named ports; no network")
+        print(DESK_USB_INSTRUCTIONS)
     elif full_desk:
         print("made: `full-desk`: it reads the Nacre pool of the PC's NVMe drive and cannot write it; no network, no USB")
         print(DESK_INSTRUCTIONS)

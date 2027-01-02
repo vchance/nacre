@@ -6,7 +6,10 @@
 //! writes, which that client would else learn of from nobody: reads may still
 //! show them, and its own next flush may succeed. The block service and the
 //! storage manager each keep one of these, by client badge, not by session: a
-//! client that opens its session again is told all the same.
+//! client that opens its session again is told all the same. One that has a
+//! session for each part of its volume is one client ([`crate::client_of`]), is
+//! told once, and is forgotten only when its last part is released: one part may
+//! leave while another has a failure to hear of.
 
 /// The most clients remembered at once. Only one with something to say is, so
 /// this is far more than [`crate::MAX_SESSIONS`].
@@ -152,6 +155,26 @@ mod tests {
         assert!(!u.take_failure(CLEAN), "a client with no writes is not disturbed");
         assert!(u.take_failure(A));
         assert!(!u.take_failure(A), "once");
+    }
+
+    /// The file service has a session for each part of its volume. Whichever of
+    /// them wrote, and whichever it asks first, it hears once of a flush that
+    /// failed for another; and to let one part go takes nothing from it.
+    #[test]
+    fn a_client_with_several_parts_is_told_once() {
+        use crate::{client_badge, client_of, part_badge};
+        let part = |n| client_of(part_badge(client_badge(1), n));
+        let mut u = Unflushed::new();
+        u.wrote(part(1));
+        u.flush_failed(B);
+        assert!(u.take_failure(part(0)));
+        for n in 0..4 {
+            assert!(!u.take_failure(part(n)), "told twice, by part {n}");
+        }
+        u.wrote(part(2));
+        u.flushed();
+        u.flush_failed(B);
+        assert!(!u.take_failure(part(2)), "one flush covers every part");
     }
 
     #[test]

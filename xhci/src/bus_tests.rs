@@ -2050,3 +2050,45 @@ fn the_network_port_named_later() {
         assert_eq!(bound, named == PortPath::root(NET), "{named:?}");
     }
 }
+
+/// A receiver that carries a wireless keyboard and mouse: one device with a boot keyboard and a boot mouse, on the port that
+/// both options name. Each interface is bound and has its own session, side by side. One of them that is ended cannot be
+/// opened again while the other is open and has been used: the device is not reset under its feet.
+#[test]
+fn a_keyboard_and_a_mouse_in_one_receiver_are_both_served() {
+    let named = Named {
+        keyboard: PortPath::root(KBD),
+        net: None,
+        mouse: PortPath::root(KBD),
+    };
+    let mut rig = rig_named(Fake::for_bus(), named);
+    let mut device = keyboard();
+    device.configs[0] = sets::hex(
+        "09023b00020108a032
+         090400000103010100 092111010001223f00 07058103080007
+         090401000103010200 092111010001223f00 07058203080007",
+    );
+    rig.fake.attach(KBD, device);
+    rig.run(SEC);
+    let id = rig.id(KBD);
+    let bindings = rig.bus.device(id).unwrap().bindings.unwrap();
+    let kinds: Vec<Kind> = bindings
+        .iter()
+        .filter_map(|(_, outcome)| match outcome {
+            Bound::Bound(grant) => Some(grant.kind()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [Kind::Keyboard, Kind::Mouse]);
+    let keys = rig.bus.open(id, 0, region(0)).expect("the keyboard's");
+    let pointer = rig.bus.open(id, 1, region(1)).expect("the mouse's beside it");
+    assert_eq!(rig.submit(keys, 1, input(0x81, 0, 8)), Ok(()));
+    assert_eq!(rig.submit(pointer, 2, input(0x82, 0, 8)), Ok(()));
+    // The mouse's driver ends and is started again.
+    rig.bus.close(pointer);
+    rig.run(SEC);
+    assert_eq!(
+        rig.bus.open(id, 1, region(2)).unwrap_err().0,
+        Refused::Busy
+    );
+}

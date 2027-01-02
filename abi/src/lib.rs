@@ -62,7 +62,8 @@ pub mod call {
     /// the caller can be preempted between, and a part of the object may be
     /// seen mapped by other threads before the call answers. `GONE` if the
     /// capability is deleted, moved or revoked, or the object destroyed,
-    /// before the last page is mapped; any failure leaves nothing mapped.
+    /// or a `REVOKE` has reached the capability, before the last page is
+    /// mapped; any failure leaves nothing mapped.
     ///
     /// Version 3.6, the unmap notice (`docs/ipc.md` 4.15): the call reads
     /// two more words, (memory, address, notification, bits). With `bits`
@@ -90,10 +91,17 @@ pub mod call {
     pub const MAP: u64 = 6;
     /// (slot) -> how many capabilities were deleted. Deletes everything
     /// derived from the one in `slot`, and the mappings and fault handlers that
-    /// came from it, a few at a time: the caller can be preempted, and each
-    /// capability works until the walk reaches it. `GONE` if the capability
+    /// came from it, a few at a time: the caller can be preempted. One that is
+    /// not done at once first goes over everything it is to delete, and from
+    /// the moment it has *reached* a capability, adding to it and passing it on
+    /// answer `GONE`: `DERIVE` and `DOMAIN_GIVE` of it, a message that carries
+    /// it (copied or with `info::MOVE`), `MAP`, `MAP_INTO` and `DMA_MAP` of it,
+    /// `REGION_ATTACH` and `FAULT_HANDLER` with it. What was there goes on
+    /// working until it is deleted: the capability is used, its mappings are
+    /// read. If the walk is broken off, as its thread ends or it answers
+    /// `GONE`, what is left works again in full. `GONE` if the capability
     /// stops being in `slot` before the walk is done (another thread deleted or
-    /// moved it, or another revocation reached it): the walk stops there.
+    /// moved it, or another revocation deleted it): the walk stops there.
     pub const REVOKE: u64 = 7;
     /// (budget, pages, destination): a new memory object, paid for by the
     /// budget, with the read, write and execute rights (no mapping has both of
@@ -142,7 +150,8 @@ pub mod call {
     pub const DELETE: u64 = 11;
     /// (slot, rights to keep, badge: 0 keeps the source's, destination): a new
     /// capability for the same object, in slot `destination`, with fewer
-    /// rights, and a badge if the source has none.
+    /// rights, and a badge if the source has none. `GONE` if the object is
+    /// destroyed, or a `REVOKE` has reached the source.
     pub const DERIVE: u64 = 12;
     /// () -> nanoseconds on the monotonic clock
     pub const CLOCK: u64 = 13;
@@ -152,6 +161,10 @@ pub mod call {
     /// `accept` slots from `base` (see `RECEIVE`).
     pub const CALL: u64 = 14;
     /// As `CALL`, and returns only a status: waits only for a receiver.
+    ///
+    /// Of every message, an answer too: `GONE` if a capability in it has been
+    /// deleted or a `REVOKE` has reached it by the time the message is
+    /// delivered. Nothing of it is.
     pub const SEND: u64 = 15;
     /// (endpoint | reply << 16 | accept << 32 | base << 48, -, -, deadline) ->
     /// (info, slots, badge, m0..m3 at r4..r7). The receiver names a window of
@@ -239,7 +252,7 @@ pub mod call {
     /// slot `here` is empty; `NOT_PERMITTED` without the right, for a reply
     /// object (which cannot be derived) or for a second badge; `INVALID` if
     /// `there` is not a slot; `OCCUPIED` if it is taken; `GONE` if the domain
-    /// is ending or has ended.
+    /// is ending or has ended, or a `REVOKE` has reached the source.
     pub const DOMAIN_GIVE: u64 = 25;
     /// (domain, memory, address, rights): maps the memory object in slot
     /// `memory` of the caller's table into the domain's address space, as
@@ -256,9 +269,9 @@ pub mod call {
     /// memory or already mapped; `NO_MEMORY` if its budget cannot pay for the
     /// page tables or the mapping's record (a domain holds as many mappings
     /// as its budget pays for: there is no `FULL` from version 3.0); `GONE`
-    /// if it is ending or has ended, or the capability is being deleted, and
-    /// as `DESTROY` says. Executable pages are synchronised with the
-    /// instruction cache when mapped, so write them before.
+    /// if it is ending or has ended, or the capability is being deleted or a
+    /// `REVOKE` has reached it, and as `DESTROY` says. Executable pages are
+    /// synchronised with the instruction cache when mapped, so write them before.
     pub const MAP_INTO: u64 = 26;
     /// (domain): ends the domain, as `EXIT` by one of its threads would: its
     /// capabilities are of no use at once, its threads are ended, and its
@@ -323,8 +336,9 @@ pub mod call {
     /// one given, or of an ancestor, removes it, and if the endpoint closes it
     /// counts as none. `NO_CAPABILITY` if either slot holds nothing of the
     /// right kind; `NOT_PERMITTED` without the right, or for a second badge;
-    /// `GONE` if the thread or domain is ending or has ended, and as
-    /// `DESTROY` says. See `super::fault` for the message and the answer.
+    /// `GONE` if the thread or domain is ending or has ended, or a `REVOKE` has
+    /// reached the endpoint capability, and as `DESTROY` says. See
+    /// `super::fault` for the message and the answer.
     pub const FAULT_HANDLER: u64 = 34;
     /// (budget): destroys the budget in the slot and every budget split from
     /// it, and everything they paid for (`docs/teardown.md`): their domains are
@@ -580,7 +594,8 @@ pub mod call {
     /// address not page aligned, a window that would end above
     /// `dma::ADDRESS_LIMIT` or touch `dma::INTERRUPTS`, or an object too
     /// large; `OCCUPIED` if it would overlap a window; `FULL` at
-    /// `dma::WINDOWS` windows. The window keeps the memory, and goes with
+    /// `dma::WINDOWS` windows; `GONE` if a `REVOKE` has reached the capability
+    /// in `memory`. The window keeps the memory, and goes with
     /// the capability in `memory` (`DELETE`, `REVOKE` of an ancestor, the
     /// domain's end), with `DMA_UNMAP`, and with the space. Whichever way,
     /// the device can no longer reach the pages before they are used again.
@@ -672,7 +687,8 @@ pub mod call {
     /// The deadline is a relative interval in ns, or NEVER.
     pub const REGION_CREATE: u64 = 61;
     /// (region, source0, source1, endpoint, badge). NO_SLOT omits a source.
-    /// `GONE` if the endpoint is closed, and as `DESTROY` says.
+    /// `GONE` if the endpoint is closed or a `REVOKE` has reached a source or
+    /// the endpoint, and as `DESTROY` says; what was attached before stays.
     pub const REGION_ATTACH: u64 = 62;
     /// (region, page, source, object_page, count, access). Count is 1..=512.
     pub const REGION_MAP: u64 = 63;

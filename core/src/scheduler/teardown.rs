@@ -296,6 +296,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     pub(super) fn clear_work(&mut self, t: usize) {
         let work = self.s.thread(t).work.take();
+        self.g.tree.stop_closing(t);
         self.s.working.fetch_and(!(1 << t), Relaxed);
         match work {
             Some(Work::Destroy(budget)) => self.release(budget),
@@ -542,6 +543,7 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.dying = true;
             thread.running
         };
+        self.g.tree.stop_closing(t);
         s.cancel(t, None, Filter::Any, &How::Quiet);
         if held {
             H::kick(s.thread(t).last_core);
