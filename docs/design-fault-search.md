@@ -1,15 +1,15 @@
 # Design: who can answer a fault, without reading every table (step K3)
 
-Status: reviewed 2027-01-02, third version. The first of the pull requests of section
-9 is built (`core/src/scheduler/answerers.rs`). The priority rules of section 6 are
-still open. Step K3 of
+Status: reviewed 2027-01-02, third version. The first two of the pull requests of
+section 9 are built (`core/src/scheduler/answerers.rs`, and `Search` in `faults.rs`).
+The priority rules of section 6 are still open. Step K3 of
 `docs/plan-more-programs.md`; its conditions are in section 6 there. The limits
 go up (K5, K7) only if this holds. Section 11 says what the first version had
 wrong.
 
-## 1. What is wrong today
+## 1. What was wrong
 
-A fault that nobody can answer ends its domain (`docs/faults.md`, "Chains
+As it was before the second pull request of section 9. A fault that nobody can answer ends its domain (`docs/faults.md`, "Chains
 end"). To find out, `Search` (`core/src/scheduler/faults.rs`) reads every slot
 of every capability table and every thread. It is run again for every fault
 that is lost and for every one that is delivered, all in one hold of the world
@@ -298,7 +298,9 @@ Steps of `settle` alone, at most:
 64 / 255 (3 102).** The difference is the 2D² of 5.2, the price of choosing the
 handler exactly as today (question 3).
 
-These are worked out, not counted. Each gets a row in `tests/holds.rs` at both
+These are worked out, not counted, but for the first: with the second pull request the
+turn and the domains taken are counted, 48 and 256 (`a_call_while_a_chain_of_faults_waits`),
+and one look at each thread comes to that. The other two get a row in `tests/holds.rs` at both
 sizes before the merge. Before K5 raises a number, the worst hold is counted at
 64 / 255 and its time measured in the emulator.
 

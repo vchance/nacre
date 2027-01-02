@@ -380,8 +380,8 @@ fn the_end_of_a_domain_during_a_destroy() {
 }
 
 /// A program whose fault is queued at a handler that does not receive: each
-/// hold of anybody's then looks at every table for who could answer it, and
-/// at every thread for each capability that could.
+/// hold of anybody's then looks once at each thread for who could answer it,
+/// however many capabilities to receive there are, and at no table.
 #[test]
 fn a_call_while_a_fault_waits() {
     let (mut rig, p) = one();
@@ -400,9 +400,8 @@ fn a_call_while_a_fault_waits() {
     let did = longest(|| {
         rig.call(p, call::CONTEXT_INFO, [40, 0, 0, 0]);
     });
-    println!("count: a fault waits: {did:?}");
-    row("a fault waits: places", did.places, D * S + 8);
-    row("a fault waits: threads", did.threads, (D - 2) * S * T + 24 * T);
+    row("a fault waits: places", did.places, 1);
+    row("a fault waits: threads", did.threads, 7 * T + 6);
 }
 
 /// The same with a fault in every other domain, each of which only the next
@@ -434,7 +433,10 @@ fn a_call_while_a_chain_of_faults_waits() {
     let did = longest(|| {
         rig.call(p, call::CONTEXT_INFO, [40, 0, 0, 0]);
     });
-    println!("count: a chain of faults: {did:?}");
+    row("a chain of faults: places", did.places, 1);
+    row("a chain of faults: threads", did.threads, 9 * T + 9);
+    // The square turned round, and each domain taken once.
+    row("a chain of faults: domains", did.domains, D / 2 * D.ilog2() as usize + D);
     assert!(threads.iter().all(|&t| rig.alive(t)), "each can be answered");
 }
 
@@ -471,8 +473,8 @@ fn the_end_of_a_domain_of_many_runnable_threads() {
 }
 
 /// Every thread's own handler goes at once, and each fault is delivered again
-/// to its domain's, which does not receive: two searches of every table for
-/// each, in one hold. The worst known is more: see `docs/realtime.md`.
+/// to its domain's, which does not receive: two searches for each, in one
+/// hold. The worst known is more: see `docs/realtime.md`.
 #[test]
 fn many_faults_lose_their_handler_at_once() {
     let (mut rig, p) = one();
@@ -488,8 +490,8 @@ fn many_faults_lose_their_handler_at_once() {
         assert_eq!(rig.fault(t), Outcome::Blocked);
     }
     let did = destroyed(&mut rig, p, sub);
-    println!("count: faults lose their handler: {did:?}");
-    row("faults lose their handler: places", did.places, 2 * T * D * S);
+    row("faults lose their handler: places", did.places, 1);
+    row("faults lose their handler: threads", did.threads, 12 * T * T);
 }
 
 /// Everybody who waits on a notification is woken in the hold that destroys it.
