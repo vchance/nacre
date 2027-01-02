@@ -148,6 +148,8 @@ pub struct Terminal<const CELLS: usize, const HISTORY: usize = 0> {
     kept: usize,
     /// Lines the view is above the bottom, at most `kept`.
     back: usize,
+    /// The cells of the view that are marked, the first and the last.
+    selection: Option<(usize, usize)>,
 }
 
 impl<const CELLS: usize, const HISTORY: usize> Default for Terminal<CELLS, HISTORY> {
@@ -181,6 +183,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             oldest: 0,
             kept: 0,
             back: 0,
+            selection: None,
         }
     }
 
@@ -205,6 +208,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         (self.column, self.row, self.full) = (0, 0, false);
         self.state = State::Text;
         (self.oldest, self.kept, self.back) = (0, 0, 0);
+        self.selection = None;
     }
 
     /// The screen no longer shows what was drawn, as after another picture
@@ -239,6 +243,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             Scroll::Down => self.back.saturating_sub(page),
         };
         if self.back != before {
+            self.selection = None;
             self.changed.fill(true);
         }
     }
@@ -247,6 +252,7 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
     pub fn to_bottom(&mut self) {
         if self.back != 0 {
             self.back = 0;
+            self.selection = None;
             self.changed.fill(true);
         }
     }
@@ -328,6 +334,8 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         if self.rows == 0 {
             return;
         }
+        // What was marked may move or change under the mark.
+        self.unselect();
         if byte == 0x1b {
             self.state = State::Escape;
             return;
@@ -525,7 +533,8 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
             } else {
                 (self.cells[start + column], self.colours[start + column])
             };
-            if cursor {
+            let selected = self.selection.is_some_and(|(from, to)| (from..=to).contains(&at));
+            if cursor != selected {
                 colours = colours.rotate_left(4);
             }
             // The top bit of a byte of ours is free: the cursor.
@@ -537,13 +546,74 @@ impl<const CELLS: usize, const HISTORY: usize> Terminal<CELLS, HISTORY> {
         }
     }
 
+    /// The cells of line `row` of the view as they were last taken as drawn: a
+    /// byte of 0 for one that never was. For putting back what the pointer
+    /// covered.
+    pub fn drawn_line(&self, row: usize) -> &[(u8, u8)] {
+        if row >= self.rows {
+            return &[];
+        }
+        &self.drawn[row * self.columns..(row + 1) * self.columns]
+    }
+
+    /// Marks the cells of the view from `from` to `to`, each a column and a
+    /// line, in the order they are read, whichever is given first. Output, a
+    /// scroll and a new size take the mark away.
+    pub fn select(&mut self, from: (usize, usize), to: (usize, usize)) {
+        if self.rows == 0 {
+            return;
+        }
+        let at = |(column, row): (usize, usize)| row.min(self.rows - 1) * self.columns + column.min(self.columns - 1);
+        let (a, b) = (at(from), at(to));
+        let new = Some((a.min(b), a.max(b)));
+        if self.selection != new {
+            self.selection = new;
+            self.changed.fill(true);
+        }
+    }
+
+    pub fn unselect(&mut self) {
+        if self.selection.take().is_some() {
+            self.changed.fill(true);
+        }
+    }
+
+    /// The marked text, into `out`, and how much of it there is: 0 with no
+    /// mark. The blanks that end a line are left out, and a line end is `\n`.
+    pub fn selected(&self, out: &mut [u8]) -> usize {
+        let Some((from, to)) = self.selection else {
+            return 0;
+        };
+        let mut len = 0;
+        let mut push = |byte| {
+            if let Some(into) = out.get_mut(len) {
+                *into = byte;
+                len += 1;
+            }
+        };
+        for row in from / self.columns..=to / self.columns {
+            let start = if row * self.columns < from { from % self.columns } else { 0 };
+            let end = if (row + 1) * self.columns > to { to % self.columns + 1 } else { self.columns };
+            let byte = |column: usize| match row < self.back {
+                true => self.history[self.kept_line(self.kept - self.back + row) + column],
+                false => self.cells[(row - self.back) * self.columns + column],
+            };
+            if row != from / self.columns {
+                push(b'\n');
+            }
+            let end = (start..end).rev().find(|&column| byte(column) != BLANK).map_or(start, |column| column + 1);
+            (start..end).for_each(|column| push(byte(column)));
+        }
+        len
+    }
+
     /// The stretch of line `row` of the view that has changed, from the first
     /// cell that differs to the last, which is now taken as drawn: the column
     /// it starts in and its cells, each the character (the top bit set under
     /// the cursor) and the colours, the foreground in the low four bits,
-    /// already swapped under the cursor. Scrolled back, the view's top lines
-    /// are history and the screen's lines are lower by as many, the cursor
-    /// with them.
+    /// already swapped under the cursor or the mark. Scrolled back, the view's
+    /// top lines are history and the screen's lines are lower by as many, the
+    /// cursor with them.
     pub fn flush_line(&mut self, row: usize) -> Option<(usize, &[(u8, u8)])> {
         let (mut first, mut last) = (None, 0);
         self.update(row, &mut |column, _| {

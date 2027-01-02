@@ -63,6 +63,15 @@ impl Events {
         }
     }
 
+    /// As [`Events::send`], for what may be dropped.
+    fn send_spare(&mut self, event: Event) {
+        // SAFETY: as for `send`.
+        let page: Mapped<Guarded> = unsafe { Mapped::new(PAGES_AT.here() + self.place * APART) };
+        if self.sender.send_spare(&page, event).is_ok_and(|wrote| wrote) {
+            let _ = signal(self.note);
+        }
+    }
+
     fn give_up(self) {
         // Deleting what it was mapped through takes the mapping.
         let _ = delete(self.memory);
@@ -173,6 +182,49 @@ impl Manager {
                 events.send(Event::Resize { width: size.0 as u32, height: size.1 as u32 });
             }
         }
+    }
+
+    /// The windows' numbers in the order of their tiles, and how many.
+    pub fn numbers(&self) -> ([u32; MOST], usize) {
+        let mut numbers = [0; MOST];
+        for (into, window) in numbers.iter_mut().zip(self.list.iter()) {
+            *into = window.number;
+        }
+        (numbers, self.list.len())
+    }
+
+    /// The person pressed on a window or on the pane: whether another has the
+    /// keys now.
+    pub fn choose(&mut self, focus: Focus) -> bool {
+        let there = match focus {
+            Focus::Window(number) => self.list.index_of(number).is_some(),
+            Focus::Shell => !self.list.is_empty(),
+            Focus::Nobody => false,
+        };
+        there && core::mem::replace(&mut self.focus, focus) != focus
+    }
+
+    /// Writes `event` for window `number`; with `spare` only if its ring has
+    /// room to spare, and it is dropped if not.
+    pub fn tell(&mut self, number: u32, event: Event, spare: bool) {
+        if let Some(window) = self.list.get_mut(number)
+            && let Some(events) = &mut window.own.events
+        {
+            if spare {
+                events.send_spare(event);
+            } else {
+                events.send(event);
+            }
+        }
+    }
+
+    /// `Windows::swap_when_taken` of this list.
+    pub fn swap_when_taken(
+        &mut self,
+        asked: &mut Option<(u32, u32)>,
+        taken: impl FnOnce([u32; MOST]) -> bool,
+    ) -> bool {
+        self.list.swap_when_taken(asked, taken)
     }
 
     /// Gives the keys to the next window or the shell's pane, or the one

@@ -234,6 +234,7 @@ impl<const N: usize> Threads<N> {
     }
 
     fn link(&self, thread: usize) -> Guard<'_, Link> {
+        crate::tally::threads(1);
         self.links[thread].lock_rank(rank::LINK | thread as u32)
     }
 

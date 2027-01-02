@@ -22,6 +22,7 @@ mod fault_model;
 mod faults;
 mod frames;
 pub(crate) mod harness;
+mod holds;
 mod ipc;
 mod large;
 mod locks;

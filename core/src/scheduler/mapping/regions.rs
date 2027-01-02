@@ -298,6 +298,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .g
             .pager_places
             .iter()
+            .inspect(|_| crate::tally::links(1))
             .position(Option::is_none)
             .ok_or(status::FULL)?;
         let place = PAGER_BASE + index;
@@ -328,6 +329,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let memory = guard.get_mut(&domain.memory);
         memory.regions.attached += 1;
         memory.charged += 1;
+        #[cfg(feature = "slots-report")]
+        self.g.objects.note_pool(budget, crate::object::PAGER_POOL, true);
         Ok(place)
     }
 
@@ -396,6 +399,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let memory = guard.get_mut(&domain.memory);
         memory.regions.attached -= 1;
         memory.charged -= 1;
+        #[cfg(feature = "slots-report")]
+        self.g.objects.note_pool(domain.budget, crate::object::PAGER_POOL, false);
         self.g.objects.refund(domain.budget, 1);
         true
     }

@@ -168,11 +168,13 @@ impl<H: Host> Scheduler<H> {
 
     /// The account of the context thread slot `t` runs on.
     pub(super) fn account(&self, t: usize) -> Guard<'_, Account> {
+        tally::threads(1);
         self.accounts[t].lock_rank(rank::ACCOUNT | t as u32)
     }
 
     /// What the context bound to thread slot `t` signals at an overrun.
     pub(super) fn overrun(&self, t: usize) -> Guard<'_, Option<Overrun>> {
+        tally::threads(1);
         self.overruns[t].lock_rank(rank::OVERRUN | t as u32)
     }
 

@@ -41,8 +41,8 @@ use nacre_xhci::{
 };
 use user::link::usb::{
     doorbell_bit, unmapped_bit, verdict, At, Record, ATTACH, BAD, BAR, BELL, BIND, BIT_CALL, BIT_INTERRUPT, CHANGED, END,
-    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, NAME_NET, NAME_NET_NS, NET_FOLLOWS, OK, PORT_OFF, PRETEND_STUCK,
-    SERVICE, SESSIONS, STATS, UNBIND,
+    FUNCTION, GIVE_UP, KEYBOARD_PATH_SHIFT, LIST, MOUSE_FOLLOWS, NAME_MOUSE, NAME_NET, NAME_NET_NS, NET_FOLLOWS, OK,
+    PORT_OFF, PRETEND_STUCK, SERVICE, SESSIONS, STATS, UNBIND,
 };
 use user::sync::Mutex;
 use user::window::Mapped;
@@ -57,6 +57,10 @@ mod sessions;
 use sessions::Sessions;
 
 user::program!(main);
+
+/// The ports `xhci` may be told of after it starts, a bit each.
+const NET: u8 = 1;
+const MOUSE: u8 = 2;
 
 // Ports turned off before the first look stay so: that look comes before an
 // empty one of them may be taken up again.
@@ -240,8 +244,11 @@ fn stuck() {
 
 fn run(argument: usize) -> Result<(), &'static str> {
     let pages = argument & (PRETEND_STUCK as usize - 1);
-    let named = Named { keyboard: PortPath::from_word((argument as u64 >> KEYBOARD_PATH_SHIFT) as u32), net: None };
-    let net_follows = argument as u64 & NET_FOLLOWS != 0;
+    let keyboard = PortPath::from_word((argument as u64 >> KEYBOARD_PATH_SHIFT) as u32);
+    let named = Named { keyboard, net: None, mouse: None };
+    // The ports that are still to be named (`NET`, `MOUSE`).
+    let follows = if argument as u64 & NET_FOLLOWS != 0 { NET } else { 0 }
+        | if argument as u64 & MOUSE_FOLLOWS != 0 { MOUSE } else { 0 };
     let pretend_stuck = cfg!(feature = "usb-crash-test") && argument as u64 & PRETEND_STUCK != 0;
     #[cfg(feature = "usb-crash-test")]
     let refuse = argument as u64 & user::link::usb::PRETEND_REFUSE != 0;
@@ -365,7 +372,7 @@ fn run(argument: usize) -> Result<(), &'static str> {
         }
         dma_attach(space, FUNCTION).map_err(|_| "could not attach the DMA space")?;
         let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
-        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space, named, net_follows))
+        STORE.with(wake, |store| serve(&mut machine, &caps, reset, store, space, named, follows))
     })();
     // A controller that was given up is halted if it will be; then its bus
     // mastering goes, whether it halted or not.
@@ -476,7 +483,7 @@ fn serve(
     store: &mut Store,
     space: u64,
     named: Named,
-    net_follows: bool,
+    mut follows: u8,
 ) -> Result<(), &'static str> {
     report!("stage: starting the controller (it runs and reaches memory from here)");
     let controller = start(machine, caps, reset, SHARED_IOVA, MAX_DEVICES as u8).map_err(|why| {
@@ -518,9 +525,9 @@ fn serve(
     // Calls were left over from the last pass.
     let mut backlog = false;
     let mut sessions = Sessions::new(space, BELL);
-    // Set while the port of the network adapter is still to be named: until
-    // then no port is looked at.
-    let mut held = net_follows.then(|| clock().saturating_add(NAME_NET_NS));
+    // Set while the port of the network adapter or of the mouse is still to be
+    // named: until then no port is looked at.
+    let mut held = (follows != 0).then(|| clock().saturating_add(NAME_NET_NS));
     // Set once a slot could not be disabled: when this program ends.
     let mut ending: Option<u64> = None;
     report!("stage: looking at the ports: the first port reset");
@@ -529,6 +536,7 @@ fn serve(
     loop {
         if held.is_some_and(|until| clock() >= until) {
             held = None;
+            follows = 0;
             due = true;
         }
         let more = held.is_none() && due && {
@@ -671,12 +679,12 @@ fn serve(
         let mut asked = Asked::default();
         if owed != 0 || backlog {
             backlog =
-                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked, held.is_some());
+                answer_calls(&mut bus, machine, &mut sessions, answer, sequence, &stats, log.left_out, &mut owed, &mut asked, &mut follows);
             if asked.lost_told {
                 let soon = clock().saturating_add(LOST_TOLD_NS);
                 ending = ending.map(|at| at.min(soon));
             }
-            if asked.named {
+            if asked.named && follows == 0 {
                 held = None;
             }
             #[cfg(feature = "usb-crash-test")]
@@ -749,7 +757,7 @@ struct Asked {
     off: Option<u32>,
     /// The end of the list said which ports' slots could not be disabled.
     lost_told: bool,
-    /// The network adapter's port was named.
+    /// A port that was awaited was named.
     named: bool,
     /// The test's: the rings are to be taken from the controller.
     #[cfg(feature = "usb-crash-test")]
@@ -776,7 +784,7 @@ fn answer_calls(
     left_out: u64,
     owed: &mut u64,
     asked: &mut Asked,
-    held: bool,
+    follows: &mut u8,
 ) -> bool {
     for _ in 0..CALLS_A_PASS {
         // A deadline that has passed takes a waiting caller and waits for none.
@@ -823,11 +831,17 @@ fn answer_calls(
                 }
                 _ => Message::new(BAD, [0; 4]),
             },
-            (0, NAME_NET) => {
+            (0, what @ (NAME_NET | NAME_MOUSE)) => {
+                let bit = if what == NAME_NET { NET } else { MOUSE };
                 let word = u32::try_from(m.words[0]).ok();
                 match word.map(|w| (w, PortPath::from_word(w))) {
-                    Some((word, path)) if held && !asked.named && (word == 0 || path.is_some()) => {
-                        bus.name_net(path);
+                    Some((word, path)) if *follows & bit != 0 && (word == 0 || path.is_some()) => {
+                        if bit == NET {
+                            bus.name_net(path);
+                        } else {
+                            bus.name_mouse(path);
+                        }
+                        *follows &= !bit;
                         asked.named = true;
                         Message::new(OK, [0; 4])
                     }
@@ -914,6 +928,7 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
                 Outcome::Bound(grant) => match grant.kind() {
                     Kind::Storage => verdict::STORAGE,
                     Kind::Keyboard => verdict::KEYBOARD,
+                    Kind::Mouse => verdict::MOUSE,
                     Kind::Ecm => verdict::ECM,
                     Kind::Ncm => verdict::NCM,
                     Kind::Hub => verdict::HUB,

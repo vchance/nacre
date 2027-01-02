@@ -198,4 +198,37 @@ So: this first, then L4.
 2. Default 1/4/0 for a `run` program? 3. Root's reserve (0, 4, 1): keep, or give `run` more?
 Checked: chunk assert; `PRINT` is 68, so `LIMITS` is 69; only root holds `DeviceControl`, and gives it
 to drivers (`root.rs` 485, 2275, 2288, `supervise_storage` 236, `usbsave` 346), never to `run`.
-Not verified: real thread counts (read from the boot's `slots:` lines); the new code has been compiled only by CI.
+Not verified: the new code has been compiled only by CI. (Real thread counts: section 10.)
+
+## 10. Measured use (K0 of docs/plan-more-programs.md, 2027-01-01)
+
+The `slots:` lines of the test kernels (`slots-report`), the most any boot said. Threads, domains and DMA spaces are from 17 boots
+of the daily run of 2027-01-01 (`full-crash`, `full-save-crash` and others); endpoints, notifications, reply objects and pager places,
+which the lines say since K0, from `x86-full-pearl-crash`, `x86-full-limits-restart` and `x86-full-std-files-lost`. The matrix now
+prints this table at the end of a run that has such a kernel. A use is said when a domain next starts or ends.
+
+| Program | Threads, of its share | Endpoints | Notifications | Replies |
+|---|---|---|---|---|
+| root | 1 of 64 | 8 | 3 | 0 |
+| console | 2 of 3 | 0 | 3 | 2 |
+| shell | 4 of 16 (its programs have budgets of their own) | 2 | 5 | 1 |
+| block, nvme | 1 of 3 | 0 | 1 | 1 |
+| files (the disk's, and a Pearl stick's) | 1 of 4 | 1 | 1 | 2 |
+| store | 1 of 4 | 0 | 0 | 1 |
+| netroot | 1 of 10 | 0 | 1 | 1 |
+| vnet, usbnet, net | 1 of 3 | 0 | 1 | 2 |
+| usbroot | 1 of 20 | 5 | 5 | 2 |
+| xhci | 1 of 4 | 0 | 2 | 1 |
+| usbkbd | 1 of 4 | 0 | 1 | 0 |
+| usbdisk | 1 of 4 | 0 | 2 | 1 |
+| usbread | 1 of 4 | 0 | 1 | 1 |
+| `run` programs (`demo`, `check`) | 1 of 4 | 0 | 1 | 0 |
+
+- **No program comes near 64 of a kind**, so the allowance of docs/plan-more-programs.md 2.4 refuses none of them. None of these boots
+  attached a pager; the code has one attachment at a time in `files`' test client and in root's check.
+- **The thread kept for freeing a domain is charged to nobody**, so a share needs no room for it.
+- **Two sticks fit in 64 threads.** Shares of 2 for `xhci`, `usbkbd`, `usbdisk` and `usbread` make the sum 55 in place of 63, and a second
+  stick adds 4: 59. Two Pearl sticks, whose file services keep 4, come to 63. (The shares are U2's to change.)
+- These boots end and restart services; none was made to have a file service, a reader and a copy busy at once. By the code
+  the drivers, the reader and the file service make no thread in normal work (`files.rs` makes one only as a test's client).
+- Not measured: `desk` and `term` (no desktop kernel has the report), `igb`, `usbput`, `tls`, wasm programs.

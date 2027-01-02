@@ -34,7 +34,8 @@ use nacre_supervise::usbstick::{Bound, Choice, Device, Faults, Listed, OffPlaces
 use nacre_supervise::{Action, Spec, Supervisor};
 use user::link::usb::{
     verdict, At, Record, BAR, BELL, BIT_CHANGED, BIT_DISK, BIT_ENDED, BIT_STUCK, CHANGED, FUNCTION, GIVE_UP,
-    BIT_PEARL, BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, NET_FOLLOWS, PORT_OFF, SERVICE, STATS,
+    BIT_PEARL, BIT_TEST, BIT_TEST_XHCI, BIT_UNREADABLE, KEYBOARD_PATH_SHIFT, MOUSE_FOLLOWS, NAME_MOUSE, NET_FOLLOWS,
+    PORT_OFF, SERVICE, STATS,
 };
 #[cfg(feature = "stick-save")]
 use user::link::usb::BIT_SWITCH;
@@ -74,6 +75,10 @@ const FIRST_SIGN_NS: u64 = 10_000_000_000;
 /// The bit of an instance's notification that `usbkbd`'s end sets, beside the
 /// bits of `link::usb`.
 const BIT_KEYBOARD: u64 = 16;
+/// And that `usbmouse`'s end sets.
+const BIT_MOUSE: u64 = 1024;
+/// The bits of the signs of life that are not the two drivers'.
+const OF_DISKS: u64 = !(kbd::ALIVE_BIT | kbd::MOUSE_ALIVE_BIT);
 
 fn policy() -> Result<Supervisor<1>, &'static str> {
     Supervisor::new([Spec { max_instance: 0xfffe, depends_on: 0 }]).ok_or("no policy")
@@ -171,6 +176,8 @@ struct Held<'a> {
     /// The named keyboard's port of a hub, turned off: the same, for a place
     /// `xhci` does not say with its list.
     hub_off: Option<u32>,
+    /// And the named mouse's.
+    mouse_off: Option<u32>,
     /// The same for sticks behind hubs.
     stick_off: OffPlaces,
     /// Slots that could not be disabled, by port.
@@ -188,6 +195,8 @@ struct Held<'a> {
     check: Option<u64>,
     /// The named keyboard's port (stage U9).
     keyboard: Option<KeyboardPort>,
+    /// The named mouse's port, supervised as the keyboard's is.
+    mouse: Option<KeyboardPort>,
     /// There is a console, so a keyboard that types nothing is said.
     typing: bool,
     /// The network adapter on the named port, and the link to the network's
@@ -203,6 +212,7 @@ pub(super) fn run<'a>(
     lists: &mut Lists,
     lost: &'a mut LostSlots,
     keyboard: Option<KeyboardPort>,
+    mouse: Option<KeyboardPort>,
     typing: bool,
     adapter: Option<NetLink>,
 ) -> Result<(), &'static str> {
@@ -221,6 +231,7 @@ pub(super) fn run<'a>(
         drove: None,
         off: 0,
         hub_off: None,
+        mouse_off: None,
         stick_off: OffPlaces::default(),
         lost,
         badge: 0x5544_0000,
@@ -231,6 +242,7 @@ pub(super) fn run<'a>(
         faults: 0,
         check: None,
         keyboard,
+        mouse,
         typing,
         adapter,
     };
@@ -349,7 +361,8 @@ impl Held<'_> {
         ];
         let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
         // `NAME_NET` follows: `xhci` waits for it before it looks at a port.
-        let follows = if self.adapter.is_some() { NET_FOLLOWS } else { 0 };
+        let follows = if self.adapter.is_some() { NET_FOLLOWS } else { 0 }
+            | if self.mouse.is_some() { MOUSE_FOLLOWS } else { 0 };
         let argument = self.pages as u64 | flags | follows | u64::from(port) << KEYBOARD_PATH_SHIFT;
         let started =
             start_on_kept(self.boot, "xhci", argument, &gives, XHCI_PAGES, DEEP_STACK_PAGES, &mut |_| {});
@@ -381,8 +394,8 @@ impl Held<'_> {
         }
         self.choice = Choice::default();
         self.drove = None;
-        if let Some(keyboard) = &mut self.keyboard {
-            keyboard.new_instance();
+        for hid in [&mut self.keyboard, &mut self.mouse].into_iter().flatten() {
+            hid.new_instance();
         }
         Ok(Instance { xhci, domain, budget, changed, signals: Signals::default() })
     }
@@ -407,8 +420,8 @@ impl Held<'_> {
             "root: usb: xhci reaped: the function is {}, {windows} windows, {faults} DMA faults on it",
             if mark & ATTACHED != 0 { "STILL ATTACHED" } else { "detached" }
         );
-        if let Some(keyboard) = &mut self.keyboard {
-            keyboard.reap()?;
+        for hid in [&mut self.keyboard, &mut self.mouse].into_iter().flatten() {
+            hid.reap()?;
         }
         let running = match disk {
             Disk::None => None,
@@ -425,6 +438,7 @@ impl Held<'_> {
                 stick: self.drove,
                 adapter: self.adapter.as_ref().is_some_and(NetLink::drove),
                 keyboard: self.keyboard.as_ref().is_some_and(KeyboardPort::typed),
+                mouse: self.mouse.as_ref().is_some_and(KeyboardPort::typed),
             };
             self.dma_faults.ended(clock(), bound)
         } else {
@@ -450,6 +464,12 @@ impl Held<'_> {
                 if let Some(keyboard) = &mut self.keyboard {
                     keyboard.turn_off();
                     keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                }
+            }
+            Some(Device::Mouse) => {
+                if let Some(mouse) = &mut self.mouse {
+                    mouse.turn_off();
+                    keyboard_off(&mut self.off, &mut self.mouse_off, mouse.port());
                 }
             }
             _ => {}
@@ -590,7 +610,11 @@ impl Held<'_> {
                 xhci.call(PORT_OFF, u64::from(port))?;
             }
         }
-        for place in self.hub_off.into_iter().chain(self.stick_off.iter()) {
+        // The mouse's port, before `xhci` looks at one: it waits for this.
+        if let Some(mouse) = &self.mouse {
+            xhci.call(NAME_MOUSE, u64::from(mouse.port()))?;
+        }
+        for place in self.hub_off.into_iter().chain(self.mouse_off).chain(self.stick_off.iter()) {
             xhci.call(PORT_OFF, u64::from(place))?;
         }
         let disks = !self.boot.image("usbdisk").is_empty();
@@ -732,8 +756,9 @@ impl Held<'_> {
             if let Some(test) = &self.test {
                 deadline = deadline.min(test.deadline());
             }
-            if let Some(keyboard) = &self.keyboard {
-                deadline = deadline.min(keyboard.deadline(&listed.lists.printed[..listed.count], !starting(disk)));
+            for hid in [&self.keyboard, &self.mouse].into_iter().flatten() {
+                let may = !starting(disk) && !self.keyboard_starting();
+                deadline = deadline.min(hid.deadline(&listed.lists.printed[..listed.count], may));
             }
             if self.adapter.is_some() {
                 deadline = deadline.min(clock().saturating_add(netlink::LOOK_NS));
@@ -755,6 +780,8 @@ impl Held<'_> {
             // One call of the network's supervisor, whatever else the pass
             // brings. No new session while a driver is started.
             let busy = self.keyboard_starting() || starting(disk);
+            // Whether one of the two drivers has ended.
+            let hid_ended = [&self.keyboard, &self.mouse].into_iter().flatten().any(KeyboardPort::ended);
             if let (Some(adapter), Some(reports)) = (&mut self.adapter, &self.reports) {
                 adapter.look(xhci, &listed.lists.printed[..listed.count], read, busy, reports.answer())?;
             }
@@ -781,7 +808,7 @@ impl Held<'_> {
                 Disk::Running(running) => running.over(),
                 _ => false,
             };
-            let over = disk_over || self.keyboard.as_ref().is_some_and(KeyboardPort::ended);
+            let over = disk_over || hid_ended;
             if over && !changed {
                 signals.take(wait_until(note, 0, clock().saturating_add(LEFT_NS)).unwrap_or(0));
                 if signals.has(BIT_STUCK | BIT_ENDED) {
@@ -854,6 +881,14 @@ impl Held<'_> {
                     {
                         keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                     }
+                    if self.mouse.as_ref().is_some_and(|m| m.wanted(records).is_some()) {
+                        self.mouse_off = None;
+                    }
+                    if let Some(mouse) = &mut self.mouse
+                        && mouse.listed(xhci, records)?
+                    {
+                        keyboard_off(&mut self.off, &mut self.mouse_off, mouse.port());
+                    }
                     read = true;
                     if let Some(adapter) = &mut self.adapter {
                         adapter.listed(xhci, records)?;
@@ -888,7 +923,7 @@ impl Held<'_> {
                 if before.is_none() {
                     xhci.call(STATS, 0)?;
                 }
-                let bits = wait_until(self.alive, !kbd::ALIVE_BIT, clock()).unwrap_or(0);
+                let bits = wait_until(self.alive, OF_DISKS, clock()).unwrap_or(0);
                 let spoke = bits & 1 != 0;
                 let watched = match disk {
                     Disk::Running(running) => Some(running.domain),
@@ -922,8 +957,16 @@ impl Held<'_> {
             // would keep it waiting a minute.
             if let Some(keyboard) = &mut self.keyboard {
                 let records = &listed.lists.printed[..listed.count];
-                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, !starting(disk))? {
+                let may = !starting(disk) && !self.mouse.as_ref().is_some_and(KeyboardPort::starting);
+                if keyboard.tick(self.boot, xhci, records, note, BIT_KEYBOARD, may)? {
                     keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
+                }
+            }
+            let may = !starting(disk) && !self.keyboard.as_ref().is_some_and(KeyboardPort::starting);
+            if let Some(mouse) = &mut self.mouse {
+                let records = &listed.lists.printed[..listed.count];
+                if mouse.tick(self.boot, xhci, records, note, BIT_MOUSE, may)? {
+                    keyboard_off(&mut self.off, &mut self.mouse_off, mouse.port());
                 }
             }
             // A stick that cannot be read makes way for one that waits: said by
@@ -994,7 +1037,7 @@ impl Held<'_> {
                     }
                     self.badge += 0x1000;
                     // What the test did was not watched.
-                    let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
+                    let _ = wait_until(self.alive, OF_DISKS, clock());
                     beat_at = clock().saturating_add(BEAT_NS);
                 } else {
                     self.badge += 1;
@@ -1058,7 +1101,7 @@ impl Held<'_> {
                         #[cfg(feature = "stick-save")]
                         self.no_save();
                         missed = 0;
-                        let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
+                        let _ = wait_until(self.alive, OF_DISKS, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         *disk = Disk::Starting(starting);
                     }
@@ -1080,7 +1123,7 @@ impl Held<'_> {
                         }
                         again = AGAIN_NS;
                         missed = 0;
-                        let _ = wait_until(self.alive, !kbd::ALIVE_BIT, clock());
+                        let _ = wait_until(self.alive, OF_DISKS, clock());
                         beat_at = clock().saturating_add(BEAT_NS);
                         self.stick.ready(clock());
                         #[cfg(feature = "stick-save")]
@@ -1134,8 +1177,9 @@ impl Held<'_> {
         self.disk_failed(xhci)
     }
 
+    /// Whether the keyboard's driver or the mouse's is being started.
     fn keyboard_starting(&self) -> bool {
-        self.keyboard.as_ref().is_some_and(KeyboardPort::starting)
+        [&self.keyboard, &self.mouse].into_iter().flatten().any(KeyboardPort::starting)
     }
 
     /// A stick is served: says so, and uses it.

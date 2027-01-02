@@ -84,6 +84,7 @@ fn rig_with(fake: Fake) -> Rig {
     let named = Named {
         keyboard: PortPath::root(KBD),
         net: PortPath::root(NET),
+        mouse: None,
     };
     rig_named(fake, named)
 }

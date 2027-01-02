@@ -78,7 +78,15 @@ pub enum Request {
     /// A window's answer to a copy it was asked for: the first `len` bytes of
     /// the memory are the text.
     Copied { len: u32 },
+    /// The console's, to the screen program: the order of the tiles, after the
+    /// person dragged one window onto another. The numbers, then zeros. It is
+    /// sent, not called: nothing answers it.
+    Order { numbers: [u32; MOST] },
 }
+
+/// The badge of the capability the console is given to the screen program,
+/// which may send [`Request::Order`] and nothing else.
+pub const ORDER_BADGE: u64 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -87,6 +95,9 @@ pub enum Reply {
     /// (`font::Layout::code`), which the picture has to be made in.
     Size { width: u32, height: u32, layout: u8 },
     Refused,
+    /// `Done`, for a window added while the screen shows the text: the person
+    /// does not see it, and the shell says how to get to it.
+    Unseen,
 }
 
 fn label(op: u64, error: u64) -> u64 {
@@ -147,6 +158,12 @@ impl Request {
                 words[0] = u64::from(len);
                 11
             }
+            Request::Order { numbers } => {
+                for (word, two) in words.iter_mut().zip(numbers.chunks(2)) {
+                    *word = pair(two[0] as usize, two[1] as usize);
+                }
+                12
+            }
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -186,6 +203,18 @@ impl Request {
                 }
             }
             10 if *w == [0; 4] => Request::Where,
+            12 => {
+                let numbers = core::array::from_fn(|n| (w[n / 2] >> (32 * (n % 2))) as u32);
+                // Nothing after the first 0.
+                let mut ended = false;
+                for &number in &numbers {
+                    if ended && number != 0 {
+                        return None;
+                    }
+                    ended |= number == 0;
+                }
+                Request::Order { numbers }
+            }
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -203,8 +232,13 @@ impl Reply {
                 0
             }
             Reply::Refused => 1,
+            Reply::Unseen => 0,
         };
-        let op = if matches!(self, Reply::Size { .. }) { 4 } else { 0 };
+        let op = match self {
+            Reply::Size { .. } => 4,
+            Reply::Unseen => 2,
+            _ => 0,
+        };
         Message { info: label(REPLY | op, error), words, caps: 0 }
     }
 
@@ -216,6 +250,7 @@ impl Reply {
         match (tag >> 8 & 0xff, tag & 0x7f) {
             (1, _) => Some(Reply::Refused),
             (0, 0) => Some(Reply::Done),
+            (0, 2) => Some(Reply::Unseen),
             (0, 4) => Some(Reply::Size {
                 width: message.words[0] as u32,
                 height: (message.words[0] >> 32) as u32,
@@ -283,6 +318,8 @@ pub enum Server {
 /// - a window's badge, at the console: hand over its ring, and answer a copy;
 /// - a window's badge, at the screen program: ask its size, hand over its
 ///   picture, say what of it changed, and let it go;
+/// - [`ORDER_BADGE`], the console's, at the screen program: the order of the
+///   tiles;
 /// - every other badge: nothing. (A text program's badge at `term` is its
 ///   window's number, and speaks the console's protocol, not this one.)
 ///
@@ -300,6 +337,7 @@ pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
         (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {
             server == Server::Desk
         }
+        (Request::Order { .. }, None) => badge == ORDER_BADGE && server == Server::Desk,
         _ => false,
     };
     allowed.then_some(request)
@@ -357,6 +395,72 @@ impl<T> Windows<T> {
         self.list[at..self.count].rotate_left(1);
         self.count -= 1;
         gone
+    }
+
+    /// The two windows change places: false unless both are there.
+    pub fn swap(&mut self, a: u32, b: u32) -> bool {
+        let (Some(a), Some(b)) = (self.index_of(a), self.index_of(b)) else {
+            return false;
+        };
+        self.list.swap(a, b);
+        a != b
+    }
+
+    /// Makes the swap `asked` for, once `taken` has had the new order and
+    /// says so, and not before: **the console's list is then never other than
+    /// the screen program's**, whose picture the person presses on. Until it
+    /// is taken this list stays as it was and `asked` is kept, to be tried
+    /// again; it is dropped once one of the two has gone. Whether the swap was
+    /// made now.
+    pub fn swap_when_taken(
+        &mut self,
+        asked: &mut Option<(u32, u32)>,
+        taken: impl FnOnce([u32; MOST]) -> bool,
+    ) -> bool {
+        let Some((a, b)) = *asked else {
+            return false;
+        };
+        let (Some(first), Some(second)) = (self.index_of(a), self.index_of(b)) else {
+            *asked = None;
+            return false;
+        };
+        let mut numbers = [0; MOST];
+        for (into, window) in numbers.iter_mut().zip(self.iter()) {
+            *into = window.number;
+        }
+        numbers.swap(first, second);
+        if !taken(numbers) {
+            return false;
+        }
+        *asked = None;
+        self.swap(a, b)
+    }
+
+    /// The windows `order` names take its order among themselves, in the
+    /// places they are in now; one it does not name stays where it is.
+    pub fn reorder(&mut self, order: &[u32]) {
+        // Those that are there, each once.
+        let mut wanted = [0; MOST];
+        let mut named = 0;
+        for &number in order {
+            if named < MOST && self.index_of(number).is_some() && !wanted[..named].contains(&number) {
+                wanted[named] = number;
+                named += 1;
+            }
+        }
+        let mut places = [false; MOST];
+        for (place, window) in places.iter_mut().zip(&self.list) {
+            *place = window.as_ref().is_some_and(|w| wanted[..named].contains(&w.number));
+        }
+        let mut next = wanted[..named].iter();
+        for at in 0..self.count {
+            if places[at]
+                && let Some(&number) = next.next()
+                && let Some(from) = self.list[at..self.count].iter().position(|w| w.as_ref().is_some_and(|w| w.number == number))
+            {
+                self.list.swap(at, at + from);
+            }
+        }
     }
 
     pub fn index_of(&self, number: u32) -> Option<usize> {
@@ -538,6 +642,9 @@ pub enum Event {
     Scroll { up: bool },
     /// The person pressed the copy chord: answer with [`Request::Copied`].
     Copy,
+    /// The pointer, over this window's content or held from there: where it
+    /// is in the content's own pixels, and the buttons that are down.
+    Pointer { x: u16, y: u16, buttons: u8 },
 }
 
 impl Event {
@@ -559,6 +666,7 @@ impl Event {
             Event::Resize { width, height } => [3, width, height, 0, 0],
             Event::Scroll { up } => [4, u32::from(up), 0, 0, 0],
             Event::Copy => [5, 0, 0, 0, 0],
+            Event::Pointer { x, y, buttons } => [6, u32::from(x), u32::from(y), u32::from(buttons), 0],
         }
     }
 
@@ -574,6 +682,7 @@ impl Event {
             3 => Event::Resize { width: words[1], height: words[2] },
             4 => Event::Scroll { up: words[1] != 0 },
             5 => Event::Copy,
+            6 => Event::Pointer { x: words[1] as u16, y: words[2] as u16, buttons: words[3] as u8 & 7 },
             _ => return None,
         })
     }
@@ -600,6 +709,18 @@ impl Sender {
         }
         self.head = self.head.wrapping_add(1);
         page.store(HEAD, self.head)
+    }
+
+    /// Writes `event`, which may be dropped: only if the ring has room to
+    /// spare, and nothing is noted if it has not. For the pointer's moves,
+    /// which the next one makes good. Whether it was written.
+    pub fn send_spare<S: Shared>(&mut self, page: &S, event: Event) -> Result<bool, Lost> {
+        let used = self.head.wrapping_sub(page.load(TAIL)?);
+        if self.lost || RECORDS.saturating_sub(used) <= RECORDS / 4 {
+            return Ok(false);
+        }
+        self.put(page, event)?;
+        Ok(true)
     }
 
     /// Writes `event`, or notes that it was lost if there is no room; the

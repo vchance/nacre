@@ -16,6 +16,7 @@
 
 use console::protocol::{self, Reply, Request, Size, Then};
 use console::render::{Format, Surface};
+use console::pointer::LEFT;
 use console::terminal::{Scroll, Terminal};
 use console::window::{self, Event, MOST, Reply as Answer, Request as Ask, Server};
 use console::{Console, Handled, Signal, draw::Rect};
@@ -82,6 +83,8 @@ struct Pane {
     /// The window's capabilities at the screen program and the console.
     caps: [u64; 2],
     ended: bool,
+    /// The cell the left button went down on, while it is down.
+    marking: Option<(usize, usize)>,
     /// Something is to be drawn; with `fresh`, all of it.
     dirty: bool,
     fresh: bool,
@@ -217,6 +220,7 @@ impl State {
             reader: None,
             caps,
             ended: false,
+            marking: None,
             dirty: true,
             fresh: true,
         });
@@ -312,11 +316,26 @@ impl State {
                 let way = if up { Scroll::Up } else { Scroll::Down };
                 TEXTS.with(texts, |t| t.terminals[slot].scroll(way));
             }
-            // The line above the cursor's.
+            // What is marked, else the line above the cursor's.
             Event::Copy => {
                 let console = pane.caps[1];
                 TEXTS.with(texts, |t| {
-                    gui::copied(console, t.terminals[slot].last_line());
+                    let mut marked = [0; console::clipboard::MOST];
+                    let len = t.terminals[slot].selected(&mut marked);
+                    gui::copied(console, if len == 0 { t.terminals[slot].last_line() } else { &marked[..len] });
+                });
+            }
+            // A drag with the left button marks cells; a press alone takes the mark away.
+            Event::Pointer { x, y, buttons } => {
+                let cell = (usize::from(x) / (font::WIDTH * scale), usize::from(y) / (font::HEIGHT * scale));
+                let down = buttons & LEFT != 0;
+                let from = pane.marking;
+                pane.marking = down.then(|| from.unwrap_or(cell));
+                TEXTS.with(texts, |t| match from {
+                    None if down => t.terminals[slot].unselect(),
+                    // Only while the button is down: one let go while the text was shown is never told of.
+                    Some(from) if down && from != cell => t.terminals[slot].select(from, cell),
+                    _ => {}
                 });
             }
             Event::Lost => {}
