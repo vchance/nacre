@@ -2146,7 +2146,7 @@ impl<D: BlockDevice> Fs<D> {
                 needs = self.needs_now(&txn, extra)?;
             }
             if !self.enough(&needs, reserve) {
-                self.reclaim(&needs, reserve)?;
+                self.reclaim(&needs, reserve, None)?;
                 // The trees may be written anew by then.
                 needs = self.needs_now(&txn, extra)?;
             }
@@ -2162,10 +2162,10 @@ impl<D: BlockDevice> Fs<D> {
         // grew past what there is.
         if !self.enough(&needs, extra) {
             let asked = needs.blocks;
-            self.reclaim(&needs, extra)?;
+            self.reclaim(&needs, extra, None)?;
             needs = self.needs_now(&txn, extra)?;
             if needs.blocks > asked && !self.enough(&needs, extra) {
-                self.reclaim(&needs, extra)?;
+                self.reclaim(&needs, extra, None)?;
                 needs = self.needs_now(&txn, extra)?;
             }
         }
@@ -2764,30 +2764,37 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Before one item of the pool's tree is changed from outside a commit: makes
-    /// sure that the checkpoint after it has its room. One that `adds` leaves
-    /// the reserve whole, and one that takes away, or stays as large, may use
-    /// it, as with a commit.
-    pub(crate) fn room_for_item(&mut self, adds: bool) -> Result<(), Error> {
+    /// sure that the checkpoint after it has its room, and gives history up for
+    /// it, as for a commit. One that adds leaves the reserve whole: `adds` is the
+    /// commit it is about, which is not given up. One that takes away, or stays
+    /// as large, may use the reserve.
+    pub(crate) fn room_for_item(&mut self, adds: Option<u64>) -> Result<(), Error> {
         self.take_over()?;
+        let (mut needs, mut extra) = self.needs_of_item(adds.is_some())?;
+        // As in a commit: what waits is made exact before anything is given up.
+        if !self.enough(&needs, extra) && self.unsaved() && self.holds_unwritten()? {
+            self.checkpoint()?;
+            (needs, extra) = self.needs_of_item(adds.is_some())?;
+        }
+        if !self.enough(&needs, extra) {
+            self.reclaim(&needs, extra, adds)?;
+            (needs, extra) = self.needs_of_item(adds.is_some())?;
+        }
+        if self.enough(&needs, extra) { Ok(()) } else { Err(Error::NoSpace) }
+    }
+
+    /// What one item of the pool's tree needs, and what is kept free beside it.
+    fn needs_of_item(&mut self, adds: bool) -> Result<(Needs, u64), Error> {
         // The path to it, a split of each node on it, and a new root.
         let nodes = 2 * self.pool.height() + 1;
-        for tried in 0.. {
-            let extra = if adds { self.reserve() } else { 0 };
-            let kept_back = if adds { self.room_for_move() } else { 0 };
-            let needs = Needs { blocks: nodes * NODE_BLOCKS, short: Short::nodes(nodes), pool_runs: self.pool_runs()?, kept_back, ..Needs::NONE };
-            if self.enough(&needs, extra) {
-                return Ok(());
-            }
-            match tried {
-                // What waits is written, and what it frees is free again.
-                0 if self.unsaved() && self.holds_unwritten()? => {
-                    self.checkpoint()?;
-                }
-                0 | 1 if self.mature()? => {}
-                _ => break,
-            }
-        }
-        Err(Error::NoSpace)
+        let needs = Needs {
+            blocks: nodes * NODE_BLOCKS,
+            short: Short::nodes(nodes),
+            pool_runs: self.pool_runs()?,
+            kept_back: if adds { self.room_for_move() } else { 0 },
+            ..Needs::NONE
+        };
+        Ok((needs, if adds { self.reserve() } else { 0 }))
     }
 
     /// Whether there are places for the chunks that wait, and for the nodes that
@@ -2853,15 +2860,17 @@ impl<D: BlockDevice> Fs<D> {
     /// Finds space for a transaction that needs `needs` free blocks: drops
     /// commits, the oldest first, then makes the checkpoints that let their
     /// blocks be reused. Never the head; never a pinned commit; never one
-    /// that alone holds a version of a never-purge file. No clock is asked.
+    /// that alone holds a version of a never-purge file; never `keep`, which is
+    /// about to be pinned. No clock is asked.
     /// A commit there is no room to give up is passed over for the next, but
     /// after [`REFUSALS`] of them the round ends: a commit behind those that
     /// could be given up stays untried, and the write may be refused while it
     /// is there. Else history does not make a write fail while history that
     /// could be dropped remains; when none does, the caller answers `NoSpace`
     /// (`docs/review-2026-12-15.md` 12q).
-    fn reclaim(&mut self, needs: &Needs, extra: u64) -> Result<(), Error> {
-        let pinned = self.pinned()?;
+    fn reclaim(&mut self, needs: &Needs, extra: u64, keep: Option<u64>) -> Result<(), Error> {
+        let mut pinned = self.pinned()?;
+        pinned.extend(keep);
         // Commits found to hold a never-purge version. Once true it stays
         // true while the commit is kept: versions do not come back.
         let mut held: BTreeSet<u64> = BTreeSet::new();

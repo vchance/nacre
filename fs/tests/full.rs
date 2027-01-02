@@ -771,3 +771,49 @@ fn pins_in_a_full_pool_leave_room_for_the_checkpoint() {
     println!("{made} pins made, {refused} times one was refused");
     assert!(made > 0);
 }
+
+/// Old versions fill a volume that is in use, up to what is kept back. A pin finds
+/// room in it as a write does, by giving up the oldest of them, and never the one
+/// that it names.
+#[test]
+fn a_pin_finds_room_where_old_versions_fill_the_volume() {
+    let mut fs = Fs::format(MemDevice::new(2048), options()).unwrap();
+    let root = fs.root();
+    put(&mut fs, "f", 20 * BLOCK).unwrap();
+    let write = |fs: &mut Fs<MemDevice>, n: u64| {
+        let mut txn = fs.begin();
+        let file = fs.lookup(Some(&mut txn), &root, "f").unwrap();
+        fs.write(&mut txn, &file, 0, &pattern(n, 20 * BLOCK)).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+    };
+    let mut n = 0;
+    for round in 0..8 {
+        // Until a write has given versions up, and a little further each time.
+        let before = fs.info().given_up_for_room;
+        while fs.info().given_up_for_room == before {
+            write(&mut fs, n);
+            n += 1;
+        }
+        for _ in 0..round {
+            write(&mut fs, n);
+            n += 1;
+        }
+        // The oldest, which is the next that would be given up.
+        let pinned: Vec<u64> = fs.pins().unwrap().into_iter().map(|(_, sequence)| sequence).collect();
+        let oldest = fs.commits().unwrap().iter().map(|c| c.sequence).find(|c| !pinned.contains(c)).unwrap();
+        // Full to the last block that a write may have.
+        let mut small = 0;
+        while fs.info().free_blocks > fs.info().reserve_blocks + 24 {
+            put(&mut fs, &format!("s{n}-{small}"), BLOCK).unwrap();
+            small += 1;
+        }
+        if !fs.commits().unwrap().iter().any(|c| c.sequence == oldest) {
+            continue;
+        }
+        fs.pin(&format!("p{round}"), oldest).unwrap_or_else(|e| panic!("round {round}: {e:?}, {:?}", fs.info()));
+        fs.checkpoint().unwrap();
+        assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
+        sound(&mut fs).unwrap();
+    }
+    assert!(fs.pins().unwrap().len() > 3, "{:?}", fs.pins());
+}
