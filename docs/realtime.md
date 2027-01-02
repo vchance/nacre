@@ -272,8 +272,8 @@ yet, so today the second wait is nothing and the first is what it was.
 
 The table above is read from the code. This one is counted by it: in the host tests the capability tables, the
 threads' records, the derivation tree, the lists and queues, the objects and the locks count what is looked at
-(`core/src/tally.rs`; nothing of it is in a kernel), and `core/src/tests/holds.rs` makes the worst state the tables
-allow, takes one hold, and fails above the number here. D and T are the sizes of the tables of domains and threads (16 and
+(`core/src/tally.rs`; in a kernel the counting functions are empty), and `core/src/tests/holds.rs` makes a bad state for each
+row, takes one hold, and fails above the number here. Worse states that are known are named under the table. D and T are the sizes of the tables of domains and threads (16 and
 64), S the slots of a capability table (64). The tests run with 16 domains and with 64 (`--features domains-64`), and
 the formulas fit both. A hold that has D or T in its row grows with the tables: docs/plan-more-programs.md takes them
 out one by one, before the tables grow. These are counts of steps, not times.
@@ -287,16 +287,33 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | `DELETE` of a capability, C derived from it | links | C + 24, C up to all places | 964 for 960 |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
 | The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
-| A step of a `DESTROY` | turns over domains | 7D | 112 |
+| A step of a `DESTROY`, the other domains paid for 16 budgets down | turns over domains | 7D | 112 |
+| | objects looked up | 34D | 514 |
+| Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |
 | | turns over threads | (D - 2) x S x T + 24T | 57 928 |
 | The end of a domain with every thread, all waiting | threads | 3T x T + 40T | 14 644 |
-| Destroying a notification every thread waits on | threads woken | T - 1 | 63 |
-| A new ceiling for a domain with every thread, no loans | threads | 10T | 578 |
+| The same, all runnable | threads | 3T x T + 40T | 14 139 |
+| | run queue entries | T x T / 2 + 2T | 2 016 |
+| Destroying a notification or an endpoint every thread waits at | threads woken | T - 1 | 63 |
+| | run queue entries | T x T / 2 | 1 953, 1 957 |
+| A new ceiling for a domain with every thread, each on a context and runnable, no loans | threads | 10T + 8 | 641 |
+| | run queue entries | 3T x T | 11 781 |
 | A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 24 | 78 |
 | A signal for W waiters behind I others (no world lock) | threads | 2I(W + 1) + 12W | 2 278 |
-| One thread due back from its period, interrupts off | threads | T + 8 | 67 |
+| Every thread due back from its period at once, interrupts off | threads | 4T | 253 |
+| | run queue entries | T x T | 3 906 |
 | Into a full run queue, or timer queue | entries | 2T | 125, 127 |
+
+**Known and not in the table:**
+
+- *More searches in one hold.* The row of lost handlers makes two searches a thread, 126 in all. The table of long holds above gives
+  a worse case by reading the code, up to 261 searches and 267 264 places with 16 domains, and no bound on them is proved. No
+  test makes that state. Step K3 of the plan is for it.
+- *Run queues.* The tests put every runnable thread in one queue. In a kernel a thread that ends, or is placed anew, is looked
+  for in the queue of every core; the entries are the same, and each queue that is not empty is one more lock.
+  The row of a signal counts its waiters and not the run queue.
+- *A new ceiling with chains of loans*: up to 64 x 64 by the code, not made.
 
 The end of a domain with many threads was not known to be quadratic: each thread that goes looks at every other, for
 the calls it took, for who owes its account time, and for who waits for it to stop.

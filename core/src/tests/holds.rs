@@ -384,7 +384,7 @@ fn a_new_ceiling() {
     rig.ok(p, call::DOMAIN_CEILING, [child, 5, 0, 0]);
     all_on_contexts(&mut rig, p, child);
     let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 3, 0, 0]), Outcome::Reply(OK)));
-    row("a new ceiling: threads", did.threads, 14 * T);
+    row("a new ceiling: threads", did.threads, 10 * T + 8);
     row("a new ceiling: links", did.links, 3 * T * T);
 }
 
@@ -460,7 +460,7 @@ fn every_thread_due_back() {
     let now = rig.world.now();
     let (did, _) = watch(|| assert!(rig.scheduler.replenish(0, now)));
     assert!(!rig.scheduler.has_throttled(), "all of them");
-    row("threads due back: threads", did.threads, 10 * T);
+    row("threads due back: threads", did.threads, 4 * T);
     row("threads due back: links", did.links, T * T);
 }
 

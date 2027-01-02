@@ -229,4 +229,6 @@ prints this table at the end of a run that has such a kernel. A use is said when
 - **The thread kept for freeing a domain is charged to nobody**, so a share needs no room for it.
 - **Two sticks fit in 64 threads.** Shares of 2 for `xhci`, `usbkbd`, `usbdisk` and `usbread` make the sum 55 in place of 63, and a second
   stick adds 4: 59. Two Pearl sticks, whose file services keep 4, come to 63. (The shares are U2's to change.)
+- These boots end and restart services; none was made to have a file service, a reader and a copy busy at once. By the code
+  the drivers, the reader and the file service make no thread in normal work (`files.rs` makes one only as a test's client).
 - Not measured: `desk` and `term` (no desktop kernel has the report), `igb`, `usbput`, `tls`, wasm programs.
