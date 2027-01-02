@@ -672,7 +672,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         for e in every_domain() {
             let Some(domain) = self.g.domains[e].as_ref().filter(|d| !d.ending) else { continue };
-            doomed[e] =roots[..n].iter().flatten().any(|&root| self.g.objects.within(domain.budget, root));
+            doomed[e] = roots[..n].iter().flatten().any(|&root| self.g.objects.within(domain.budget, root));
         }
         doomed
     }

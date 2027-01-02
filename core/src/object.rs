@@ -823,6 +823,9 @@ pub struct Objects<A: Arch> {
     /// What budgets took of the fixed tables, at most (`slots-report`).
     #[cfg(feature = "slots-report")]
     peaks: SpinLock<[Option<Peak>; 32]>,
+    /// Uses that found every row of `peaks` taken, not yet said.
+    #[cfg(feature = "slots-report")]
+    unnoted: core::sync::atomic::AtomicU32,
     machine: PhantomData<A>,
 }
 
@@ -857,6 +860,8 @@ impl<A: Arch> Objects<A> {
             default_share: AtomicU32::new(NOT_CUT),
             #[cfg(feature = "slots-report")]
             peaks: SpinLock::new([None; 32]),
+            #[cfg(feature = "slots-report")]
+            unnoted: core::sync::atomic::AtomicU32::new(0),
             machine: PhantomData,
         }
     }
@@ -872,6 +877,8 @@ impl<A: Arch> Objects<A> {
             default_share: AtomicU32::new(NOT_CUT),
             #[cfg(feature = "slots-report")]
             peaks: SpinLock::new([None; 32]),
+            #[cfg(feature = "slots-report")]
+            unnoted: core::sync::atomic::AtomicU32::new(0),
             machine: PhantomData,
         }
     }
@@ -1786,11 +1793,15 @@ impl<A: Arch> Objects<A> {
             .iter()
             .position(|r| r.is_some_and(|r| r.id == budget))
             .or_else(|| rows.iter().position(|r| r.is_none_or(|r| r.gone && r.said == Some(r.most))));
-        let Some(at) = at else { return };
-        let mut row = rows[at].filter(|r| r.id == budget).unwrap_or(Peak {
+        let Some(at) = at else {
+            self.unnoted.fetch_add(1, Relaxed);
+            return;
+        };
+        let share = || self.get(budget).and_then(Object::account).map_or(0, |a| a.slots_total & slots::MASK);
+        let mut row = rows[at].filter(|r| r.id == budget).unwrap_or_else(|| Peak {
             id: budget,
             name: None,
-            total: 0,
+            total: share(),
             pools: [0; 4],
             most: Use::default(),
             said: None,
@@ -1827,9 +1838,10 @@ impl<A: Arch> Objects<A> {
 
     /// Calls `say` for each budget whose use of the fixed tables and pools at
     /// most has changed since it was last said: its name, what it used, and
-    /// its share of the tables as a word of counts (`slots`).
+    /// its share of the tables as a word of counts (`slots`). Answers how many
+    /// uses found no row since the last report: those are in no line.
     #[cfg(feature = "slots-report")]
-    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, Use, u32)) {
+    pub fn report_slots(&self, mut say: impl FnMut(Option<crate::name::Name>, usize, Use, u32)) -> u32 {
         // Said with the lock let go: saying takes locks of lower rank.
         let mut changed = [None; 32];
         {
@@ -1842,6 +1854,7 @@ impl<A: Arch> Objects<A> {
         for (name, index, most, total) in changed.into_iter().flatten() {
             say(name, index, most, total);
         }
+        self.unnoted.swap(0, Relaxed)
     }
 
     /// Gives back what `charge_slot` took, when the slot is free.

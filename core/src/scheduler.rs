@@ -3739,7 +3739,7 @@ impl<H: Host> Locked<'_, '_, H> {
     #[cfg(feature = "slots-report")]
     fn say_slots(&self) {
         use crate::object::slots;
-        self.g.objects.report_slots(|name, index, most, total| {
+        let unnoted = self.g.objects.report_slots(|name, index, most, total| {
             let one = |t| (slots::of(most.tables, t), slots::of(total, t));
             let (d, th, dma) = (one(Table::Domains), one(Table::Threads), one(Table::Dma));
             let [endpoints, notifications, replies, pagers] = most.pools;
@@ -3748,6 +3748,9 @@ impl<H: Host> Locked<'_, '_, H> {
                 Whose(name, index), d.0, d.1, th.0, th.1, dma.0, dma.1
             ));
         });
+        if unnoted != 0 {
+            self.s.log(format_args!("slots: INCOMPLETE: {unnoted} uses are in no line, every row was taken"));
+        }
     }
 
     /// `LIMITS`: reads or sets what the budget in `slot` may take of the fixed

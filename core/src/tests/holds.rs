@@ -1,6 +1,10 @@
-//! Work of a hold (`docs/realtime.md` section 7): what the longest holds of
-//! the kernel look at, counted (`tally`) in a state made as bad as the tables
-//! allow, against the number written there.
+//! Work of a hold (`docs/realtime.md` section 7): what the long holds of the
+//! kernel look at, counted (`tally`) in a state chosen to be bad for each,
+//! against the number written there. That section says which worse states are
+//! known and not made here.
+//!
+//! The run queue is the fake machine's, which counts what one core's queue
+//! with every runnable thread in it would do.
 //!
 //! Each number is a formula of `D`, `T` and `S`, the sizes of the tables of
 //! domains and threads and of one capability table, so that it says whether
@@ -73,9 +77,9 @@ fn domains(rig: &mut Rig, p: usize, budget: u64, free: usize) -> Vec<usize> {
     made
 }
 
-/// A started thread of `p`'s domain, or of the one `target` names: its
-/// capability and its slot.
-fn worker(rig: &mut Rig, p: usize, target: u64) -> (u64, usize) {
+/// A started thread of `p`'s domain, or of the one `target` names, in a run
+/// queue: its capability and its slot.
+fn queued(rig: &mut Rig, p: usize, target: u64) -> (u64, usize) {
     let cap = rig.ok(p, call::THREAD_CREATE, [B, target, 0, 0])[1];
     let object = rig.object_in(p, cap).expect("a thread");
     let t = match rig.scheduler.global().objects.get(object) {
@@ -83,9 +87,55 @@ fn worker(rig: &mut Rig, p: usize, target: u64) -> (u64, usize) {
         _ => panic!("not a thread"),
     };
     rig.ok(p, call::THREAD_START, [cap, ENTRY, STACK, 0]);
+    (cap, t)
+}
+
+/// As `queued`, taken out of the queue as a core that runs it would.
+fn worker(rig: &mut Rig, p: usize, target: u64) -> (u64, usize) {
+    let (cap, t) = queued(rig, p, target);
     let id = rig.scheduler.id(t);
     assert!(rig.world.take_run(id).is_some(), "queued");
     (cap, t)
+}
+
+/// Every thread that is left, in the domain `target` names, in a run queue and
+/// each on a context of its own of level 5, whose capabilities a domain made
+/// for it keeps: `p`'s table has no room.
+fn all_on_contexts(rig: &mut Rig, p: usize, target: u64) -> Vec<usize> {
+    let keeper = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+    let mut threads = Vec::new();
+    for k in 0..T - 1 {
+        let (cap, t) = queued(rig, p, target);
+        let context = made(rig, p, B, kind::CONTEXT, 0);
+        let args = [context, 5, 0, MS / 100, 1000 * MS, 0, 0, 0];
+        assert_eq!(rig.call8(p, call::CONTEXT_SET, args), Outcome::Reply(OK));
+        rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
+        rig.ok(p, call::DOMAIN_GIVE, [keeper, context, k as u64, rights::CONTROL]);
+        rig.ok(p, call::DELETE, [context, 0, 0, 0]);
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        threads.push(t);
+    }
+    threads
+}
+
+/// `p` destroys the budget in `slot` a hold at a time: how many of `waiters`
+/// one hold woke with `GONE`, at most, and the most one hold did.
+fn woken_by_destroy(rig: &mut Rig, p: usize, slot: u64, waiters: &[usize]) -> (usize, Tally) {
+    rig.paused = true;
+    let (mut most, mut did) = (0, Tally::default());
+    let mut outcome = Outcome::Blocked;
+    for step in 0.. {
+        let hold = longest(|| {
+            outcome = if step == 0 { rig.call(p, call::DESTROY, [slot, 0, 0, 0]) } else { rig.step(p) };
+        });
+        did = did.most(hold);
+        most = most.max(waiters.iter().filter(|&&t| rig.woken(t) == Some([status::GONE, 0, 0])).count());
+        if outcome != Outcome::Blocked {
+            break;
+        }
+    }
+    assert_eq!(outcome, Outcome::Reply(OK));
+    (most, did)
 }
 
 /// A budget split from `p`'s: its slot and its object.
@@ -182,15 +232,16 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
     let (sub, _) = split(&mut rig, p, 200);
-    // The others are paid for six budgets down, and stay.
+    // The others are paid for as many budgets down as there can be, and stay.
     let mut deep = B;
-    for k in 0..6 {
-        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 50 * k, 0, 0])[1];
+    for k in 0..abi::budget::MAX_DEPTH {
+        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 20 * k, 0, 0])[1];
     }
     domains(&mut rig, p, deep, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
     row("a step of a DESTROY: domains", did.domains, 7 * D);
+    row("a step of a DESTROY: objects", did.objects, 2 * 17 * D);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading
@@ -253,6 +304,41 @@ fn the_end_of_a_domain_of_many_threads() {
     row("a domain's end: threads", did.threads, 3 * T * T + 40 * T);
 }
 
+/// The same with each of them in a run queue, which it is looked for in.
+#[test]
+fn the_end_of_a_domain_of_many_runnable_threads() {
+    let (mut rig, p) = one();
+    let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+    for _ in 0..T - 1 {
+        let (cap, _) = queued(&mut rig, p, child);
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+    }
+    let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_END, [child, 0, 0, 0]), Outcome::Reply(OK)));
+    row("a domain's end, runnable: threads", did.threads, 3 * T * T + 40 * T);
+    row("a domain's end, runnable: links", did.links, T * T / 2 + 2 * T);
+}
+
+/// Every thread's own handler goes at once, and each fault is delivered again
+/// to its domain's, which does not receive: two searches of every table for
+/// each, in one hold. The worst known is more: see `docs/realtime.md`.
+#[test]
+fn many_faults_lose_their_handler_at_once() {
+    let (mut rig, p) = one();
+    let (sub, _) = split(&mut rig, p, 20);
+    let first = made(&mut rig, p, sub, kind::ENDPOINT, 0);
+    let second = made(&mut rig, p, B, kind::ENDPOINT, 0);
+    let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+    rig.ok(p, call::FAULT_HANDLER, [child, second, 0, 0]);
+    for _ in 0..T - 1 {
+        let (cap, t) = worker(&mut rig, p, child);
+        rig.ok(p, call::FAULT_HANDLER, [cap, first, 0, 0]);
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        assert_eq!(rig.fault(t), Outcome::Blocked);
+    }
+    let did = destroyed(&mut rig, p, sub);
+    row("faults lose their handler: places", did.places, 2 * T * D * S);
+}
+
 /// Everybody who waits on a notification is woken in the hold that destroys it.
 #[test]
 fn destroying_what_every_thread_waits_on() {
@@ -266,31 +352,40 @@ fn destroying_what_every_thread_waits_on() {
         assert_eq!(rig.call(t, call::WAIT, [notification, 0, 0, NEVER]), Outcome::Blocked);
         waiters.push(t);
     }
-    rig.paused = true;
-    let mut outcome = rig.call(p, call::DESTROY, [sub, 0, 0, 0]);
-    let mut most = 0;
-    loop {
-        most = most.max(waiters.iter().filter(|&&t| rig.woken(t) == Some([status::GONE, 0, 0])).count());
-        if outcome != Outcome::Blocked {
-            break;
-        }
-        outcome = rig.step(p);
-    }
-    assert_eq!(outcome, Outcome::Reply(OK));
-    row("destroying a notification: threads woken", most, T - 1);
+    let (woken, did) = woken_by_destroy(&mut rig, p, sub, &waiters);
+    row("destroying a notification: threads woken", woken, T - 1);
+    row("destroying a notification: links", did.links, T * T / 2);
 }
 
-/// A new ceiling places every thread of the domain anew.
+/// The same for an endpoint, whose senders are told by other code.
+#[test]
+fn destroying_what_every_thread_sends_to() {
+    let (mut rig, p) = one();
+    let (sub, _) = split(&mut rig, p, 20);
+    let endpoint = made(&mut rig, p, sub, kind::ENDPOINT, 0);
+    let mut senders = Vec::new();
+    for _ in 0..T - 1 {
+        let (cap, t) = worker(&mut rig, p, NO_SLOT);
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        assert_eq!(rig.call(t, call::SEND, [endpoint, 1, NONE, NEVER]), Outcome::Blocked);
+        senders.push(t);
+    }
+    let (woken, did) = woken_by_destroy(&mut rig, p, sub, &senders);
+    row("destroying an endpoint: threads woken", woken, T - 1);
+    row("destroying an endpoint: links", did.links, T * T / 2);
+}
+
+/// A new ceiling places every thread of the domain anew: each leaves the run
+/// queue and enters it again.
 #[test]
 fn a_new_ceiling() {
     let (mut rig, p) = one();
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
-    for _ in 0..T - 1 {
-        let (cap, _) = worker(&mut rig, p, child);
-        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
-    }
-    let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 5, 0, 0]), Outcome::Reply(OK)));
-    row("a new ceiling: threads", did.threads, 10 * T);
+    rig.ok(p, call::DOMAIN_CEILING, [child, 5, 0, 0]);
+    all_on_contexts(&mut rig, p, child);
+    let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 3, 0, 0]), Outcome::Reply(OK)));
+    row("a new ceiling: threads", did.threads, 14 * T);
+    row("a new ceiling: links", did.links, 3 * T * T);
 }
 
 /// A server on a donating endpoint that receives again looks at every thread
@@ -348,25 +443,25 @@ fn a_signal_for_many_waiters() {
     row("a signal: threads", did.threads, 2 * idle * (woken.len() + 1) + 12 * woken.len());
 }
 
-/// A core that puts one thread back looks at the bit of every thread.
+/// Every thread is due back from its period at once: one core puts each in its
+/// run queue, with interrupts off throughout.
 #[test]
-fn a_thread_due_back() {
+fn every_thread_due_back() {
     let (mut rig, p) = one();
-    let (cap, t) = worker(&mut rig, p, NO_SLOT);
-    let id = rig.scheduler.id(t);
-    let context = made(&mut rig, p, B, kind::CONTEXT, 0);
-    let args = [context, 5, 0, 2 * MS, 10 * MS, 0, 0, 0];
-    assert_eq!(rig.call8(p, call::CONTEXT_SET, args), Outcome::Reply(OK));
-    rig.ok(p, call::CONTEXT_BIND, [context, cap, 0, 0]);
-    rig.world.advance(3 * MS);
-    rig.scheduler.charge(id, rig.world.now(), 3 * MS);
-    rig.world.take_run(id);
-    let _ = rig.scheduler.yielded(id, 0);
-    assert!(rig.scheduler.has_throttled());
-    rig.world.advance(20 * MS);
+    let threads = all_on_contexts(&mut rig, p, NO_SLOT);
+    for &t in &threads {
+        let id = rig.scheduler.id(t);
+        assert!(rig.world.take_run(id).is_some(), "queued");
+        rig.world.advance(MS / 100);
+        rig.scheduler.charge(id, rig.world.now(), MS / 100);
+        assert_eq!(rig.scheduler.yielded(id, 0), crate::scheduler::Yielded::Throttled);
+    }
+    rig.world.advance(1100 * MS);
     let now = rig.world.now();
     let (did, _) = watch(|| assert!(rig.scheduler.replenish(0, now)));
-    row("a thread due back: threads", did.threads, T + 8);
+    assert!(!rig.scheduler.has_throttled(), "all of them");
+    row("threads due back: threads", did.threads, 10 * T);
+    row("threads due back: links", did.links, T * T);
 }
 
 /// Putting a thread in a core's run queue, or its deadline in a core's timer

@@ -153,7 +153,10 @@ mod counted {
     }
 
     /// What `run` did in all, and each exclusive hold of the world lock in it,
-    /// in order. Not within another `watch`.
+    /// in order: those a call or the kernel takes with the tables
+    /// (`lock_slow_for`). A shared section, and a test's own look at the
+    /// global state (`lock_global`), are in the whole and not in the list.
+    /// Not within another `watch`.
     pub fn watch(run: impl FnOnce()) -> (Tally, Vec<Held>) {
         HOLDS.with_borrow_mut(|holds| {
             assert!(holds.is_none(), "one watches at a time");
