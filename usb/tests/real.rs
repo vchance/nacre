@@ -55,6 +55,7 @@ fn interface_numbers_with_gaps_and_a_false_count() {
     let named = Named {
         keyboard: Some(port),
         net: None,
+        mouse: None,
     };
     let device = sets::stick_high().device();
     let out = bind(&device, &parsed, port, &named);

@@ -629,6 +629,7 @@ pub fn run(data: &[u8]) {
     let named = Named {
         keyboard: PortPath::root(2),
         net: PortPath::root(3),
+        mouse: PortPath::root(4),
     };
     let Ok(mut bus) = Bus::new(controller, &mut store, named) else {
         return;

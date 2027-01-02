@@ -59,6 +59,22 @@ pub const KEYS_BADGE: u64 = 2;
 /// may send [`Request::Picture`] and nothing else.
 pub const DESK_BADGE: u64 = 3;
 
+/// The badge of the capability the root task gives the USB mouse's driver,
+/// and the only one that may send [`Request::Pointer`], which is all it may
+/// send: it moves and presses, and reads nothing.
+pub const MOUSE_BADGE: u64 = 4;
+
+/// What a mouse did since it last said: how far it moved, in its own counts,
+/// to the right and down, and the buttons that are down now (bit 0 the left, 1
+/// the right, 2 the middle). `gone`: there is no mouse now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pointer {
+    pub dx: i16,
+    pub dy: i16,
+    pub buttons: u8,
+    pub gone: bool,
+}
+
 /// The bit of every badge of a program's window (docs/design-ui.md 2.3): a
 /// range of their own, so that no window's number is a lent console's badge or
 /// the keys'. Nothing it may ask exists yet: every request is refused.
@@ -91,6 +107,7 @@ pub enum Op {
     Drain = 9,
     Picture = 10,
     Holder = 11,
+    Pointer = 12,
 }
 
 impl Op {
@@ -107,6 +124,7 @@ impl Op {
             Op::Drain,
             Op::Picture,
             Op::Holder,
+            Op::Pointer,
         ]
         .into_iter()
         .find(|&op| op as u64 == byte)
@@ -306,6 +324,8 @@ pub enum Request {
     },
     /// The program that has the terminal is `name`; empty when none has.
     Holder(Chunk),
+    /// What a mouse that is not the console's own did.
+    Pointer(Pointer),
 }
 
 /// What the console answers.
@@ -342,6 +362,8 @@ pub enum Reply {
     Pictured,
     /// The name was noted.
     Held,
+    /// The pointer's report was taken.
+    Pointed,
     /// `op` is `None` if the request's operation was not known.
     Failed {
         op: Option<Op>,
@@ -384,6 +406,7 @@ impl Request {
             Request::Drain { .. } => Op::Drain,
             Request::Picture { .. } => Op::Picture,
             Request::Holder(_) => Op::Holder,
+            Request::Pointer(_) => Op::Pointer,
         }
     }
 
@@ -417,6 +440,12 @@ impl Request {
             Request::Holder(name) => {
                 words[0] = name.len() as u64 | SESSION << 32;
                 name.encode(&mut words);
+            }
+            Request::Pointer(p) => {
+                words[0] = u64::from(p.dx as u16)
+                    | u64::from(p.dy as u16) << 16
+                    | u64::from(p.buttons) << 32
+                    | u64::from(p.gone) << 40;
             }
         }
         Message {
@@ -501,6 +530,19 @@ impl Request {
                 }
                 Request::Holder(Chunk::decode(w[0] & 0xffff_ffff, w)?)
             }
+            Op::Pointer => {
+                zero(&w[1..])?;
+                let buttons = (w[0] >> 32) as u8;
+                if w[0] >> 41 != 0 || buttons > 7 {
+                    return Err(DecodeError::Value);
+                }
+                Request::Pointer(Pointer {
+                    dx: w[0] as u16 as i16,
+                    dy: (w[0] >> 16) as u16 as i16,
+                    buttons,
+                    gone: w[0] >> 40 != 0,
+                })
+            }
         })
     }
 }
@@ -553,6 +595,7 @@ impl Reply {
             }
             Reply::Pictured => Some(Op::Picture),
             Reply::Held => Some(Op::Holder),
+            Reply::Pointed => Some(Op::Pointer),
             Reply::Failed { op, error: e } => {
                 error = e as u64;
                 op
@@ -651,6 +694,10 @@ impl Reply {
             Op::Holder => {
                 zero(w)?;
                 Reply::Held
+            }
+            Op::Pointer => {
+                zero(w)?;
+                Reply::Pointed
             }
         })
     }

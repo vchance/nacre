@@ -161,6 +161,11 @@ pub mod console {
     /// In the test build of such a kernel: the notification on which the
     /// console passes the test keys on to the screen program.
     pub const DESK_KEYS: u64 = 8;
+    /// In a kernel with a desktop: a capability to send to the screen program,
+    /// badged `console::window::ORDER_BADGE`, for the order of the tiles. It
+    /// is only ever sent with a deadline that has passed, so that the screen
+    /// program can keep the console waiting for nothing.
+    pub const DESK_ORDER: u64 = 9;
 
     /// Set in the port if the keyboard's capabilities are there.
     const KEYBOARD: usize = 1 << 15;
@@ -436,6 +441,9 @@ pub mod usb {
     pub const SUPERVISOR_NET_LINK: u64 = 30;
     /// In the supervisor's argument: that link is there.
     pub const SUPERVISOR_NETWORK: u64 = 1 << 62;
+    /// The console's capability for the pointer, where a mouse's port is
+    /// named. Above the boot images' slots.
+    pub const SUPERVISOR_MOUSE: u64 = 31;
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
@@ -458,6 +466,13 @@ pub mod usb {
     /// `OK`; `BAD` for no path, and for a call that is not awaited: the
     /// argument had no [`NET_FOLLOWS`], or the ports are already looked at.
     pub const NAME_NET: u32 = 7;
+    /// The argument's bit that says that [`NAME_MOUSE`] follows, and that
+    /// `xhci` waits for it as it does for [`NAME_NET`]: the argument has no
+    /// room for a second port path.
+    pub const MOUSE_FOLLOWS: u64 = 1 << 35;
+    /// `NAME_MOUSE`, unbadged: word 0 is the port path whose mouse the owner
+    /// named (`usb-mouse=`). As [`NAME_NET`].
+    pub const NAME_MOUSE: u32 = 8;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -661,6 +676,8 @@ pub mod usb {
     /// endpoint badged for this session, the doorbell, where it reports and
     /// where it says that it is alive. The argument is the interface. Its
     /// report is [`disk::READY`], [`disk::AGAIN`] or [`disk::FAILED`].
+    /// **`usbmouse` has the same slots**, with the badge that may send the
+    /// console `POINTER` and nothing else in the console's place.
     pub mod keyboard {
         pub const CONSOLE: u64 = 0;
         pub const XHCI: u64 = 1;
@@ -715,6 +732,7 @@ pub mod usb {
         pub const PART: u8 = 9;
         /// Listed: storage on the port named for a network adapter.
         pub const ADAPTERS_PORT: u8 = 10;
+        pub const MOUSE: u8 = 11;
     }
 
     /// One interface of one device. The device's class triple is given, not

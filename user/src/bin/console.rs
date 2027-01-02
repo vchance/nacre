@@ -27,7 +27,9 @@
 #![no_main]
 
 use user::mapping::Spot;
-use console::protocol::{Message as Protocol, Reply, Request, Size, Then};
+use console::draw::Rect;
+use console::pointer::{self, Action, Arrow, Mouse, Patch};
+use console::protocol::{self, Message as Protocol, Reply, Request, Size, Then};
 use console::pace::Pace;
 use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
@@ -315,9 +317,54 @@ impl Framebuffer {
     }
 }
 
+/// The mouse's arrow, which every write to the screen goes under: where its
+/// tip is (`x | y << 32`), the pixels to a dot (0: not shown) and the screen's
+/// pixels to a line. Changed and read only with `STATE` held.
+static ARROW_AT: AtomicU64 = AtomicU64::new(0);
+static ARROW_SCALE: AtomicU32 = AtomicU32::new(0);
+static STRIDE: AtomicU32 = AtomicU32::new(0);
+
+fn arrow_shown() -> Option<Arrow> {
+    let scale = ARROW_SCALE.load(Relaxed) as usize;
+    let at = ARROW_AT.load(Relaxed);
+    (scale != 0).then_some(Arrow { x: at as u32 as usize, y: (at >> 32) as usize, scale })
+}
+
+fn set_arrow(arrow: Option<Arrow>) {
+    let arrow = arrow.unwrap_or_default();
+    ARROW_AT.store(arrow.x as u64 | (arrow.y as u64) << 32, Relaxed);
+    ARROW_SCALE.store(arrow.scale as u32, Relaxed);
+}
+
 impl Surface for Framebuffer {
-    fn write(&mut self, mut at: usize, mut pixels: &[u32]) {
-        at += self.0;
+    /// `pixels` are of one line of the screen. The arrow is written in their
+    /// place where it lies, so that nothing ever shows over it.
+    fn write(&mut self, at: usize, pixels: &[u32]) {
+        let at = at + self.0;
+        let stride = STRIDE.load(Relaxed) as usize;
+        let covered = arrow_shown().filter(|_| stride != 0).and_then(|arrow| {
+            let (x, y) = (at % stride, at / stride);
+            let part = Rect::new(x, y, pixels.len(), 1).intersection(arrow.bounds())?;
+            Some((arrow, y, part.x, part.x - x, part.width.min(pointer::ARROW_SPAN)))
+        });
+        let Some((arrow, y, x, from, count)) = covered else {
+            Framebuffer::run(at, pixels);
+            return;
+        };
+        let mut under = [0; pointer::ARROW_SPAN];
+        under[..count].copy_from_slice(&pixels[from..from + count]);
+        for (n, pixel) in under[..count].iter_mut().enumerate() {
+            *pixel = arrow.at(x + n, y).unwrap_or(*pixel);
+        }
+        Framebuffer::run(at, &pixels[..from]);
+        Framebuffer::run(at + from, &under[..count]);
+        Framebuffer::run(at + from + count, &pixels[from + count..]);
+    }
+}
+
+impl Framebuffer {
+    /// Writes `pixels` from pixel number `at` on.
+    fn run(mut at: usize, mut pixels: &[u32]) {
         // The mapping begins on a page: an even pixel is on 8 bytes.
         if !at.is_multiple_of(2)
             && let Some((&first, rest)) = pixels.split_first()
@@ -350,6 +397,7 @@ impl Screen {
             layout: font::Layout::from_code(u64::from(to.layout)),
         };
         let (width, height) = (to.width.min(to.stride), to.height);
+        STRIDE.store(to.stride as u32, Relaxed);
         let started = clock();
         format.blank(&mut Framebuffer(0), width, height);
         let blanked = clock();
@@ -405,6 +453,15 @@ struct Picture {
     spent: u64,
 }
 
+/// A surface whose pixel 0 is pixel `.1` of `.0`.
+struct Below<'a, S: Surface>(&'a mut S, usize);
+
+impl<S: Surface> Surface for Below<'_, S> {
+    fn write(&mut self, at: usize, pixels: &[u32]) {
+        self.0.write(self.1 + at, pixels);
+    }
+}
+
 /// The screen's text. Only reached with `STATE` held, so its own lock is never
 /// waited for.
 static TERMINAL: Mutex<Text> = Mutex::new(Terminal::new());
@@ -418,8 +475,16 @@ fn put(output: &mut Ring<u8, OUTPUT>, serial: bool, terminal: &mut Text, bytes: 
     true
 }
 
+/// Where what the arrow covered is put together before it is written again.
+/// Only reached with `STATE` held, as [`TERMINAL`] is.
+static PATCH: Mutex<[u32; pointer::ARROW_PIXELS]> = Mutex::new([0; pointer::ARROW_PIXELS]);
+
 /// What the threads share.
 struct State {
+    /// The mouse's pointer, and the cell of the shell's pane where the left
+    /// button went down, while it is down.
+    mouse: Mouse,
+    marking: Option<(usize, usize)>,
     /// The notification of the locks.
     lock: u64,
     /// The desktop, in a kernel that has one and on a screen.
@@ -640,9 +705,140 @@ impl State {
         self.text_again();
     }
 
+    /// Takes what the mouse did. It moves the pointer; a press on a window or
+    /// on the shell's pane gives it the keys; a window's program is told what
+    /// `console::pointer` says it may be.
+    fn pointer(&mut self, report: protocol::Pointer) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        let (numbers, count) = desktop.numbers();
+        let layout = desktop.layout(&numbers[..count]);
+        if !desktop.is_shown() {
+            self.mouse.unseen(report, &layout);
+            return;
+        }
+        let actions = self.mouse.report(report, &layout);
+        for action in actions.into_iter().flatten() {
+            self.act(action);
+        }
+        let width = self.screen.as_ref().map_or(0, |s| s.width);
+        self.move_arrow(self.mouse.arrow(width));
+    }
+
+    fn act(&mut self, action: Action) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        match action {
+            Action::Focus(focus) => {
+                self.last_line.acted();
+                if desktop.choose(focus) {
+                    notify(DESK_FRAMES, SHOWN);
+                    self.urgent = true;
+                }
+            }
+            Action::Tell { number, x, y, buttons, moved } => {
+                desktop.tell(number, Event::Pointer { x, y, buttons }, moved);
+            }
+            Action::Swap(a, b) => {
+                if desktop.swap(a, b) {
+                    notify(DESK_FRAMES, SHOWN);
+                    self.urgent = true;
+                }
+            }
+            Action::Pane { x, y, buttons, pressed } => self.mark(x, y, buttons, pressed),
+        }
+    }
+
+    /// A drag with the left button in the shell's pane marks cells; a press
+    /// alone takes the mark away.
+    fn mark(&mut self, x: usize, y: usize, buttons: u8, pressed: bool) {
+        let (Some((_, lines)), Some(screen)) = (self.pane(), &self.screen) else {
+            return;
+        };
+        let (wide, high) = (font::WIDTH * screen.format.scale, font::HEIGHT * screen.format.scale);
+        let cell = (x / wide, self.pane_first + (y / high).min(lines.saturating_sub(1)));
+        if pressed {
+            self.marking = (buttons & pointer::LEFT != 0).then_some(cell);
+            TERMINAL.with(self.lock, Terminal::unselect);
+        } else if let Some(from) = self.marking
+            && from != cell
+        {
+            TERMINAL.with(self.lock, |t| t.select(from, cell));
+        }
+        if buttons & pointer::LEFT == 0 {
+            self.marking = None;
+        }
+        self.urgent = true;
+    }
+
+    /// Takes the arrow from where it is to `arrow`, putting back what it
+    /// covered.
+    fn move_arrow(&mut self, arrow: Option<Arrow>) {
+        let old = arrow_shown();
+        if old == arrow {
+            return;
+        }
+        set_arrow(arrow);
+        for covered in [old, arrow].into_iter().flatten() {
+            self.repaint(covered.bounds());
+        }
+    }
+
+    /// Writes `rect` of the console's part of the screen again, as it is with
+    /// the picture shown: its line, the screen program's picture, the frame of
+    /// the window with the keys and the shell's pane. The arrow goes on top,
+    /// as on every write.
+    fn repaint(&mut self, rect: Rect) {
+        let pane = self.pane();
+        let (Some(screen), Some(desktop)) = (&self.screen, &self.desktop) else {
+            return;
+        };
+        let rect = rect.clip(screen.width, screen.height);
+        let (lock, first, format) = (self.lock, self.pane_first, screen.format);
+        PATCH.with(lock, |pixels| {
+            pixels.fill(0);
+            let Some(mut patch) = Patch::new(pixels, rect, format.stride) else {
+                return;
+            };
+            desktop.paint(rect, &mut patch);
+            if let Some((top, lines)) = pane {
+                let high = font::HEIGHT * format.scale;
+                let wide = font::WIDTH * format.scale;
+                TERMINAL.with(lock, |t| {
+                    for line in 0..lines.min(t.size().1.saturating_sub(first)) {
+                        let y = top + line * high;
+                        if y >= rect.y + rect.height || y + high <= rect.y {
+                            continue;
+                        }
+                        let cells = t.drawn_line(first + line);
+                        let last = (rect.x + rect.width).div_ceil(wide).min(cells.len());
+                        for column in (rect.x / wide)..last {
+                            if cells[column].0 != 0 {
+                                // A surface that begins where the pane does.
+                                let mut below = Below(&mut patch, top * format.stride);
+                                format.line(&mut below, column, line, &cells[column..=column]);
+                            }
+                        }
+                    }
+                });
+            }
+            for (row, line) in pixels[..rect.width * rect.height].chunks(rect.width.max(1)).enumerate() {
+                Framebuffer(0).write((rect.y + row) * format.stride + rect.x, line);
+            }
+        });
+    }
+
     /// Draws the line and blanks what the text does not cover, and has the
     /// next picture of the text draw every cell.
     fn text_again(&mut self) {
+        // There is no pointer on the text face: everything is drawn anew, and
+        // what the arrow covered with it.
+        set_arrow(None);
+        self.mouse.let_go();
+        self.marking = None;
+        TERMINAL.with(self.lock, Terminal::unselect);
         if let Some(screen) = &self.screen {
             screen.blank_margins();
         }
@@ -659,6 +855,10 @@ impl State {
         if let Some(desktop) = &mut self.desktop
             && desktop.show(clock())
         {
+            let width = self.screen.as_ref().map_or(0, |s| s.width);
+            set_arrow(self.mouse.arrow(width));
+            // The line was drawn before the arrow was there.
+            desktop.line();
             notify(DESK_FRAMES, SHOWN);
         }
     }
@@ -858,7 +1058,12 @@ impl State {
                     desktop.send(Event::Copy);
                 } else if text {
                     let now = clock();
-                    TERMINAL.with(self.lock, |t| self.clipboard.hold(t.last_line(), now));
+                    TERMINAL.with(self.lock, |t| {
+                        // What is marked, else the line above the cursor's.
+                        let mut marked = [0; clipboard::MOST];
+                        let len = t.selected(&mut marked);
+                        self.clipboard.hold(if len == 0 { t.last_line() } else { &marked[..len] }, now);
+                    });
                     desktop.set_copied(self.clipboard.is_held());
                 }
             }
@@ -998,6 +1203,11 @@ impl State {
                 Some(Reply::Held)
             }
             Gate::Holder(_) => Some(failed(Some(Op::Holder))),
+            Gate::Pointer(pointer) if cap.is_none() => {
+                self.pointer(pointer);
+                Some(Reply::Pointed)
+            }
+            Gate::Pointer(_) => Some(failed(Some(Op::Pointer))),
             Gate::Refused(reply) => Some(reply),
         };
         if let Some(answer) = answer {
@@ -1371,6 +1581,8 @@ fn setup(to: Argument) -> Result<Setup, Error> {
     }
     STATE.with(lock, |s| {
         *s = Some(State {
+            mouse: Mouse::new(),
+            marking: None,
             lock,
             desktop,
             reader_lent: false,
@@ -1506,6 +1718,7 @@ fn main(argument: usize) {
         // Nor do the screen program's requests and a window's, which have no
         // text of their own.
         if got.badge != console::protocol::KEYS_BADGE
+            && got.badge != console::protocol::MOUSE_BADGE
             && got.badge != DESK_BADGE
             && !is_window(got.badge)
             && got.message.label != STATS

@@ -29,6 +29,7 @@ fn all() -> Vec<Request> {
         Request::Ended { number: 7 },
         Request::Where,
         Request::Copied { len: 12 },
+        Request::Order { numbers: [3, 1, 2, 0, 0, 0, 0, 0] },
     ]
 }
 
@@ -61,7 +62,9 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             let message = request.encode();
             let may = |b| gate(server, b, &message).is_some();
             for b in refused {
-                assert!(!may(b), "{request:?} with badge {b:#x}");
+                // The console's one request of the screen program.
+                let console = matches!(request, Request::Order { .. }) && server == Server::Desk && b == ORDER_BADGE;
+                assert_eq!(may(b), console, "{request:?} with badge {b:#x}");
             }
             let shell = match request {
                 Request::Add { .. } | Request::Remove { .. } => server != Server::Term,

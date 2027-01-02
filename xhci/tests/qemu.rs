@@ -971,6 +971,7 @@ fn serve(model: &str, id: u32, usb3: bool) {
     let named = Named {
         keyboard: PortPath::root(keyboard_port),
         net: PortPath::root(net_port),
+        mouse: None,
     };
     let store = Box::leak(Box::new(Store::new()));
     let bus = Bus::new(controller, store, named).ok().expect("low memory");

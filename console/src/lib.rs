@@ -30,6 +30,7 @@ pub mod keyboard;
 mod line;
 pub mod pace;
 pub mod picture;
+pub mod pointer;
 pub mod policy;
 pub mod protocol;
 pub mod render;

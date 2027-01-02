@@ -4,7 +4,8 @@
 
 use crate::line::{LineDiscipline, LineEvent, Read};
 use crate::protocol::{
-    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size, WINDOW_BADGE,
+    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
+    WINDOW_BADGE,
 };
 
 /// What is to be done with a message before anything else is, by the badge it
@@ -17,6 +18,8 @@ pub enum Gate {
     Picture { bytes: u64, width: u32, height: u32 },
     /// The lender says who has the terminal.
     Holder(Chunk),
+    /// What the mouse did: take it and answer [`Reply::Pointed`].
+    Pointer(Pointer),
     /// Answer this and do nothing else.
     Refused(Reply),
     /// Neither: a client's.
@@ -35,7 +38,8 @@ pub fn is_window(badge: u64) -> bool {
 ///   hands over no stream (docs/design-ui.md 2.3);
 /// - [`KEYS_BADGE`]: [`Request::Keys`] and nothing else, so it reads nothing;
 /// - [`DESK_BADGE`]: [`Request::Picture`] and nothing else;
-/// - no other badge sends either of those, and only the lender, with no badge,
+/// - [`MOUSE_BADGE`]: [`Request::Pointer`] and nothing else;
+/// - no other badge sends any of those, and only the lender, with no badge,
 ///   says who has the terminal ([`Request::Holder`]).
 pub fn gate(badge: u64, message: &Message) -> Gate {
     let refused = || {
@@ -57,11 +61,12 @@ pub fn gate(badge: u64, message: &Message) -> Gate {
         Ok(Request::Picture { bytes, width, height }) if badge == DESK_BADGE => {
             Gate::Picture { bytes, width, height }
         }
-        _ if badge == KEYS_BADGE || badge == DESK_BADGE => refused(),
+        Ok(Request::Pointer(pointer)) if badge == MOUSE_BADGE => Gate::Pointer(pointer),
+        _ if badge == KEYS_BADGE || badge == DESK_BADGE || badge == MOUSE_BADGE => refused(),
         // Whatever is wrong with it, it is not another's to send.
         Err(DecodeError::Protocol) => Gate::Client,
         Ok(Request::Holder(name)) if badge == 0 => Gate::Holder(name),
-        _ if matches!(op_of(message), Some(Op::Keys | Op::Picture | Op::Holder)) => refused(),
+        _ if matches!(op_of(message), Some(Op::Keys | Op::Picture | Op::Holder | Op::Pointer)) => refused(),
         _ => Gate::Client,
     }
 }
@@ -209,7 +214,11 @@ impl<W: Copy> Console<W> {
                 error: Error::Malformed,
             }),
             // The program's own to do: it never brings one here.
-            Request::Stream | Request::Drain { .. } | Request::Picture { .. } | Request::Holder(_) => {
+            Request::Stream
+            | Request::Drain { .. }
+            | Request::Picture { .. }
+            | Request::Holder(_)
+            | Request::Pointer(_) => {
                 handled.release = cap;
                 Some(Reply::Failed {
                     op: Some(request.op()),

@@ -17,6 +17,7 @@ fn named() -> Named {
     Named {
         keyboard: Some(port()),
         net: Some(port()),
+        mouse: None,
     }
 }
 

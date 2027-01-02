@@ -10,7 +10,7 @@
 //! whenever a driver is gone this program tells the console that nothing is
 //! held.
 
-use console::protocol::{Chunk, Reply, Request};
+use console::protocol::{Chunk, Pointer, Reply, Request};
 use nacre_supervise::usbstick::{Next, Stick};
 use nacre_usb::hid::RESET;
 use super::disk::Made;
@@ -59,11 +59,18 @@ struct Running {
     starting: Option<(u64, u64, u64)>,
 }
 
+/// The mouse's driver's bit there.
+pub(super) const MOUSE_ALIVE_BIT: u64 = 1 << 33;
+
+/// The port of the keyboard or, with `mouse`, of the mouse: the two are bound
+/// and supervised alike, and what is said of the keyboard below is said of the
+/// mouse too (`usbmouse`, `usb-mouse=`, `POINTER`).
 pub(super) struct KeyboardPort {
     /// The place `usb-keyboard=` names, as a record names it.
     port: u32,
     /// The console's endpoint with the badge that may send `KEYS`.
     console: u64,
+    mouse: bool,
     /// What counts as a failure and when the record is clean again: the rule
     /// of the stick's port (`nacre_supervise::usbstick`).
     record: Stick,
@@ -88,15 +95,16 @@ pub(super) struct KeyboardPort {
 }
 
 impl KeyboardPort {
-    pub(super) fn new(port: u32, console: u64) -> Result<KeyboardPort, &'static str> {
+    pub(super) fn new(port: u32, console: u64, mouse: bool) -> Result<KeyboardPort, &'static str> {
         Ok(KeyboardPort {
             port,
             console,
+            mouse,
             record: Stick::new().ok_or("no policy")?,
             connection: 0,
             typed: false,
             running: None,
-            badge: 0x4b00_0000,
+            badge: if mouse { 0x4d00_0000 } else { 0x4b00_0000 },
             bind_at: 0,
             again: AGAIN_NS,
             told: None,
@@ -110,6 +118,19 @@ impl KeyboardPort {
 
     pub(super) fn port(&self) -> u32 {
         self.port
+    }
+
+    /// What is at the port, as it is said.
+    fn what(&self) -> &'static str {
+        if self.mouse { "mouse" } else { "keyboard" }
+    }
+
+    fn program(&self) -> &'static str {
+        if self.mouse { "usbmouse" } else { "usbkbd" }
+    }
+
+    fn alive_bit(&self) -> u64 {
+        if self.mouse { MOUSE_ALIVE_BIT } else { ALIVE_BIT }
     }
 
     /// The domain of the driver that runs or starts.
@@ -134,9 +155,10 @@ impl KeyboardPort {
     pub(super) fn turn_off(&mut self) {
         self.record.clear();
         println!(
-            "root: usb: port {}: turned off: DMA faults of the controller's driver, again and again; take the keyboard \
+            "root: usb: port {}: turned off: DMA faults of the controller's driver, again and again; take the {} \
              out, wait a few seconds and put it back to try again",
-            At(self.port)
+            At(self.port),
+            self.what()
         );
         self.failed_at = None;
     }
@@ -153,9 +175,15 @@ impl KeyboardPort {
     /// Tells the console that nothing is held down: what a driver that is gone
     /// could not.
     fn release_keys(&self) {
-        let request = to_message(&Request::Keys(Chunk::take(&[RESET])).encode(), None);
+        let request = if self.mouse {
+            Request::Pointer(Pointer { gone: true, ..Pointer::default() })
+        } else {
+            Request::Keys(Chunk::take(&[RESET]))
+        };
+        let request = to_message(&request.encode(), None);
         let answer = call(self.console, &request, 0, clock().saturating_add(CONSOLE_NS));
-        if !answer.is_ok_and(|a| matches!(Reply::decode(&from_message(&a).0), Ok(Reply::Keys { .. }))) {
+        let taken = |a: Message| matches!(Reply::decode(&from_message(&a).0), Ok(Reply::Keys { .. } | Reply::Pointed));
+        if !answer.is_ok_and(taken) {
             println!("root: WRONG, usb: the console did not take the keys' release");
         }
     }
@@ -165,7 +193,7 @@ impl KeyboardPort {
         records
             .iter()
             .map(|&w| Record::from_words(w))
-            .find(|r| r.place() == self.port && r.verdict == verdict::KEYBOARD)
+            .find(|r| r.place() == self.port && r.verdict == if self.mouse { verdict::MOUSE } else { verdict::KEYBOARD })
     }
 
     /// Whether no keyboard is bound and none is in the list to be.
@@ -213,12 +241,12 @@ impl KeyboardPort {
         let Some((report, answer, deadline)) = self.running.as_ref().and_then(|r| r.starting) else {
             if now >= self.look_at {
                 self.look_at = now.saturating_add(BEAT_NS);
-                let spoke = wait_until(xhci.alive, ALIVE_BIT, clock()).is_ok_and(|bits| bits != 0);
+                let spoke = wait_until(xhci.alive, self.alive_bit(), clock()).is_ok_and(|bits| bits != 0);
                 self.missed = if spoke { 0 } else { self.missed + 1 };
                 if self.missed >= MISSED
                     && let Some(running) = &self.running
                 {
-                    println!("root: usb: port {}: the keyboard's driver stopped answering", At(self.port));
+                    println!("root: usb: port {}: the {}'s driver stopped answering", At(self.port), self.what());
                     self.failed_at.get_or_insert(now);
                     let _ = domain_end(running.domain);
                     self.missed = 0;
@@ -246,10 +274,11 @@ impl KeyboardPort {
             Some(READY) => {
                 self.again = AGAIN_NS;
                 self.missed = 0;
-                let _ = wait_until(xhci.alive, ALIVE_BIT, clock());
+                let _ = wait_until(xhci.alive, self.alive_bit(), clock());
                 self.look_at = clock().saturating_add(BEAT_NS);
                 self.record.ready(clock());
-                println!("root: usb: port {}: the keyboard types", At(self.port));
+                let does = if self.mouse { "moves the pointer" } else { "types" };
+                println!("root: usb: port {}: the {} {does}", At(self.port), self.what());
                 // A driver was just started: this program's places at their
                 // fewest so far (`docs/design-one-kernel.md` 4.2).
                 println!(
@@ -272,14 +301,14 @@ impl KeyboardPort {
             }
             Some(_) => {
                 if self.told != Some(self.connection) {
-                    println!("root: usb: port {}: this keyboard cannot be served", At(self.port));
+                    println!("root: usb: port {}: this {} cannot be served", At(self.port), self.what());
                     self.told = Some(self.connection);
                 }
                 self.end(xhci)?;
                 return self.failed(xhci);
             }
             None => {
-                println!("root: usb: port {}: the keyboard's driver ended as it started", At(self.port));
+                println!("root: usb: port {}: the {}'s driver ended as it started", At(self.port), self.what());
                 self.end(xhci)?;
                 return self.failed(xhci);
             }
@@ -309,9 +338,9 @@ impl KeyboardPort {
             while !ended(domain) && clock() < give_up {
                 sleep(10_000_000);
             }
-            println!("root: usb: port {}: the keyboard left", At(self.port));
+            println!("root: usb: port {}: the {} left", At(self.port), self.what());
         } else {
-            println!("root: usb: port {}: the keyboard's driver ended", At(self.port));
+            println!("root: usb: port {}: the {}'s driver ended", At(self.port), self.what());
         }
         self.end(xhci)?;
         if taken {
@@ -336,9 +365,10 @@ impl KeyboardPort {
             return false;
         }
         println!(
-            "root: usb: port {}: turned off: the keyboard's driver failed too often; take the keyboard out, wait a few \
+            "root: usb: port {0}: turned off: the {1}'s driver failed too often; take the {1} out, wait a few \
              seconds and put it back to try again",
-            At(self.port)
+            At(self.port),
+            self.what()
         );
         self.failed_at = None;
         true
@@ -382,7 +412,7 @@ impl KeyboardPort {
                 return Ok(false);
             }
             _ => {
-                println!("root: usb: port {}: xhci refused the BIND of the keyboard", At(self.port));
+                println!("root: usb: port {}: xhci refused the BIND of the {}", At(self.port), self.what());
                 return self.failed(xhci);
             }
         };
@@ -396,7 +426,7 @@ impl KeyboardPort {
         let Some((report, session, doorbell)) = channels else {
             made.delete()?;
             self.unbind(xhci, badge)?;
-            println!("root: usb: port {}: no capability for usbkbd could be made", At(self.port));
+            println!("root: usb: port {}: no capability for {} could be made", At(self.port), self.program());
             return self.failed(xhci);
         };
         let gives = [
@@ -405,10 +435,10 @@ impl KeyboardPort {
             give(session, keyboard::XHCI, SEND | GRANT, 0),
             give(doorbell, keyboard::DOORBELL, SIGNAL, 0),
             give(report, keyboard::REPORT, SEND, 0),
-            give(xhci.alive, keyboard::ALIVE, SIGNAL, ALIVE_BIT),
+            give(xhci.alive, keyboard::ALIVE, SIGNAL, self.alive_bit()),
         ];
         let argument = u64::from(record.interface);
-        let started = start_on_kept(boot, "usbkbd", argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
+        let started = start_on_kept(boot, self.program(), argument, &gives, PAGES, DEEP_STACK_PAGES, &mut |_| {});
         // Only the driver keeps what it was given.
         for slot in [session, doorbell] {
             delete(slot).map_err(|_| "could not delete")?;
@@ -416,7 +446,7 @@ impl KeyboardPort {
         let Some((domain, budget)) = started else {
             delete(report).map_err(|_| "could not delete")?;
             self.unbind(xhci, badge)?;
-            println!("root: usb: port {}: usbkbd did not start", At(self.port));
+            println!("root: usb: port {}: {} did not start", At(self.port), self.program());
             return self.failed(xhci);
         };
         // Made once the start's own places are free again: with it, a start
@@ -431,7 +461,7 @@ impl KeyboardPort {
                 delete(slot).map_err(|_| "could not delete")?;
             }
             self.unbind(xhci, badge)?;
-            println!("root: usb: port {}: usbkbd could not be watched", At(self.port));
+            println!("root: usb: port {}: {} could not be watched", At(self.port), self.program());
             return self.failed(xhci);
         };
         self.record.started();

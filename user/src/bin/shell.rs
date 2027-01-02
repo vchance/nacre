@@ -89,6 +89,9 @@ const RUNNING: usize = 8;
 /// The most in a kernel with the USB programs, which leave that many of the
 /// kernel's domains (`docs/design-one-kernel.md` 4.3).
 const RUNNING_WITH_USB: usize = 2;
+/// The most in a desktop with a USB keyboard and mouse, which has no network
+/// and no stick (docs/design-ui.md 6.2, kernel B).
+const RUNNING_DESK_USB: usize = 5;
 /// What became of a file of settings that was to be saved.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kept {
@@ -3719,7 +3722,11 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
         stale_on_stick: alloc::vec::Vec::new(),
         stale_on_pearl: alloc::vec::Vec::new(),
         runs: Default::default(),
-        running_most: if argument & WITH_USB != 0 { RUNNING_WITH_USB } else { RUNNING },
+        running_most: match argument {
+            a if a & WITH_USB == 0 => RUNNING,
+            a if a & user::link::shell::WITH_DESK != 0 => RUNNING_DESK_USB,
+            _ => RUNNING_WITH_USB,
+        },
         number: 0,
         faults,
         lent: None,

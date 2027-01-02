@@ -9,6 +9,7 @@
 //! | `SET_INTERFACE` | an own interface | a setting of the grant; `xhci` carries it out |
 //! | Bulk-only reset, Get Max LUN | storage | |
 //! | `SET_PROTOCOL` (boot only), `SET_IDLE`, `SET_REPORT` (the lamps) | keyboard | |
+//! | `SET_PROTOCOL` (boot only) | mouse | |
 //! | `SetEthernetPacketFilter` | ECM, NCM | the five bits |
 //! | `GET_NTB_PARAMETERS`, the NTB format and input size, the datagram size | NCM | |
 //!
@@ -170,7 +171,7 @@ impl Session {
         match (request, is_in) {
             (class::BULK_ONLY_RESET, false) => kind == Kind::Storage && value == 0 && length == 0,
             (class::GET_MAX_LUN, true) => kind == Kind::Storage && value == 0 && length == 1,
-            (class::SET_PROTOCOL, false) => kind == Kind::Keyboard && value == 0 && length == 0,
+            (class::SET_PROTOCOL, false) => matches!(kind, Kind::Keyboard | Kind::Mouse) && value == 0 && length == 0,
             // The low byte is a report id; a boot keyboard has none.
             (class::SET_IDLE, false) => kind == Kind::Keyboard && value & 0xff == 0 && length == 0,
             (class::SET_REPORT, false) => {
