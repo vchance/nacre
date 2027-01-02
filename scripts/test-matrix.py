@@ -719,7 +719,7 @@ def make_arm_files():
 C_PROGRAM_MARK = b"NACRE-C-PROGRAM"
 
 
-def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None, may_wasm=False):
+def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=False, data=None, may_wasm=False, may_pearl=False):
     """A 64 MiB GPT disk with one FAT32 EFI system partition holding the kernel
     as EFI/BOOT/BOOTX64.EFI and, if there are `options`, those as
     EFI/BOOT/NACRE.CFG. Written here in Python, so that the same image
@@ -727,7 +727,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     caller has checked a kernel that can write a USB stick. `may_nvme`: the
     caller has checked one whose NVMe driver can write. `may_wasm`: the caller
     has checked that the kernel holds the hashes of the two files it puts beside
-    the image (`laptop-stick.py --full-wasm`). `data`: the kernel's
+    the image (`laptop-stick.py --full-wasm`). `may_pearl`: the caller has
+    checked that the kernel writes inside a Pearl pool on a stick and nowhere
+    else on one (`laptop-stick.py --everyday`). `data`: the kernel's
     bytes as the caller checked them, in place of reading `kernel`."""
     kernel = kernel or X86_KERNEL
     stick = stick or STICK
@@ -789,7 +791,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     saves = tuple(in_nvme_target(X86_KERNEL, k) for k in ("fullsave", "fullsavecrash"))
     pearl = in_nvme_target(X86_KERNEL, "fullpearl")
     pearls = (pearl, in_nvme_target(X86_KERNEL, "fullpearlcrash"))
-    for problem in pearl_problems(data, kernel in pearls):
+    for problem in pearl_problems(data, may_pearl or kernel in pearls):
         raise SystemExit(f"{kernel}: {problem}")
     writes = [mark.decode() for mark in USB_WRITE_MARKS if mark in data]
     if writes and not may_write and kernel not in (*saves, USBFAT_KERNEL, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
@@ -797,7 +799,7 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
         raise SystemExit(f"{kernel} carries the USB write build's {writes}")
     # Nor any but the one with `usbdisk` able to write hold code that can send
     # a `WRITE` to a stick.
-    if USB_STOR_WRITE_MARK in data and not may_write and kernel not in (*saves, *pearls, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
+    if USB_STOR_WRITE_MARK in data and not may_write and not may_pearl and kernel not in (*saves, *pearls, USBWRITE_KERNEL, USBSAVE_KERNEL, NVMESAVE_KERNEL, RTREPORT_KERNEL,
                                                                         *USB_JOIN_KERNELS.values()):
         raise SystemExit(f"{kernel} can write a USB stick")
     if USB_STOR_WRITE_MARK not in data and kernel in (*saves, USBWRITE_KERNEL):

@@ -10,7 +10,8 @@
 //! (`nacre_nvme::guard`); otherwise it withdraws its gate and serves read-only.
 //! Its kernel range of the disk is read-only too: writable ranges come from a
 //! second root that covers the window alone. The `nvme-zero` build is another
-//! stick, which zeroes the window once and serves nothing.
+//! stick, which zeroes the window once, after a person typed a line, makes an
+//! empty volume in it and serves nothing.
 #![no_std]
 #![no_main]
 
@@ -31,6 +32,10 @@ use user::{
 
 user::program!(main);
 
+#[cfg(feature = "nvme-zero")]
+#[path = "nvme/clear.rs"]
+mod clear;
+
 /// The device control, the slot root lends.
 const CONTROL: u64 = 0;
 /// The endpoint a client calls. Root lends it.
@@ -44,6 +49,11 @@ const SERVING: u64 = 3;
 const INFLIGHT: u64 = 4;
 /// The notification that arms a `driver-stuck=N` end (given to the first instance only).
 const STUCK_ARM: u64 = 5;
+/// The console and the generator, which the clearing stick's root lends.
+#[cfg(feature = "nvme-zero")]
+const CONSOLE: u64 = user::link::CLEAR_CONSOLE;
+#[cfg(feature = "nvme-zero")]
+const ENTROPY: u64 = user::link::CLEAR_ENTROPY;
 /// BAR0, at most 64 MiB.
 const BAR_AT: Spot = user::spot!(0x5000_0000, BAR_MOST);
 const BAR_MOST: usize = 64 << 20;
@@ -96,6 +106,8 @@ fn main(argument: usize) {
     }
     #[cfg(feature = "nvme-zero")]
     if asked.mode == ZERO as u64 {
+        slots::reserve(CONSOLE);
+        slots::reserve(ENTROPY);
         zero_run();
         return;
     }
@@ -479,10 +491,17 @@ fn table_check(controller: &mut Controller<Machine>, space: u64, window: &Gate, 
 /// line starts with `nvz:`. It serves nobody. It reads the partition tables
 /// and refuses unless the window is the one Nacre partition; refuses a window
 /// that holds a Pearl label (that of format version 3, and of no volume from
-/// before it); zeroes the window through the gate, flushes,
-/// reads it back; and ends with a clean shutdown of the drive.
+/// before it); says what it is about to erase and waits for the line that
+/// allows it ([`clear::ask`]), before which nothing is written; zeroes the
+/// window through the gate, flushes, reads it back; makes an empty volume in
+/// it; and ends with a clean shutdown of the drive.
 #[cfg(feature = "nvme-zero")]
 fn zero_run() {
+    if !clear::speak_to_the_person() {
+        println!("nvz: nothing was written: there is no console to ask at");
+        println!("nvz: end");
+        return;
+    }
     println!("nvz: nacre NVMe zeroing stick");
     println!("nvz: {BUILD}");
     println!("nvz: {}", gate::COMPILED_TEXT.as_str());
@@ -507,7 +526,7 @@ fn zero_run() {
 
 #[cfg(feature = "nvme-zero")]
 fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
-    use nacre_nvme::zero::{holds_label, zero_window, Buffer, Error as ZeroError};
+    use nacre_nvme::zero::{zero_window, Buffer, Error as ZeroError};
 
     let window = up.window.ok_or("this build names no window")?;
     let drive = up.namespace.drive;
@@ -523,34 +542,14 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
         .inspect_err(|why| println!("nvz: the partition table does not say this is the window: {why}"))?;
     println!("nvz: partition table: both GPTs agree, and the one Nacre partition is the window");
 
-    // A formatted pool is not wiped: a label at either end of the window ends it.
-    let block = u64::from(drive.block_bytes);
-    let pool_bytes = window.count * block / 4096 * 4096;
-    if pool_bytes < 4096 {
-        return Err("the window is smaller than one pool block");
-    }
-    scratch_begin(up.space)?;
-    let mut labelled = false;
-    for (name, at) in [("first", 0), ("last", pool_bytes - 4096)] {
-        let lba = window.first + at / block;
-        up.controller
-            .read(lba, 4096, SCRATCH_IOVA)
-            .map_err(|why| why.reason("the window's label blocks could not be read").unwrap_or_else(|| end_stuck()))?;
-        if holds_label(scratch(0, 4096), &nacre_fs::format::LABEL_MAGIC) {
-            println!("nvz: the {name} block of the window holds a Pearl label");
-            labelled = true;
-        }
-    }
-    scratch_end(up.space);
-    if labelled {
-        return Err("the window holds a formatted pool; nothing was written");
-    }
-    println!("nvz: no Pearl label at either end of the window");
-    println!("nvz: a volume from before format version 3 is not known as one, and is zeroed like anything else");
-
     let memory = allocate(ZEROS_PAGES).map_err(|_| "no memory for the zeros")?;
     map(memory, ZEROS_AT.at(ZEROS_PAGES * PAGE)).map_err(|_| "the zeros could not be mapped")?;
     dma_map(up.space, memory, ZEROS_IOVA, true).map_err(|_| "the zeros could not be mapped for the device")?;
+
+    // A formatted pool is not wiped, and nothing is without the typed line.
+    let held = clear::look(&mut clear::Window { controller: &mut up.controller, gate: window })?;
+    let pool = clear::identifier()?;
+    clear::ask(&window, &up.namespace, held)?;
 
     struct Zeros;
     impl Buffer for Zeros {
@@ -578,7 +577,8 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             // SAFETY: as in `zero`; the read that filled them has completed.
             let seen = unsafe { core::slice::from_raw_parts(ZEROS_AT.here() as *const u8, bytes as usize) };
-            seen.iter().all(|&b| b == 0)
+            // A page at a time without a way out in the middle, which is what makes this fast.
+            seen.chunks(PAGE).all(|page| page.iter().fold(0, |all, &b| all | b) == 0)
         }
     }
 
@@ -602,7 +602,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
         ZeroError::NoGate => "the build has no gate",
     })?;
     println!("nvz: flushed, and every block of the window read back as zero");
-    Ok(())
+    clear::make_volume(&mut clear::Window { controller: &mut up.controller, gate: window }, pool)
 }
 
 struct Disk {
@@ -826,7 +826,7 @@ fn text(bytes: &[u8]) -> &str {
 /// the first or with another, and a write stick without the second or with the
 /// third.
 const BUILD: &str = if cfg!(feature = "nvme-zero") {
-    "driver build: zero (a Write command exists in this build; it zeroes the window once and serves nothing)"
+    "driver build: zero (a Write command exists in this build; it zeroes the window once, when a line is typed, and serves nothing)"
 } else if gate::WRITE_BUILD {
     "driver build: write (a Write command exists in this build)"
 } else {
