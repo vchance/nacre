@@ -9,9 +9,8 @@
 //! of its program is said by the bit of that place: so no end is ever taken
 //! for another window's.
 //!
-//! A text program's window is `term`'s: when the program ends `term` is told,
-//! shows it, and says by a second bit of the place when the person has closed
-//! it.
+//! A text program's window is `term`'s: when the program ends `term` is told
+//! and shows it, and is asked again until the person has closed it.
 
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering::SeqCst};
 
@@ -21,8 +20,8 @@ use user::gui::ask;
 use user::link::shell::{CONSOLE, DESK, TERM};
 use user::mapping::Spot;
 use user::{
-    BUDGET, Error, Message, NEVER, allocate, call, clock, create_notification, delete, derive, domain_notify, map,
-    rights, thread_create, thread_start, wait_until,
+    BUDGET, Error, NEVER, allocate, clock, create_notification, delete, derive, domain_notify, map, rights,
+    thread_create, thread_start, wait_until,
 };
 
 /// How long the screen program and the console are waited for: they answer
@@ -70,20 +69,22 @@ fn gone(place: usize) -> bool {
     done
 }
 
-/// Tells `term` that the program of `place` has ended: whether it answered.
-fn ended(place: usize) -> bool {
+/// Tells `term` that the program of `place` has ended: whether it no longer
+/// shows the window.
+fn closed(place: usize) -> bool {
     let Some(number) = PLACES.number(place) else {
         return true;
     };
     let request = Request::Ended { number };
-    ask(TERM, request, [None, None], clock().saturating_add(PATIENCE)).is_some()
+    ask(TERM, request, [None, None], clock().saturating_add(PATIENCE)) == Some(Reply::Done)
 }
 
 extern "C" fn watcher(note: usize) -> ! {
     // The bits that are still to be acted on.
     let mut due = 0u64;
     loop {
-        // One that did not answer is asked again.
+        // One that did not answer, and `term` while the person has not
+        // closed an ended window, is asked again.
         let until = if due == 0 { NEVER } else { clock().saturating_add(PATIENCE) };
         match wait_until(note as u64, 0, until) {
             Ok(bits) => due |= bits,
@@ -92,12 +93,14 @@ extern "C" fn watcher(note: usize) -> ! {
         }
         for place in 0..MOST {
             let end = 1u64 << place;
-            if due & end != 0 {
-                // A text window stays until the person closes it.
-                let text = TEXT.load(SeqCst) & 1 << place != 0;
-                if if text { ended(place) } else { gone(place) } {
-                    due &= !end;
-                }
+            let text = TEXT.load(SeqCst) & 1 << place != 0;
+            // A program that was never started is, of a text window, one
+            // that has ended: `term` shows it until the person closes it.
+            if due & closes(place) != 0 && text {
+                due = due & !closes(place) | end;
+            }
+            if due & end != 0 && (!text || closed(place)) && gone(place) {
+                due &= !end;
             }
             if due & closes(place) != 0 && gone(place) {
                 due &= !closes(place);
@@ -178,18 +181,11 @@ pub fn add_text(number: u32, name: &str) -> Option<Made> {
     let [Some(desk), Some(console)] = made.caps else {
         return None;
     };
-    // What `term` says the person closed it with.
-    let its = derive(made.gone, rights::SIGNAL | rights::GRANT, 0).ok();
     let lent = derive(TERM, rights::SEND | rights::GRANT, u64::from(number)).ok();
-    let shown = its.is_some_and(|its| {
-        let words = Request::Open { number }.encode();
-        let message = Message::new(words.info as u32, words.words)
-            .with_capabilities(&[desk as u16, console as u16, its as u16], false);
-        let answer = call(TERM, &message, 0, clock().saturating_add(PATIENCE));
-        answer.is_ok_and(|answer| Reply::decode(&user::gui::from_message(&answer)) == Some(Reply::Done))
-    });
+    let deadline = clock().saturating_add(PATIENCE);
+    let shown = ask(TERM, Request::Open { number }, [Some(desk), Some(console)], deadline) == Some(Reply::Done);
     // `term` has its own: these are not revoked, only forgotten.
-    for slot in [Some(desk), Some(console), its].into_iter().flatten() {
+    for slot in [desk, console] {
         let _ = delete(slot);
     }
     match (shown, lent) {
@@ -217,12 +213,7 @@ fn abandon(gone: u64) {
 /// The program was not started: its window goes. One that `term` has taken on
 /// stays, as one whose program ended, until the person closes it.
 pub fn give_up(made: Made) {
-    if made.text {
-        let _ = ended(made.place);
-        let _ = delete(made.gone);
-    } else {
-        abandon(made.gone);
-    }
+    abandon(made.gone);
 }
 
 /// Has the window taken away when the program in `domain` ends.

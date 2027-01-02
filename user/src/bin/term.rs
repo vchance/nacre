@@ -26,8 +26,7 @@ use user::sync::Mutex;
 use user::terminal::{STATS, from_message, to_message};
 use user::{
     BUDGET, Error, Message, NEVER, NO_SLOT, allocate, clock, create_notification, create_reply, delete, derive, map,
-    println, receive, reply, signal, thread_create, thread_start, wait_until,
-};
+    println, receive, reply, signal, thread_create, thread_start, wait_until,};
 
 /// Its endpoint, which the root task puts here.
 const SERVICE: u64 = user::link::term::SERVICE;
@@ -80,9 +79,8 @@ struct Pane {
     console: Console<u64>,
     /// The reply object of the read that waits.
     reader: Option<u64>,
-    /// The window's capabilities at the screen program and the console, and
-    /// the one that tells the shell the window is to go.
-    caps: [u64; 3],
+    /// The window's capabilities at the screen program and the console.
+    caps: [u64; 2],
     ended: bool,
     /// Something is to be drawn; with `fresh`, all of it.
     dirty: bool,
@@ -194,7 +192,7 @@ impl State {
 
     /// The shell's: a window for the program of window `number`, with the
     /// capabilities `caps`, which are the pane's if it answers true.
-    fn open(&mut self, number: u32, caps: [u64; 3], note: u64) -> bool {
+    fn open(&mut self, number: u32, caps: [u64; 2], note: u64) -> bool {
         if self.slot(number).is_some() {
             return false;
         }
@@ -224,13 +222,14 @@ impl State {
         true
     }
 
-    /// The shell's: the program of window `number` has ended.
+    /// The shell's: the program of window `number` has ended. True once the
+    /// window is no longer shown here, when the shell may take it away.
     fn ended(&mut self, number: u32) -> bool {
         let Some(slot) = self.slot(number) else {
-            return false;
+            return true;
         };
         let Some(pane) = &mut self.panes[slot] else {
-            return false;
+            return true;
         };
         if !pane.ended {
             pane.ended = true;
@@ -245,16 +244,15 @@ impl State {
                 put(&mut t.terminals[slot], &mut t.logs[slot], ENDED);
             });
         }
-        true
+        false
     }
 
-    /// The person closed the window: the shell is told, which takes it off
-    /// the screen, and what is held of it goes.
+    /// The person closed the window: what is held of it goes. The shell
+    /// learns it when it asks next, and takes the window off the screen.
     fn close(&mut self, slot: usize) {
         let Some(pane) = self.panes[slot].take() else {
             return;
         };
-        let _ = signal(pane.caps[2]);
         pane.window.discard();
         for cap in pane.caps {
             let _ = delete(cap);
@@ -424,6 +422,8 @@ fn setup(scale: usize) -> Result<Setup, Error> {
     map(stack, STACK.at(STACK_PAGES * 4096))?;
     let thread = thread_create(BUDGET)?;
     thread_start(thread, events, STACK.here() + STACK_PAGES * 4096, (note | lock << 16) as usize)?;
+    // It runs on; with eight windows a place is worth more than naming it.
+    delete(thread)?;
     Ok(Setup { lock, note, replies })
 }
 
@@ -441,7 +441,7 @@ fn main(argument: usize) {
     let mut current = replies[0];
     let mut due = NEVER;
     loop {
-        let received = receive(SERVICE, current, 3, due);
+        let received = receive(SERVICE, current, 2, due);
         let now = clock();
         let (held, dirty) = STATE.with(lock, |s| {
             let Some(state) = s.as_mut() else {
@@ -453,8 +453,8 @@ fn main(argument: usize) {
                 let mut caps = [0, 1, 2, 3].map(|n| (message.slots[n] != NO_SLOT).then_some(u64::from(message.slots[n])));
                 if message.called() && u64::from(message.label) >> 16 == window::PROTOCOL {
                     let done = match (window::gate(Server::Term, got.badge, &from_window(message)), caps) {
-                        (Some(Ask::Open { number }), [Some(desk), Some(console), Some(gone), _])
-                            if state.open(number, [desk, console, gone], note) =>
+                        (Some(Ask::Open { number }), [Some(desk), Some(console), ..])
+                            if state.open(number, [desk, console], note) =>
                         {
                             caps = [None; 4];
                             true

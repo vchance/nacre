@@ -65,10 +65,12 @@ pub enum Request {
     /// the program's alone.
     Bare,
     /// The shell's, to `term`: show the text program of window `number` in
-    /// it. The three capabilities are the window's, at the screen program and
-    /// at the console, and the one that says the window is to go.
+    /// it. The two capabilities are the window's, at the screen program and
+    /// at the console.
     Open { number: u32 },
-    /// The shell's, to `term`: the program of window `number` has ended.
+    /// The shell's, to `term`: the program of window `number` has ended. The
+    /// answer is `Done` once `term` no longer shows it, and the shell may then
+    /// take it off the screen; until then the shell asks again.
     Ended { number: u32 },
     /// The shell's, to the console: was the last line typed into the shell's
     /// pane among the windows?
@@ -99,8 +101,7 @@ impl Request {
     /// How many capabilities it carries.
     pub fn caps(&self) -> u8 {
         match self {
-            Request::Ring | Request::Picture { .. } => 2,
-            Request::Open { .. } => 3,
+            Request::Ring | Request::Picture { .. } | Request::Open { .. } => 2,
             Request::Copied { .. } => 1,
             _ => 0,
         }

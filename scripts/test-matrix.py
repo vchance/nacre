@@ -7763,13 +7763,13 @@ def desk_text_session(screen):
 
     # Eight programs, each in a window, and no ninth.
     screen.to_text()
-    for number in range(4, 10):
+    mark = screen.type_line("end 3")
+    screen.prompt(mark, "`end 3`")
+    for number in range(4, 11):
         screen.command("run --term panes talk", f"started {number}")
     screen.command("run --term panes talk", "8 programs run already")
     screen.command("list", "running:")
-    mark = screen.type_line("end 9")
-    screen.prompt(mark, "`end 9`")
-    screen.command("run --term panes talk", "started 10")
+    screen.command("access", "window  one, as its console")
 
 
 def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
