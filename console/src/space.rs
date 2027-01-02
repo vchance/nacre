@@ -629,7 +629,7 @@ const LANE: usize = 4;
 /// slabs and the programs, and the one left of each column of slabs.
 const GAP: usize = PROGRAMS * LANE + 4;
 /// The least of a slab with all that belongs to it.
-const LEAST: (usize, usize) = (GAP + 112, 104);
+const LEAST: (usize, usize) = (GAP + 124, 120);
 /// The height of a pane's tab.
 const TAB: usize = font::HEIGHT + 2;
 /// The thickness of the frame round what the person is at.
@@ -660,9 +660,26 @@ pub struct Stack {
     tabs: Rect,
     /// How far each sheet lies up and left of the one under it.
     step: usize,
+    /// The sheets, and the pixels of a dot.
+    panes: usize,
+    dot: usize,
 }
 
 impl Stack {
+    /// Where the words are: on the part that the slab and all its sheets
+    /// share, clear of the frame round any of them.
+    pub fn words(&self) -> Rect {
+        let edge = (FRAME + 3) * self.dot;
+        // The newest sheet ends first, at the right and at the bottom.
+        let off = self.panes * self.step;
+        Rect::new(
+            self.body.x + edge,
+            self.body.y + edge,
+            self.body.width.saturating_sub(2 * edge + off),
+            self.body.height.saturating_sub(2 * edge + off),
+        )
+    }
+
     /// The sheet of pane `index`, the oldest being 0 and the lowest.
     pub fn sheet(&self, index: usize) -> Rect {
         let off = (index + 1) * self.step;
@@ -719,6 +736,8 @@ impl Places {
             ),
             tabs: Rect::new(all.x, all.y, all.width, tab),
             step,
+            panes,
+            dot: self.dot,
         }
     }
 
@@ -736,7 +755,7 @@ const SLAB: u32 = 0x1f_4d57;
 const SLAB_SIDE: u32 = 0x10_2c33;
 /// Glass, and of 256 parts how much of it is seen over what is under it.
 const GLASS: u32 = 0x8f_d6d6;
-const CLEAR: u32 = 64;
+const CLEAR: u32 = 38;
 const EDGE: u32 = 0x9f_d8d0;
 const WORDS: u32 = 0xe8_f4f2;
 /// What words are written on: never on glass.
@@ -771,6 +790,12 @@ impl Pen<'_, '_> {
         wide / (font::WIDTH * self.dot)
     }
 
+    /// The part of a patch `r` that its words are in: not at its very edge.
+    fn inside(&self, r: Rect) -> Rect {
+        let margin = 4 * self.dot;
+        Rect { x: r.x + margin, width: r.width.saturating_sub(2 * margin), ..r }
+    }
+
     /// The height of a line of text.
     fn high(&self) -> usize {
         font::HEIGHT * self.dot
@@ -787,14 +812,16 @@ impl Pen<'_, '_> {
         let high = self.high().min(r.height);
         self.canvas.fill(Rect { height: high, ..r }, PATCH);
         if high == self.high() {
-            self.write(r.x, r.y, r.width, line, colour);
+            let words = self.inside(r);
+            self.write(words.x, r.y, words.width, line, colour);
         }
     }
 
     /// One name of a list across the top of `r`: the name, and at the right
     /// what was done to it, `with_run` also by which run.
     fn row(&mut self, r: Rect, row: &Row, with_run: bool) {
-        let columns = self.columns(r.width);
+        let words = self.inside(r);
+        let columns = self.columns(words.width);
         let mut mark = Line::new();
         if let Some((did, run)) = row.mark {
             let _ = match with_run {
@@ -816,9 +843,9 @@ impl Pen<'_, '_> {
         }
         let ground = if row.mark.is_some() { MARKED } else { PATCH };
         self.canvas.fill(Rect { height: self.high(), ..r }, ground);
-        self.write(r.x, r.y, r.width, &line, WORDS);
-        let from = columns.saturating_sub(mark.len) * font::WIDTH * self.dot;
-        self.write(r.x + from, r.y, r.width.saturating_sub(from), &mark, WORDS);
+        self.write(words.x, r.y, words.width, &line, WORDS);
+        let from = words.width.saturating_sub(mark.len * font::WIDTH * self.dot);
+        self.write(words.x + from, r.y, words.width - from, &mark, WORDS);
     }
 
     /// Writes `names` down `r`, as many as fit, and how many do not.
@@ -912,15 +939,9 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     };
     draw_tabs(pen, space, slab.id, &stack, chosen.map(|(n, _)| n));
 
-    let edge = 8 * dot;
-    let inner = Rect::new(
-        body.x + edge,
-        body.y + edge,
-        body.width.saturating_sub(2 * edge),
-        body.height.saturating_sub(2 * edge),
-    );
+    let inner = stack.words();
     let mut title = Line::new();
-    slab.path.write(&mut title, pen.columns(inner.width));
+    slab.path.write(&mut title, pen.columns(pen.inside(inner).width));
     pen.patch(inner, &title, EDGE);
     let under = pen.high();
     let rest = Rect { y: inner.y + under, height: inner.height.saturating_sub(under), ..inner };
@@ -1011,22 +1032,22 @@ fn draw_program(pen: &mut Pen<'_, '_>, program: &Program, block: Rect, chosen: b
         pen.outline(block, FRAME * dot, FOCUS);
     }
     let at = |n: usize| {
-        Rect::new(block.x + 6 * dot, block.y + 4 * dot + n * high, block.width.saturating_sub(12 * dot), high)
+        Rect::new(block.x + 4 * dot, block.y + 4 * dot + n * high, block.width.saturating_sub(8 * dot), high)
     };
-    let columns = pen.columns(at(0).width);
+    let columns = pen.columns(pen.inside(at(0)).width);
     let mut line = Line::new();
     let _ = write!(line, "{} ", program.number);
     let room = line.room(columns);
     program.name.write(&mut line, room);
     pen.patch(at(0), &line, EDGE);
     let all = program.count + program.more;
-    for n in 0..2 {
+    for (n, hold) in program.holds.iter().take(2).enumerate() {
         let mut line = Line::new();
         if all == 0 && n == 0 {
             let _ = write!(line, "holds no folder");
         } else if n == 1 && all > 2 {
             More { least: all - 1, exact: true }.write(&mut line);
-        } else if let Some(hold) = program.holds[n] {
+        } else if let Some(hold) = hold {
             let _ = write!(line, "{} ", if hold.how == How::Read { "reads" } else { "changes" });
             let room = line.room(columns);
             hold.path.write(&mut line, room);

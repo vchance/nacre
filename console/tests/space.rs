@@ -217,10 +217,17 @@ proptest! {
         for (n, &slab) in all.iter().enumerate() {
             let stack = places.stack(n, panes);
             // Room for a title and a name.
-            prop_assert!(stack.body.height >= 48 * dot && stack.body.width >= 80 * dot, "{:?}", stack);
+            let words = stack.words();
+            prop_assert!(words.height >= 32 * dot && words.width >= 56 * dot, "{:?}", stack);
             prop_assert_eq!(stack.body.intersection(slab), Some(stack.body));
-            for pane in 0..panes {
-                prop_assert_eq!(stack.sheet(pane).intersection(slab), Some(stack.sheet(pane)));
+            // No frame, three dots wide inside a sheet or the slab, is drawn
+            // over the words.
+            for sheet in (0..panes).map(|pane| stack.sheet(pane)).chain([stack.body]) {
+                prop_assert_eq!(sheet.intersection(slab), Some(sheet));
+                let frame = 3 * dot;
+                let clear =
+                    Rect::new(sheet.x + frame, sheet.y + frame, sheet.width - 2 * frame, sheet.height - 2 * frame);
+                prop_assert_eq!(clear.intersection(words), Some(words));
             }
         }
         all.extend((0..programs).map(|n| places.program(n)));
