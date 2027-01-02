@@ -38,7 +38,7 @@ const BLOCKS: u64 = (PAGES * 4096 / LOGICAL) as u64;
 /// mapped.
 const DISK_AT: Spot = user::spot!(0x5a00_0000, 16 << 20);
 const BOUNCE_AT: Spot = user::spot!(0x5b00_0000, 16 << 20);
-const CLIENT_AT: Spot = user::spot!(0xc100_0000, 16 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc100_0000, nacre_blk::MAX_SESSIONS * 2 * nacre_blk::STRIDE);
 pub(super) const SPOTS: &[Spot] = &[DISK_AT, BOUNCE_AT, CLIENT_AT];
 
 struct Ram {

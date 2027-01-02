@@ -59,7 +59,7 @@ const BAR_STRIDE: usize = 256 << 20;
 const QUEUE_AT: Spot = user::spot!(0x5800_0000, 16 << 20);
 const QUEUE_IOVA: u64 = 0x1000_0000;
 /// The client's buffer.
-const CLIENT_AT: Spot = user::spot!(0xc000_0000, 16 << 20);
+const CLIENT_AT: Spot = user::spot!(0xc000_0000, nacre_blk::MAX_SESSIONS * nacre_blk::STRIDE);
 const CLIENT_IOVA: u64 = 0x2000_0000;
 const PAGE: usize = 4096;
 /// How long a reset may take before the device is not used.

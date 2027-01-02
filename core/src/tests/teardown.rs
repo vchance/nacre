@@ -934,6 +934,41 @@ proptest! {
     }
 }
 
+/// Whoever else holds the registers of a device that is being destroyed maps
+/// them again between any two steps: refused, or the `DESTROY` would take that
+/// mapping away in every step and never come to the registers themselves.
+#[test]
+fn a_holder_of_a_devices_registers_cannot_keep_their_destroy_going() {
+    let mut w = world();
+    let (control, sub) = (w.control, w.sub_object);
+    let q = w.rig.spawn(&[(control, rights::CONTROL)], sub);
+    let registers = w.rig.ok(q, call::DEVICE_MEMORY, [0, DEVICE_BASE as u64, 2, 0])[1];
+    let object = w.rig.object_in(q, registers).expect("made");
+    let x = other(&mut w, &[]);
+    let held = give(&w.rig, q, registers, x);
+    w.rig.ok(x, call::MAP, [held, AT, 0, 0]);
+    w.rig.paused = true;
+    let (p, slot) = (w.p, w.sub);
+    let mut outcome = w.rig.call(p, call::DESTROY, [slot, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 60, "the DESTROY does not end: {} holds the registers", w.rig.exists(object));
+        if w.rig.alive(q) {
+            let id = w.rig.scheduler.id(q);
+            w.rig.scheduler.interrupted(id);
+        }
+        let again = w.rig.call(x, call::MAP, [held, AT + steps * 0x1_0000, 0, 0]);
+        // Before the first step that ends the driver it is as good as any.
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE, ..])), "{again:?}");
+        outcome = w.rig.step(p);
+        steps += 1;
+    }
+    assert_eq!(outcome, Outcome::Reply(OK));
+    assert!(!w.rig.exists(object));
+    assert_eq!(w.rig.call(x, call::MAP, [held, AT, 0, 0]), failed(status::GONE));
+    w.rig.check();
+}
+
 /// An object with more holders than one hold makes dead: between two steps the
 /// holders left copy it, use it, move and delete it, and the `DESTROY` ends
 /// all the same, with every capability to it dead.
