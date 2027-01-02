@@ -682,7 +682,7 @@ def never_in_full(matrix, wasm=False):
     # Only `--full-wasm`, which puts the two files beside the image, has the hashes (`wasm`).
     return (matrix.PEARL_WRITE_MARK, matrix.MAKE_MARK, matrix.GPT_WRITER_MARK, *matrix.USB_WRITE_MARKS, matrix.USB_STOR_WRITE_MARK, *matrix.CRASH_MARKS, matrix.USB_HOOKS_MARK,
             matrix.PORTS_MARK.encode(), matrix.AP_PANIC.encode(), matrix.AP_STACK.encode(), matrix.FIXED_MARK,
-            matrix.INFO_MUTE_MARK, b"NACRE TEST: the machine is stopped here", *(() if wasm else (matrix.WASM_MARK_HASHED,)))
+            matrix.INFO_MUTE_MARK, matrix.DESK_TEST_MARK, b"NACRE TEST: the machine is stopped here", *(() if wasm else (matrix.WASM_MARK_HASHED,)))
 
 
 def refuse_marks(image, marks):

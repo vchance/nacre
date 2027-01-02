@@ -1,6 +1,6 @@
 # A screen for Nacre: the space, its panes, and the window system under them
 
-Status: **a design, for the owner to read. Nothing is built and nothing here is approved.** Written 2027-01-01 against
+Status: **stages 0 and 1 are approved and built (section 9a); no later stage is approved.** Written 2027-01-01 against
 `c6ebbcf2` (`master`). Claims about the code cite file and line at that commit. No code was compiled or run for this
 text. Marks: **[R]** read in a file named here; **[M]** measured, in a document named here; **[G]** a guess or an
 estimate, with what it rests on; **(not checked)** where I did not look. A reviewer read the first version against
@@ -437,6 +437,13 @@ kernel's five lines, on a runner, emulated, "which does not show a real screen's
 (`docs/realtime.md:263`) **[M]**. The console already times its pictures of half a screen or more
 (`user/src/bin/console.rs:296-303`) and `stats` prints them (`docs/terminal.md:528-530`). **Stage 0 is to read those
 numbers on the laptop.** The laptop's resolution is not written down anywhere in the repository either.
+
+**As built (stage 0).** `stats` gives one line: the console's part of the screen (the kernel's strip is not in it), its
+pixels per line and bytes, the microseconds of the blanking at the start and of one more write of the whole part with
+the pixels read from memory, and that write's rate. It is in `stats`, not in `log`: `log` holds the kernel's lines only
+(`docs/terminal.md`). The source of the copy is one row of 1024 pixels, as the console's 1 MiB has no room for a
+picture, and stays in the processor's nearest cache; so the rate is an **upper bound** for stage 1, which copies a
+large picture out of memory. Stage 1 times that copy of `desk`'s own picture.
 
 Sizes, which are arithmetic:
 
@@ -932,7 +939,7 @@ run.
 
 | # | Stage | The person can | Tested by | Effort | Needs from the owner |
 |---|---|---|---|---|---|
-| 0 | **Measure.** Nothing is built but one line: the console prints the screen's size and how long its first blanking took | Know whether 60 frames a second is real | The line exists in a boot | An hour | **One start of the laptop**, `stats` after `log`, and the numbers typed back. The pointer's entries in Device Manager (4.2) |
+| 0 | **Measure.** Nothing is built but one line: `stats` says the screen's size and how long a blanking and a copy of it took at the start | Know whether 60 frames a second is real | The line exists in a boot | An hour | **One start of the laptop**, `stats`, and the numbers typed back (two starts if they look odd). The pointer's entries in Device Manager (4.2) |
 | 1 | **Show a picture.** The console's line; `desk` makes one still picture and the console copies it below the line; the text key returns to the prompt and back; the console goes to text when `desk` is stopped or made to hang by the test. The window badge's rule at the console, before any program has one. A deadline on the shell's file calls. The session's number is in the messages (8a.1). Reading first: which long commands stop at a key (1.3) | See that Nacre can draw, and that text is always there | One dump compared; `desk` ended and hung by the test, the prompt typed at each time; a long command interrupted; a host test of every request under every badge | As the console stream plus a supervised driver: about 1,500 lines with `nacre-draw`'s beginnings | Questions 1 and 2. **D13** (the desktop case in the sum of shares) |
 | 2 | **Windows.** `open`, `show`, damage, frames; the shell's table of windows; keys from the console into rings; focus by chord; one test program with a window, twice | See two programs side by side | Dumps after key chords; a program ended, its window gone; a flood of `show`; a ring left unread | About the size of the console program and crate | D5 |
 | 3 | **Text windows.** `term`; any text program in a window; the shell's prompt in the shell's window, so the shell takes keys while programs run | **Use it daily**: several programs visible at once | Typing into two windows; output of one while the other has the focus; a paste with control bytes | About stage 2 again: the terminal code exists, the shell's loop changes | D9 if more than a few |
@@ -951,7 +958,54 @@ touchpad, a second person (8a.5, D17).
 that is the console's, one key. If the console cannot copy another program's picture fast enough beside its own
 work, everything after it changes, and it is better to learn that from 1,500 lines than from ten thousand.
 
+## 9a. Stage 1 as built, and what changed from this text
+
+The kernel is `full-desk` (6.2, kernel A without `term`): console, shell, `desk`, disk, files, and the built-in
+keyboard. `full` is as it was, but for stage 0. No kernel ABI, kernel limit or disk format changed, and no rule was
+loosened. The code: `console/src/{bar,draw,picture}.rs` (pure, host-tested), `user/src/bin/console/desktop.rs`,
+`user/src/bin/desk.rs`.
+
+**Changed from the design, and why:**
+
+| What the text said | What is built | Why |
+|---|---|---|
+| The text key pressed again at the prompt shows the picture (1.3 rule 1, 4.4) | **Ctrl-\\ always ends at the text**, also pressed twice. Ctrl-] at the prompt goes to the picture | The key a person reaches for when lost must not lead away on a second press. The owner's answer |
+| While the space is shown every key goes to the shell (2.4) | In stage 1 every key typed on the screen's keyboard but Ctrl-\\ is **dropped** in the picture | The shell does not yet draw the space: a line would be typed and run unseen. Stage 6 gives the keys to the shell |
+| Ctrl-] at the prompt | It goes to the picture **and** signals the shell as before, only when the shell's own read waits and the key comes from the screen's keyboard | "Ctrl-] does what it does today" on the text face: a waiting question is still answered "no", and a program's terminal is still taken back. The serial port never changes the screen's face |
+| `desk` is ended and restarted by the root task, signalled by the console (2.7, 1.3 rule 8) | The console goes to the text and says `the screen program does not answer`; **`desk` is not restarted** until the next start | Restarting belongs in the root task's supervision beside the disk's; stage 2 needs it anyway for windows. A hang is noticed only while the picture is shown, 2 s after its beat stops |
+| The line shows the clock's state, Nacre's words and a held copy (2.2) | The face, who gets the keys, and the one message above | The rest has nothing to show before stages 3 and 7 |
+| The shell's requests of `desk` have a 50 ms deadline (1.3 rule 3) | The shell asks `desk` nothing yet; `desk` has no endpoint | Nothing to ask before windows (stage 2) |
+| `desk` has three threads | One | It draws once. The share in the root task is three, so that the sum is the design's |
+| A crate `nacre-draw` (5.2) | `console::draw`: filled rectangles and text | Enough for one picture; it moves out when a second program draws |
+| The deadline on the shell's file calls (1.3 rule 6) | In the **desktop kernel only**, and **once a command**: a call is given up after 150 s (above the 135 s the root task allows a `SYNC`), and the rest of that command asks the service nothing more. Until something is answered again the next command's first request, an `OPEN`, waits 5 s only | `full` stays as it is. A disk driver's restart can take longer than 150 s, and the command then says that it is not known |
+
+**The reading task of rule 5** (which long commands stop at a key): the existing checks are for the notification that
+Ctrl-C, Ctrl-] and now Ctrl-\\ all set, so no command needed a change. They stop between pieces in `files`, `show`,
+`versions`, `restore`, `info`, `copy` (between pieces and between files), `changes` and `undo` (between transactions),
+in loading a program, and in the waits of `off` and of putting a stick away. `write`, `remove`, `folder`, `rename` and
+`keep` are one transaction. The longest step is then one call to the file service, which the deadline bounds.
+
+**What a key cannot shorten.** Ctrl-\\ shows the text at once, and Ctrl-C and Ctrl-\\ stop a command at its next step.
+A call that has been sent cannot be cut short by a key: the kernel's call waits for an answer or a deadline, not for a
+notification too, and a call that is given up early loses its answer. So under a file service that hangs the prompt
+comes when the call's deadline does, at most 150 s after the key. Shortening that needs the kernel's help or a thread
+of the shell for its file calls; neither is built.
+
+A write that was sent and not answered is never called done or not saved: "may or may not be on the disk". The same
+is said of a change the command did not get as far as sending after that, which is the cautious side. `undo` says
+whether the last step was done is not known.
+
+**The session's number** is in the `picture` request and in `holder` (the name of the program with the terminal), 0
+today; any other is refused.
+
+**Window badges** are every badge with the top bit set (`console::protocol::WINDOW_BADGE`). Their two requests do not
+exist yet, so every request is refused; `console/tests/server.rs` tries each under each badge.
+
 ## 10. Questions for the owner
+
+**Answered: the owner accepted the recommended answer to all five on 2027-01-01**, and approved building stages 0 and
+1 in the emulator. No later stage is approved. With them: Ctrl-] for the space, Ctrl-\\ for the text console; the
+shell runs the space; undo as today; the first desktop is kernel A without USB and network; flat look.
 
 1. **The two keys.** The Nacre key goes to the space; the text key always ends at the text prompt. (a) Ctrl-] for the
    space, with its meaning of today kept on the text face and the serial port, and Ctrl-\\ for text: programs then no

@@ -55,6 +55,35 @@ fi
 # Known tools (scripts/known-tools.py: crates of other people, pinned by SHA-256 and built unchanged with their own lock), when WASM_TOOLS=1
 # (the part that runs x86-full-wasm-tools): each built for wasm32-wasip1 and compiled like the others into $out/tools/NAME.cwasm. A tool that does not
 # build or compile leaves NAME.refused with what was said, and the boot says so; a download that fails leaves `tools/` out.
+# The licence texts of a known tool and of the crates it was built with, into $out/tools/NAME.notices: the licence files of the crate itself, and of each
+# crate in its Cargo.lock that comes from a registry (as `cargo install` unpacked it), and the names of those that had none. Best effort here; the
+# stick's script (scripts/stick-programs.py) ends the run if the tool's own text is not there.
+tool_notices() {
+  local name="$1" dir="$2" out="$3" home="${CARGO_HOME:-$HOME/.cargo}" n v d f found=0 seen=0 lacking="" unused=""
+  {
+    echo "Licence texts of $name and of the crates that its compiled program was built from (made by scripts/wasm-build.sh)."
+    echo "The crate: $dir"
+    for f in "$dir"/LICENSE* "$dir"/COPYING* "$dir"/NOTICE*; do
+      [ -f "$f" ] || continue
+      echo; echo "===== $name: $(basename "$f") ====="; cat "$f"
+    done
+    while read -r n v; do
+      found=0; seen=0
+      for d in "$home"/registry/src/*/"$n-$v"; do
+        [ -d "$d" ] || continue
+        seen=1
+        for f in "$d"/LICENSE* "$d"/LICENCE* "$d"/COPYING* "$d"/NOTICE* "$d"/UNLICENSE*; do
+          [ -f "$f" ] || continue
+          found=1
+          echo; echo "===== $n $v: $(basename "$f") ====="; cat "$f"
+        done
+      done
+      if [ "$seen" = 0 ]; then unused="$unused $n-$v"; elif [ "$found" = 0 ]; then lacking="$lacking $n-$v"; fi
+    done < <(awk '/^name = /{gsub(/"/,"",$3);n=$3} /^version = /{gsub(/"/,"",$3);v=$3} /^source = "registry/{print n, v}' "$dir/Cargo.lock")
+    echo; echo "===== crates used here whose package holds no licence file: ${lacking:- none} ====="
+    echo "===== crates of Cargo.lock not unpacked for this build (other targets, not in the program): ${unused:- none} ====="
+  } > "$out"
+}
 if [ "${WASM_TOOLS:-}" = 1 ]; then
   made=$(mktemp -d)
   if python3 "$root/scripts/known-tools.py" fetch "$made/src" > "$made/list"; then
@@ -64,6 +93,8 @@ if [ "${WASM_TOOLS:-}" = 1 ]; then
       if (cd "$root/wasm-guests" && CARGO_TARGET_DIR="$made/target" cargo install --locked --path "$dir" --root "$made/$name" --target wasm32-wasip1 $flags \
           && cd "$root/wasm-tools" && ./target/release/nacre-wasm-compile "$made/$name/bin/$name.wasm" "$out/tools/$name.cwasm") < /dev/null > "$out/tools/$name.refused" 2>&1; then
         rm -f "$out/tools/$name.refused"
+        cp "$made/$name/bin/$name.wasm" "$out/tools/$name.wasm"
+        tool_notices "$name" "$dir" "$out/tools/$name.notices"
         echo "known tool $name: $(wc -c < "$made/$name/bin/$name.wasm") bytes -> $(wc -c < "$out/tools/$name.cwasm") bytes" >&2
       else
         echo "known tool $name was not built: $(tail -n 5 "$out/tools/$name.refused")" >&2

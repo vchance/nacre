@@ -255,6 +255,9 @@ NVME_KERNELS = {
     # and USB programs fault when asked. Their NVMe driver only reads, and so
     # they have no gate.
     "full": ("full", {}),
+    # The first desktop (docs/design-ui.md stage 1), whose screen program changes, hangs or ends at a key and whose file service
+    # answers one marked change late (`x86-full-desk`). Never a kernel a stick is made from.
+    "fulldesk": ("full-desk-test", {}),
     "fullcrash": ("full-crash", {}),
     # `full` that saves files to a marked stick, and the same whose programs end or hang in the middle of a save when
     # asked (docs/design-stick-write.md; `x86-full-save*`): beside the reports' kernels the only ones that write a stick.
@@ -770,6 +773,9 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # is refused here, as it is where a stick is made (scripts/laptop-stick.py).
     if (WASM_MARK_HASHED in data) != (may_wasm or kernel in (in_nvme_target(X86_KERNEL, k) for k in WASM_KERNELS)):
         raise SystemExit(f"{kernel}: the hashes of the WebAssembly runner and translator are there where they must not be, or not where they must")
+    # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
+    if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
+        raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -7229,6 +7235,233 @@ def run_clock_rate(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+def desk_machine():
+    """The first desktop (docs/design-ui.md stage 1): typed at on the PS/2
+    keyboard, its screen read back from dumps and compared with the picture
+    that the same drawing code makes on the host."""
+    machine = dict(shell_files_machine(), name="x86-full-desk", kernel="fulldesk", runner=run_desk,
+                   note="a desktop: the console's line, the screen program's picture, Ctrl-\\ and Ctrl-], a program that hangs and ends")
+    command = [a.replace(nvme_file(STICK, "full"), nvme_file(STICK, "fulldesk")) for a in machine["command"] if a != "-nographic"]
+    return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
+
+
+def desk_rendered(name, width, height, mark):
+    """The pixels of the console's part in the space, from the host's drawing, in a file of the machine `name`'s own:
+    repeats of it run at once."""
+    out = os.path.join(OUT, f"{name}-picture{'-mark' if mark else ''}.ppm")
+    subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
+                   + (["mark"] if mark else []), cwd=ROOT, check=True)
+    with open(out, "rb") as f:
+        return ppm_pixels(f.read())[2]
+
+
+def ppm_pixels(picture):
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+    return int(header.group(1)), int(header.group(2)), picture[header.end():]
+
+
+def run_desk(machine, name, log, timeout):
+    """Two boots: in the first the screen program is made to hang while its
+    picture is shown, in the second to end."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    format_pool(disk)
+    # A file long enough that showing it is still going on when the text key is pressed.
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
+    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
+    texts, problems, seen_size = [], [], {"name": name}
+    for boot, ending in enumerate(("f11", "f12"), 1):
+        deadline = time.monotonic() + timeout / 2
+        with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                       stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                monitor = Monitor(path, process)
+                desk_session(monitor, process, log, deadline, boot, ending, seen_size)
+            except OSError as error:
+                problems.append(f"boot {boot}: {error}")
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== boot {boot} =====\n{text}")
+        if PANIC.search(text):
+            problems.append(f"boot {boot}: saw '{PANIC.search(text).group(0)}'")
+        if "WRONG" in text:
+            problems.append(f"boot {boot}: saw 'WRONG'")
+    problems += [f"on the host: {p}" for p in host_check(disk)]
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
+    """One boot of `desk_machine`; raises OSError at the first thing not seen."""
+    def output():
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\0]", "", log_text(log))
+
+    def wait(ready, what, seconds=120):
+        until = min(deadline, time.monotonic() + seconds)
+        while True:
+            found = ready()
+            if found:
+                return found
+            if PANIC.search(output()) or process.poll() is not None or time.monotonic() > until:
+                raise OSError(f"no {what}")
+            time.sleep(0.1)
+
+    def said(text, since):
+        return wait(lambda: text in output()[since:], f"'{text}' on the serial port")
+
+    def type_line(line):
+        """Types a line on the screen's keyboard; where the log stood before."""
+        mark = len(output())
+        monitor.type(line + "\r")
+        return mark
+
+    def command(line, expected):
+        mark = type_line(line)
+        said(expected, mark)
+        wait(lambda: output()[mark:].rstrip(" ").endswith(">"), f"a prompt after '{line}'")
+
+    def shot():
+        """The screen now, whole: the monitor can answer before the dump is written, and it is then read again."""
+        for _ in range(50):
+            with contextlib.suppress(FileNotFoundError):
+                picture = monitor.picture()
+                header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
+                if header and len(picture) - header.end() >= int(header.group(1)) * int(header.group(2)) * 3:
+                    return picture
+            time.sleep(0.1)
+        raise OSError("no whole picture of the screen")
+
+    def text_face(line="text   keys: Nacre"):
+        """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
+        def ready():
+            picture = shot()
+            console = read_screen(picture)[0].split("\n")
+            if console[0].strip() != line or "?" * 4 in "".join(console):
+                return False
+            width, _, pixels = ppm_pixels(picture)
+            height = seen_size["height"]
+            scale = min(max(width // 960, 1), 4)
+            cells = 32 * scale + (height - 32 * scale) // (16 * scale) * 16 * scale
+            # Below the last line of text nothing is ever drawn.
+            return not any(pixels[cells * width * 3:height * width * 3])
+        wait(ready, f"the text face with the line '{line}'", 30)
+
+    def space(mark=False):
+        """The console's part is, pixel for pixel, what the host draws."""
+        want = seen_size["mark" if mark else "plain"]
+        wait(lambda: ppm_pixels(shot())[2][:len(want)] == want,
+             "the picture the host drew" + (" with the mark" if mark else ""), 30)
+
+    said("nacre shell; type help", 0)
+    wait(lambda: output().rstrip(" ").endswith(">"), "the first prompt")
+    mark = type_line("stats")
+    found = wait(lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", output()[mark:], re.S),
+                 "the screen's size in `stats`")
+    width, height = int(found.group(1)), int(found.group(2))
+    if "plain" not in seen_size:
+        plain, marked = (desk_rendered(seen_size["name"], width, height, mark) for mark in (False, True))
+        seen_size.update(height=height, plain=plain, mark=marked)
+    text_face()
+
+    # Ctrl-] at the prompt goes to the picture, below the console's line.
+    monitor.key("ctrl-bracket_right")
+    space()
+    if boot == 2:
+        # The program ends while its picture is shown: the console goes to the
+        # text by itself, says so, and the prompt works.
+        monitor.key(ending)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        monitor.key("ctrl-bracket_right")
+        time.sleep(1)
+        text_face("text   keys: Nacre   the screen program does not answer")
+        command("list", "running:")
+        return
+
+    # A frame of one small rectangle is copied.
+    monitor.key("f10")
+    space(mark=True)
+    # What is typed in the picture, which cannot be seen, goes nowhere.
+    before = len(output())
+    monitor.type("list\r")
+    time.sleep(2)
+    space(mark=True)
+    if "running:" in output()[before:]:
+        raise OSError("a line typed in the picture reached the shell")
+    # Ctrl-\ always ends at the text, also pressed twice.
+    monitor.key("ctrl-backslash")
+    text_face()
+    monitor.key("ctrl-backslash")
+    text_face()
+    command("stats", "picture copied whole in")
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key("ctrl-backslash")
+    text_face()
+
+    # A program that has the terminal is named in the line, and either key takes it back.
+    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 1):
+        mark = type_line("run demo")
+        said("demo: type a line:", mark)
+        text_face('text   keys: program "demo"')
+        monitor.key(key)
+        # `demo` may end or not when its read fails: either way it was taken.
+        said(f"console taken back: {number} ", mark)
+        wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the take-back")
+        text_face()
+
+    # Ctrl-\ during a long command of the shell.
+    mark = type_line("show big")
+    said("line 000050 ", mark)
+    monitor.key("ctrl-backslash")
+    said("interrupted", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the long command")
+    if "line 039999 " in output()[mark:]:
+        raise OSError("the long command was not interrupted")
+
+    # The file service hangs, for 40 s, under a change. The text key is pressed
+    # at once; the prompt follows within the shell's 10 s for a call (150 s in
+    # a kernel that is not a test), and says neither "done" nor "not done".
+    stalled = time.monotonic()
+    mark = type_line("keep big")
+    time.sleep(1)
+    pressed = time.monotonic()
+    monitor.key("ctrl-backslash")
+    said("the change may or may not be on the disk", mark)
+    wait(lambda: output().rstrip(" ").endswith(">"), "a prompt after the call that was given up", 30)
+    waited = time.monotonic() - pressed
+    print(f"x86-full-desk: from the text key to the prompt under a hung file service: {waited:.1f} s", flush=True)
+    if waited > 15:
+        raise OSError(f"the prompt came {waited:.1f} s after the text key, not within 15 s")
+    text_face()
+    # The next command asks with the short wait (5 s) and says so.
+    asked = time.monotonic()
+    command("files", "does not answer")
+    waited = time.monotonic() - asked
+    print(f"x86-full-desk: a command on files while the service still hangs: {waited:.1f} s", flush=True)
+    if waited > 9:
+        raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
+    # The service is back: the change was made.
+    time.sleep(max(0, 45 - (time.monotonic() - stalled)))
+    command("remove big", "is kept")
+
+    # The program hangs while its picture is shown.
+    monitor.key("ctrl-bracket_right")
+    space(mark=True)
+    monitor.key(ending)
+    text_face("text   keys: Nacre   the screen program does not answer")
+    command("list", "running:")
+    monitor.key("ctrl-bracket_right")
+    time.sleep(1)
+    text_face("text   keys: Nacre   the screen program does not answer")
+
+
 def run_shell_files(machine, name, log, timeout):
     """The boots of `shell_files_machine`: the shell's commands on files, each
     boot ended by killing QEMU, and the host's own look at the disk after each."""
@@ -12839,6 +13072,7 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # What the USB programs say of their test hooks: only in the kernels
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
+DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
@@ -16252,6 +16486,55 @@ def run_full_nvme(machine, name, log, timeout):
                 boot(case, kind, [nvme], script, more_files=on_stick)
                 if image(disk) != before:
                     problems.append("THE DRIVE CHANGED")
+        elif case == "tools":
+            # The owner's flow on the laptop with the files of `scripts/stick-programs.py` (the very function, from the very build) on the stick: `wasm setup`,
+            # `copy` of the programs and of what they read to the pool, and each run by --read, with no --mem, on a shell of 64 MiB.
+            import importlib.util as importlib_util
+            spec = importlib_util.spec_from_file_location("stick_programs", os.path.join(ROOT, "scripts", "stick-programs.py"))
+            stick_programs = importlib_util.module_from_spec(spec)
+            spec.loader.exec_module(stick_programs)
+            runner, translator = wasm_tool_files()
+            programs, texts_on_stick, left_out = stick_programs.known_tools(TOOLS_INPUT, stick_programs.limit("PROGRAM_MOST"))
+            on_stick = {"WASMRUN.BIN": runner, "TRANSLAT.BIN": translator, **programs, **texts_on_stick}
+            # Said in the log, to be compared with SHA256SUMS of the artifact of stick-programs.yml (same revision, same build): the files of the stick.
+            for stick_name, data in on_stick.items():
+                print(f"{name}: on the stick: {hashlib.sha256(data).hexdigest()}  {len(data):>9}  {stick_name}", flush=True)
+            with open(disk, "wb") as f:
+                f.write(virtio_gpt())
+            format_pool(disk)
+            before = image(disk)
+            sample, orders = TOOLS_INPUT["in/sample.bin"], TOOLS_INPUT["in/data.json"]
+
+            def script(b):
+                b.until(r"files: opened a pool .* sessions at most.*$")
+                shell_said(b, "files: on the NVMe drive; files on it can be written")
+                for line in left_out:
+                    texts.append("(said by the script of the stick: " + line + ")")
+                b.answered("volumes", "VOLUME-0000")
+                b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+                # A compiled file is run by /bin/wasm-run of the pool (`wasm setup` keeps the runner for a plain .wasm, where the shell finds it by its hash).
+                b.ended(b.start("folder bin"))
+                b.answered("copy VOLUME-0000:WASMRUN.BIN bin/wasm-run", f"copied {len(runner)} bytes")
+                for stick_name, pool_name, data in (("HEXYL.CWM", "hexyl.cwm", programs["HEXYL.CWM"]), ("JAQ.CWM", "jaq.cwm", programs["JAQ.CWM"]),
+                                                    ("SAMPLE.BIN", "in/sample.bin", sample), ("ORDERS.JSN", "in/orders.json", orders),
+                                                    *((("HEXYL.WSM", "hexyl.wsm", programs["HEXYL.WSM"]),) if "HEXYL.WSM" in programs else ())):
+                    if pool_name.startswith("in/") and pool_name == "in/sample.bin":
+                        b.ended(b.start("folder in"))
+                    b.answered(f"copy VOLUME-0000:{stick_name} {pool_name}", f"copied {len(data)} bytes")
+                if "HEXYL.WSM" in programs:
+                    # The plain .wasm: translated at its first start and kept.
+                    said = b.ended(b.start("run --read /in /hexyl.wsm --plain /in/sample.bin"))
+                    for want in ("first start of this file", "and kept", "48 65 6c 6c 6f 2c 20 4e", "61 63 72 65 21 0a", "exited with code 0"):
+                        if not said_in(want, said):
+                            raise OSError(f"the plain hexyl.wsm did not say {want!r}: {said[-800:]!r}")
+                b.answered("run --read /in /hexyl.cwm /in/sample.bin", "00000000", "48 65 6c 6c 6f 2c", "61 63 72 65 21", "Hello,", "hexyl.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm ".a + 1" /in/orders.json', "42", "jaq.cwm exited with code 0")
+                b.answered('run --read /in /jaq.cwm -M -c ".b | map(. * 2)" /in/orders.json', "[2,4,6]", "jaq.cwm exited with code 0")
+                full_nvme_works(b)
+
+            boot(case, kind, [nvme], script, more_files=on_stick)
+            problems += host_file_is(disk, wasm_tool_path("run"), runner) + host_file_is(disk, wasm_tool_path("tr"), translator)
+            problems += host_parts(disk) + host_check(disk)
         elif case == "serve":
             with open(disk, "wb") as f:
                 f.write(virtio_gpt())
@@ -17471,10 +17754,11 @@ def full_nvme_machines():
 
 def full_nvme_wasm_machines():
     """`wasm setup` and a `.wasm` on a pool that lies on an NVMe drive: where the driver writes (laptop `--full-write --wasm`), and where it does not (`--full-wasm`)."""
-    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True)
+    return [dict(with_memory(full_nvme_machine(f"x86-full-translate-nvme{suffix}", kind, case, note), "1G"), timeout=900, wasm=True, tools=(case == "tools"))
             for suffix, kind, case, note in (
                 ("", "fullnvmewasm", "wasm", "a pool on an NVMe drive the driver may write: the runner and translator are copied into it, a .wasm is translated, kept and run"),
-                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"))]
+                ("-ro", "fullwasm", "wasm-ro", "a pool on an NVMe drive the driver cannot write: `wasm setup` says the file system takes no writes, and not a byte of the drive changes"),
+                ("-tools", "fullnvmewasm", "tools", "the laptop flow with the files of scripts/stick-programs.py on the stick: `wasm setup`, `copy` of hexyl (plain .wasm and compiled), jaq (compiled) and what they read, each run by --read with no --mem on a shell of 64 MiB"))]
 
 
 def host_tree(disk):
@@ -20564,7 +20848,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x08": "backspace", "-": "minus", "_": "shift-minus"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus"}
 
 
 def key_of(character):
@@ -20727,7 +21011,8 @@ SCREEN_SCRIPT = [
     ("help\r", []),
     ("frobnicate\r", ["unknown command; try help"]),
     # How long drawing takes (docs/terminal.md).
-    ("stats\r", ["console: screen drawn "]),
+    # And, once at the start, how long the screen took to blank and to be copied to (docs/design-ui.md stage 0).
+    ("stats\r", ["console: screen drawn ", "bytes): blank "]),
     ("run demo\r", ["demo: type a line:"]),
     ("scrolled\r", ["demo: you typed: scrolled\n"]),
 ]
@@ -22403,7 +22688,7 @@ def main():
     everything += shells + known_answer_machines(everything) + keyboard_machines(shells) + scale_machines() + shared_machines() + [
         usb_machine("x86-usb-shared-list", "qemu-xhci", "the controller shares its device with a network function", shared=True),
         usb_restart_machine("kill", "as x86-usb-kill, the network function of the controller's device held off", shared=True),
-        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_boot_machine(), pearl_nvme_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
+        block_machine(), flush_doubt_machine(), ramdisk_machine(), persist_machine(), crash_machine(), shell_files_machine(), desk_machine(), shell_date_machine(), clock_rate_machine(), made_stick_machine(), pearl_read_machine(), pearl_open_machine(), pearl_eject_machine(), pearl_write_machine(), pearl_writer_machine(), pearl_pulls_machine(), pearl_crash_machine(), pearl_boot_machine(), pearl_nvme_machine(), pearl_cycles_machine(), wasm1_machine(), wasm1_machine(smash=True), wasm2_machine(), wasm3_machine(), wasm4_machine(), policy_wasm_machine(), wasm_wasi1_machine(), wasm_testsuite_machine(), wasm_testsuite_rust_machine(), wasm_tools_machine(), wasm_tools_large_machine(), wasm_large_machine(), posix_arm_machine(),
         posix_machine("run", "a program from a file: arguments, its exit code, `--mem`"),
         posix_machine("output", "`run --input` and `--output`: the output is made whole when the program ends with 0, and not otherwise"),
         posix_machine("output2", "`--input` and `--output` refused before a start (a file of 5 MiB, `.nacre`, a kept file, a name taken), and programs that stay: `access`, `end`, a later command, `off`"),

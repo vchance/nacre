@@ -43,6 +43,12 @@ usb-report = ["usb"]
 # where there is none, an NVMe drive, which this build's driver cannot write
 # (section 11).
 full = ["shell"]
+# The first desktop (docs/design-ui.md 6.2, kernel A; stage 1): `full` without the network and USB, and with the screen program `desk`.
+# The built-in keyboard, the disk and the files.
+full-desk = ["full"]
+# Test only: `full-desk` whose screen program changes, hangs or ends at a key, and whose file service answers one marked change late
+# (`x86-full-desk*`). Never a kernel a stick is made from.
+full-desk-test = ["full-desk"]
 # Test kernels only (never one a stick is made from): says what each budget used of the fixed tables, at most,
 # when a domain starts or ends.
 slots-report = ["nacre-core/slots-report"]

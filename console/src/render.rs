@@ -57,10 +57,18 @@ impl Format {
 
     /// Blanks `width` by `height` pixels from the top left.
     pub fn blank(&self, surface: &mut impl Surface, width: usize, height: usize) {
-        let run = [0; RUN];
+        self.tile(surface, &[0; RUN], width, height);
+    }
+
+    /// Fills `width` by `height` pixels from the top left with the pixels of
+    /// `run`, which each line starts again and repeats.
+    pub fn tile(&self, surface: &mut impl Surface, run: &[u32], width: usize, height: usize) {
+        if run.is_empty() {
+            return;
+        }
         for y in 0..height {
-            for x in (0..width).step_by(RUN) {
-                surface.write(y * self.stride + x, &run[..RUN.min(width - x)]);
+            for x in (0..width).step_by(run.len()) {
+                surface.write(y * self.stride + x, &run[..run.len().min(width - x)]);
             }
         }
     }

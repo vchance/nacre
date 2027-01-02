@@ -1,0 +1,137 @@
+//! The still picture the screen program makes (docs/design-ui.md, stage 1), in
+//! ordinary memory, and the same on the host, which draws what the tests
+//! compare the screen with. The beginnings of the drawing library: filled
+//! rectangles and text, clipped, in whole numbers.
+
+use font::Layout;
+
+/// A rectangle in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Rect {
+    pub const fn new(x: usize, y: usize, width: usize, height: usize) -> Rect {
+        Rect { x, y, width, height }
+    }
+
+    /// The part of it inside `width` by `height` pixels.
+    pub fn clip(self, width: usize, height: usize) -> Rect {
+        let (x, y) = (self.x.min(width), self.y.min(height));
+        Rect {
+            x,
+            y,
+            width: self.width.min(width - x),
+            height: self.height.min(height - y),
+        }
+    }
+}
+
+/// A picture of `width` by `height` pixels, a line `width` pixels after the
+/// one before.
+pub struct Canvas<'a> {
+    pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+    layout: Layout,
+}
+
+impl<'a> Canvas<'a> {
+    /// `pixels` must hold `width * height`; `None` if it does not.
+    pub fn new(pixels: &'a mut [u32], width: usize, height: usize, layout: Layout) -> Option<Canvas<'a>> {
+        if width.checked_mul(height)? > pixels.len() {
+            return None;
+        }
+        Some(Canvas { pixels, width, height, layout })
+    }
+
+    /// `0xRRGGBB` as the screen keeps it.
+    fn colour(&self, rgb: u32) -> u32 {
+        match self.layout {
+            Layout::Bgr => rgb,
+            Layout::Rgb => rgb.swap_bytes() >> 8,
+            // Light or dark, by the sum of the three.
+            Layout::Mono => {
+                if (rgb >> 16 & 0xff) + (rgb >> 8 & 0xff) + (rgb & 0xff) > 3 * 0x50 {
+                    0x00ff_ffff
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    pub fn fill(&mut self, rect: Rect, rgb: u32) {
+        let (rect, colour) = (rect.clip(self.width, self.height), self.colour(rgb));
+        for y in rect.y..rect.y + rect.height {
+            let at = y * self.width + rect.x;
+            self.pixels[at..at + rect.width].fill(colour);
+        }
+    }
+
+    /// `text` with its top left at `x`, `y`, each dot of the font `scale`
+    /// pixels square, on whatever is there.
+    pub fn text(&mut self, x: usize, y: usize, text: &str, scale: usize, rgb: u32) {
+        for (n, byte) in text.bytes().enumerate() {
+            let left = x + n * font::WIDTH * scale;
+            for dot_row in 0..font::HEIGHT {
+                let dots = font::row(byte, dot_row);
+                for dot in 0..font::WIDTH {
+                    if dots & (1 << dot) != 0 {
+                        self.fill(Rect::new(left + dot * scale, y + dot_row * scale, scale, scale), rgb);
+                    }
+                }
+            }
+        }
+    }
+}
+
+const GROUND: u32 = 0x0e_2a30;
+const SLAB: u32 = 0x1f_4d57;
+const PANE: u32 = 0x35_7a85;
+const EDGE: u32 = 0x9f_d8d0;
+const WORDS: u32 = 0xe8_f4f2;
+
+/// Flat folders as slabs with panes lying on them, and what the picture is.
+pub fn still(canvas: &mut Canvas<'_>) {
+    let (width, height) = (canvas.width, canvas.height);
+    let scale = font::scale(width);
+    canvas.fill(Rect::new(0, 0, width, height), GROUND);
+    canvas.text(16 * scale, 16 * scale, "The space: a still picture (stage 1)", 2 * scale, WORDS);
+    canvas.text(16 * scale, 56 * scale, "Ctrl-\\ goes back to the text prompt.", scale, WORDS);
+    let (slab_width, slab_height) = (width / 4, height / 3);
+    for (n, name) in ["/notes", "/src", "/out"].iter().enumerate() {
+        let x = width / 16 + n * (slab_width + width / 24);
+        let y = height / 2;
+        canvas.fill(Rect::new(x, y, slab_width, slab_height), SLAB);
+        canvas.fill(Rect::new(x, y, slab_width, 2 * scale), EDGE);
+        canvas.text(x + 8 * scale, y + (slab_height.saturating_sub(24 * scale)), name, scale, WORDS);
+        // Panes lie on the slab, each offset a little up and left of the one
+        // under it (flat mode).
+        for pane in 0..=n {
+            let offset = (pane + 1) * 8 * scale;
+            let r = Rect::new(
+                x + 32 * scale - offset,
+                y.saturating_sub(offset * 2),
+                slab_width * 2 / 3,
+                slab_height / 3,
+            );
+            canvas.fill(r, PANE);
+            canvas.fill(Rect::new(r.x, r.y, r.width, scale), EDGE);
+            canvas.fill(Rect::new(r.x, r.y, scale, r.height), EDGE);
+        }
+    }
+}
+
+/// A small square the test build of the screen program draws over the still
+/// picture, and the rectangle it names as changed: at its top right corner.
+pub fn mark(canvas: &mut Canvas<'_>) -> Rect {
+    let side = (canvas.width / 16).min(canvas.height);
+    let rect = Rect::new(canvas.width - side, 0, side, side);
+    canvas.fill(rect, 0xff_c040);
+    rect
+}
