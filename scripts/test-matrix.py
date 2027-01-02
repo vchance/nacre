@@ -19371,7 +19371,15 @@ def run_full_volumes_paths(machine, name, log, timeout):
         for line in ("remove NOPE-1234:a", "show NOPE-1234:a", "write NOPE-1234:a gone"):
             b.answered(line, "there is no volume NOPE-1234 (a file of that name is /NOPE-1234:a)")
         b.answered("show /NOPE-1234:a", "kept")
-        b.answered("files MY-STICK:", f"MY-STICK: did you mean {called}:?")
+        # The label alone of the one stick that is there: read, with the whole name said; a command that changes something wants the whole name.
+        b.answered("files MY-STICK:", f"MY-STICK: is {called}:", "  B.TXT  15 bytes")
+        b.answered("show my-stick:B.TXT", f"my-stick: is {called}:", "from the stick")
+        b.answered("write my-stick:x y", f"this is {called}, but a command that changes something or starts a program wants the whole name: type {called}:")
+        b.answered("remove MY-STICK:B.TXT", f"type {called}:")
+        # A mistyping is a guess that is never acted on; the look-alike letters and digits are one.
+        b.answered("files MY-STIK:", f"MY-STIK: did you mean {called}:?")
+        b.answered(f"show {called[:-1]}:B.TXT", f"did you mean {called}:?")
+        b.answered(f"remove {called[:-1]}:B.TXT", f"did you mean {called}:?")
         for line in (f"write {called}:x y", f"remove {called}:B.TXT", f"folder {called}:d",
                      f"copy {called}:B.TXT {called}:z", f"fetch http://10.0.2.2/x {called}:x",
                      f"rename {called}:B.TXT {called}:z"):
@@ -19634,6 +19642,13 @@ def run_policy_stick(machine, name, log, timeout):
         # Another stick with the same label: not the one, whatever `photos` is made to mean.
         plug("s2", "other")
         refused(run, "is not plugged in")
+        # The label alone is, now, the other stick: it is looked up anew at each command, to what is there, and said in full. It reads; it changes
+        # nothing, starts nothing and is kept by nothing (a changing command and `run` are told to type the whole name).
+        b.answered("files MY-STICK:", f"MY-STICK: is {called_other}:", "B.TXT")
+        b.answered("show my-stick:B.TXT", f"is {called_other}:", "from the other")
+        b.answered("write my-stick:x y", f"type {called_other}:")
+        refused("run --read my-stick:B.TXT /bin/lua /tool.lua", f"type {called_other}:")
+        b.answered("policy list", "not plugged in")
         b.answered("unalias photos", "photos dropped")
         b.answered(f"alias photos {called_other}", f"photos is {called_other}")
         refused(run, "is not one that was allowed")

@@ -2446,7 +2446,14 @@ impl Jobs {
     /// The volume called `typed` (`volumes::place`).
     fn place(&mut self, typed: &str, path: &str) -> Result<Place, Refusal> {
         let (sources, interrupt) = (self.sources(), self.interrupt);
-        self.with_names(|shell, names| volumes::place(sources, names, typed, path, interrupt, shell))
+        self.with_names(|shell, names| volumes::place(sources, names, typed, path, false, interrupt, shell))
+    }
+
+    /// The same for a command that only reads: the label alone of the one volume that has it is enough (`docs/design-volumes.md` 4.5), and the
+    /// answer says the whole name. Never for one that changes something or starts a program, and nothing that is kept holds what was typed.
+    fn place_reading(&mut self, typed: &str, path: &str) -> Result<Place, Refusal> {
+        let (sources, interrupt) = (self.sources(), self.interrupt);
+        self.with_names(|shell, names| volumes::place(sources, names, typed, path, true, interrupt, shell))
     }
 
     /// `run`, attended, with what is remembered of names beside the shell.
@@ -2664,7 +2671,8 @@ impl Jobs {
             _ => None,
         };
         let place = match at.volume {
-            Some(name) => self.place(name, at.path)?,
+            Some(name) if changes => self.place(name, at.path)?,
+            Some(name) => self.place_reading(name, at.path)?,
             None if changes => self.usual()?,
             None => self.unnamed()?,
         };

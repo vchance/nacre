@@ -277,7 +277,11 @@ fn say_unread(out: &mut impl Write, typed: &str, why: &str, port: u32) -> core::
 
 /// Which of the volumes `typed` means, by alias or by made name, **and may be
 /// used**; it says what is wrong itself. `path` is what came after the name.
-fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, out: &mut impl Write) -> Result<usize, Failure> {
+///
+/// `short`: the label alone of the one volume that has it may be used (`Found::Short`, `docs/design-volumes.md` 4.5): only by a command that
+/// changes nothing and starts nothing, and it says the whole name it took. Where it may not be, the answer gives the whole name to type.
+fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, short: bool, out: &mut impl Write) -> Result<usize, Failure> {
+    let mut meant = None;
     let known = &there.known[..];
     let called = |at| name(known, at).map(|name| name.to_string()).unwrap_or_default();
     let wide = |at: usize| {
@@ -313,6 +317,15 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
     } else {
         match find(known, typed) {
             Found::One(at) => Some(at),
+            // The short form: resolved now, to this volume; where it may be used the answer says which.
+            Found::Short(at) if short => {
+                meant = Some(wide(at));
+                Some(at)
+            }
+            Found::Short(at) => {
+                writeln!(out, "{typed}: this is {}, but a command that changes something or starts a program wants the whole name: type {}: (or give it an alias){PLAIN}", called(at), called(at))?;
+                None
+            }
             // A stick that cannot be read may be what was meant: its reason,
             // not that there is no such volume.
             Found::Unknown if there.unread.is_some() => {
@@ -369,6 +382,9 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
         }
         _ => out.write_str(PLAIN)?,
     }
+    if let Some(full) = meant {
+        writeln!(out, "{typed}: is {full}:")?;
+    }
     Ok(at)
 }
 
@@ -379,7 +395,7 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
     held.load(sources, out)?;
     stopped(interrupt)?;
     let there = ask_all(sources, interrupt)?;
-    let at = match which(sources, held, &there, typed, "", out) {
+    let at = match which(sources, held, &there, typed, "", true, out) {
         Ok(at) => at,
         Err(failure) => {
             if held.interrupted_eject.take().is_some_and(|was| was.eq_ignore_ascii_case(typed)) {
@@ -389,6 +405,9 @@ pub fn eject(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out
         }
     };
     held.interrupted_eject = None;
+    // What is said from here on is said of the whole name when the label alone was typed (the short form): the stick that was put away is named.
+    let shown = name(&there.known, at).map(|name| name.to_string()).unwrap_or_default();
+    let typed = if held.called(typed).is_none() && !typed.eq_ignore_ascii_case(&shown) && !shown.is_empty() { shown.as_str() } else { typed };
     if there.pearl != Some(at) {
         if at == 0 && there.pool {
             writeln!(out, "{typed}: is the pool, which is put away by off")?;
@@ -506,7 +525,7 @@ pub fn plugged(sources: Sources, interrupt: u64) -> Result<alloc::vec::Vec<Named
 /// The volume called `typed`, which must be there, to be given an alias.
 pub fn there(sources: Sources, held: &Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Named, Failure> {
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there, typed, "", out)?;
+    let at = which(sources, held, &there, typed, "", false, out)?;
     // A volume with the identifier of another that is there is named by what it is, never by an alias: what is named for it
     // could be taken for the other's.
     if twin(&there.known, at) && matches!(there.known[at].identity, Identity::StickPool { .. }) {
@@ -531,7 +550,7 @@ pub struct Chosen {
 pub fn choose(sources: Sources, held: &mut Held, typed: &str, interrupt: u64, out: &mut impl Write) -> Result<Option<Chosen>, Failure> {
     held.load(sources, out)?;
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there, typed, "", out)?;
+    let at = which(sources, held, &there, typed, "", false, out)?;
     if at == 0 && there.pool {
         return Ok(None);
     }
@@ -572,11 +591,11 @@ pub fn still(sources: Sources, chosen: &Chosen, out: &mut impl Write) -> Result<
 }
 
 /// The volume a path names, to do something there.
-pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, interrupt: u64, out: &mut impl Write) -> Result<Place, Failure> {
+pub fn place(sources: Sources, held: &mut Held, typed: &str, path: &str, short: bool, interrupt: u64, out: &mut impl Write) -> Result<Place, Failure> {
     held.load(sources, out)?;
     stopped(interrupt)?;
     let there = ask_all(sources, interrupt)?;
-    let at = which(sources, held, &there, typed, path, out)?;
+    let at = which(sources, held, &there, typed, path, short, out)?;
     let volume = there.known[at];
     #[cfg(feature = "stick-save")]
     let mut doubtful = false;

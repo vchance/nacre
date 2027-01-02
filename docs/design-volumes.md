@@ -128,9 +128,44 @@ tells it apart. The shell does see that it is a new attachment (section 5.4).
 | Option | Verdict |
 |---|---|
 | A beginning that is enough today (`nacre:`) | **Refused.** With another stick in, the same line would mean that one, which is what names are to prevent |
-| The answer gives the whole name: `nacre: did you mean NACRE-4F2A?` | **At first** |
+| The label alone (`pearl:`), when it can mean only one volume that is there now | **The short form, 4.6**: to read and to eject, not to change or to start from |
+| A mistyped name: `nacre: did you mean NACRE-4F2A?` | **A suggestion, 4.6**: only of volumes that are there, and never acted on |
 | The Tab key completes it on the line, where it is seen before Enter | **Later.** The console edits the line and knows no names, so it needs an addition to the console's protocol |
 | An alias | What is meant for daily use |
+
+### 4.6 The short form, and mistyped names
+
+**Why.** Four hexadecimal digits are typed wrongly (an owner read `PEARL-88D0` as `PEARL-8800`: a `D` looks like a `0`). The digits are there so that a
+swapped stick does not get the name of the one it replaced (4.2); but to *read* a stick, being the wrong one costs little.
+
+**The short form.** A name with no digits (`pearl:`) is taken when it can mean only one volume that is there **now**: exactly one volume has that label,
+no alias is called so (names and aliases go first, as before), and no other volume's label begins with it. With two (`pearl:` and another `PEARL` or
+`PEARL2`) nothing is done and both whole names are said (`two volumes are pearl: type PEARL-88D0: or PEARL-1234:`).
+
+- It is resolved anew at **each command**, to an identity, before anything is done. Nothing that is kept holds it: aliases, policies, libraries, the
+  default volume, run records and settings hold identities, and a stored name without its digits is not taken (the library's names are looked up with
+  the short form refused).
+- **Only a command that changes nothing and starts nothing takes it**: `files`, `show` and the other reading commands of one volume, and `eject`. The answer
+  begins with `pearl: is PEARL-88D0:` and `eject` says the whole name in what it shows. **`copy`, `write`, `remove`, `rename`, `folder`, `restore`,
+  `run` (`--read` and `--write` too), `policy`, `alias`, `default`, `fetch`** refuse it, and the answer gives the whole name to type
+  (`pearl: this is PEARL-88D0, but a command that changes something or starts a program wants the whole name: type PEARL-88D0:`).
+
+**What a swapped or evil stick with the same label gains.** The digits come from the identity, which a stick cannot be made to give up without copying it
+all (and a full copy is then "two of the same", 4.4). A stick with the *label* of another and a different identity, put in **in place of** the real one
+(which is pulled), is what `pearl:` then names. With the short form refused for everything that changes or starts, what it gets is that a person who typed
+the label **reads** its files instead of the real stick's, and is told at once the whole name it took, which is not the one they know. That is a reading of
+a stranger's files by someone who looks at the screen; it cannot write to it, make a program of it run, or leave its name in a policy, an alias or the default.
+If the real stick is plugged in too, there are two and nothing is done. **Writing by the short form is not acceptable** for this reason: a `copy` that takes
+the label of a swapped stick would put the person's files on a stick of the attacker's, with the whole name said only after it was done; so it is refused,
+and the refusal is the one more typing the person needs (the whole name, or an alias, which is made to be the short way for daily use).
+
+**A mistyped name** (`MY-STIK:`, `PEARL-8800:`, `PEARL-88D:`) gets `did you mean PEARL-88D0:?`. It is looked for only among the volumes that are there (the
+label, and the name with four and with eight digits), as **one character wrong, missing or added, or two next to each other swapped**, or as any letters and
+digits that look alike in the font (**`0 D O`, `8 B`, `5 S`, `1 I`, `2 Z`**); none for a name of fewer than three characters, and none when two volumes
+would be guessed. **A guess is never acted on**: the command is refused and the name is said.
+
+**New names.** Digits that cannot be confused would change every name that exists, or differ between volumes that have the same identity, and a name that
+exists never changes (4.2): so the hexadecimal digits stay, and the suggestion above is what helps. This is left open for the day a format changes anyway.
 
 ## 5. Aliases
 
