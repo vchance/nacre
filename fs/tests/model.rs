@@ -103,6 +103,15 @@ fn a_volume_whose_partitions_come_and_go_is_the_model() {
     let done = runner.run(&prop::collection::vec(step_or_parts(), 1..120), |steps| {
         let mut world = World::new(fresh(700));
         world.spare = [2000, 256, 3000, 1500].map(MemDevice::new).into();
+        // So many that the pool's tree has several leaves, of which a change
+        // leaves most as they are.
+        let head = world.fs().head();
+        for n in 0..150 {
+            let name = format!("{n:0200}");
+            world.fs().pin(&name, head).unwrap();
+            world.model.pins.insert(name, head);
+        }
+        world.run(&Step::Checkpoint)?;
         for step in &steps {
             world.run(step)?;
         }

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{pattern, same, same_head, sound, stamp};
+use super::{adds_up, pattern, same, same_head, sound, stamp};
 use nacre_fs::model::{self, Answer, Model, Op, observe};
 use nacre_fs::*;
 use proptest::prelude::*;
@@ -167,8 +167,10 @@ pub fn step_or_parts() -> impl Strategy<Value = Step> {
         30 => step(),
         3 => Just(Step::Join),
         5 => any::<u8>().prop_map(Step::Separate),
-        25 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
-        1 => Just(Step::Stay),
+        // Mostly a few, so that programs' changes come between any two.
+        25 => (1u8..4, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
+        8 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
+        2 => Just(Step::Stay),
     ]
 }
 
@@ -507,6 +509,7 @@ impl<D: Probe> World<D> {
                     let leaving = self.fs().separation().is_some();
                     let moving = self.fs().move_some(slice).map_err(|e| fail(format!("move: {e:?}")))?;
                     self.caught_up();
+                    adds_up(self.fs.as_mut().unwrap()).map_err(fail)?;
                     if !self.fs().unsaved() {
                         sound(self.fs.as_mut().unwrap()).map_err(fail)?;
                     }
@@ -573,6 +576,10 @@ impl<D: Probe> World<D> {
                     }
                 }
             }
+        }
+        // Where partitions come and go, after every step: it walks all there is.
+        if self.joined != 0 {
+            adds_up(self.fs.as_mut().unwrap()).map_err(fail)?;
         }
         same_head(self.fs.as_mut().unwrap(), &self.model).map_err(fail)
     }

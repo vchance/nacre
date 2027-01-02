@@ -287,6 +287,13 @@ fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
     if report.ok() { Ok(()) } else { Err(format!("{:?}", report.errors)) }
 }
 
+/// Nothing is counted twice and nothing is forgotten, also between two
+/// checkpoints.
+fn adds_up<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
+    let wrong = fs.blocks_add_up().map_err(|e| format!("{e:?}"))?;
+    if wrong.is_empty() { Ok(()) } else { Err(format!("{wrong:?}")) }
+}
+
 /// The partitions, and what may be found on them.
 #[derive(Clone)]
 struct Kept {
@@ -412,15 +419,25 @@ impl Kept {
                     Ok(other) => return Err(format!("{other:?}")),
                     Err(e) => return went(e),
                 }
-                if n % 7 == 3 {
+                adds_up(&mut fs).map_err(|e| format!("after step {n}: {e}"))?;
+                // Of the writes one in three is waited for. Any of the others
+                // may be there after a cut, with all before it, or not.
+                if n % 2 == 1 {
+                    let durable = n % 6 == 3;
                     kept.byte = kept.byte % 250 + 1;
-                    let files = 1 << (n / 7 % FILES as u64);
+                    let files = 1 << (n / 2 % FILES as u64);
                     let new = rewritten(found, files, kept.byte);
                     kept.allowed.insert(new);
-                    match write(&mut fs, files, kept.byte) {
-                        Ok(()) => (found, kept.allowed) = (new, BTreeSet::from([new])),
+                    match write_as(&mut fs, files, kept.byte, if durable { Durability::Durable } else { Durability::Atomic }) {
+                        Ok(()) if durable => kept.allowed = BTreeSet::from([new]),
+                        Ok(()) => {}
                         Err(e) => return went(e),
                     }
+                    found = new;
+                    if state(&mut fs)? != found {
+                        return Err(format!("after step {n}: not what was written"));
+                    }
+                    adds_up(&mut fs).map_err(|e| format!("after the write that follows step {n}: {e}"))?;
                 }
             }
             if fs.parts().iter().any(|part| part.id == id) {
@@ -739,6 +756,13 @@ fn holding(base: &mut Kept, which: usize) {
             kept.byte += 1;
             write(&mut fs, 31, kept.byte).unwrap();
         }
+        // So many that the volume's own records are in several blocks, of which
+        // one change alters a few.
+        let head = fs.head();
+        for n in 0..150 {
+            fs.pin(&format!("{n:0200}"), head).unwrap();
+        }
+        fs.checkpoint().unwrap();
         (id, fs.room_to_separate(&id).unwrap().holds)
     });
     assert!(holds > 70, "partition {which} holds {holds} blocks");

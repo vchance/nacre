@@ -363,6 +363,91 @@ fn into_single_blocks_and_out_of_a_full_volume() {
     sound(&mut fs).unwrap();
 }
 
+/// A program changes the volume and does not wait for it, or drops a version,
+/// before every step of a move, in a volume whose own records fill several
+/// leaves. After each step every block is one thing. Stopped after any number of
+/// steps, the volume is filled and everything reads as it was written.
+#[test]
+fn changes_that_nobody_waits_for_between_any_two_steps() {
+    const FILES: u64 = 6;
+    const PIECES: u64 = 40;
+    let mut fs = fresh(3000);
+    let root = fs.root();
+    let piece = |seed: u64| pattern(seed, BLOCK);
+    let mut now: Vec<Vec<u64>> = (0..FILES).map(|file| (0..PIECES).map(|n| file * 1000 + n).collect()).collect();
+    for file in 0..FILES {
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let made = fs.create_file_with(t, &root, &format!("f{file}"), 12)?;
+            (0..PIECES).try_for_each(|n| fs.write(t, &made, n * BLOCK as u64, &piece(now[file as usize][n as usize])))
+        })
+        .unwrap();
+    }
+    let write = |fs: &mut Fs<MemDevice>, now: &mut Vec<Vec<u64>>, file: u64, n: u64, seed: u64, durability| {
+        now[file as usize][n as usize] = seed;
+        with(fs, durability, |fs, t| {
+            let file = fs.lookup(Some(t), &root, &format!("f{file}"))?;
+            fs.write(t, &file, n * BLOCK as u64, &piece(seed))
+        })
+    };
+    // Old versions of pieces that lie apart: the dead list is long.
+    for round in 0..40 {
+        for file in 0..FILES {
+            for n in (round % 5..PIECES).step_by(5) {
+                write(&mut fs, &mut now, file, n, 100_000 + round * 1000 + file * 100 + n, Durability::Atomic).unwrap();
+            }
+        }
+        fs.checkpoint().unwrap();
+    }
+    assert!(fs.check().unwrap().pool_blocks > 6 * 4, "{:?}", fs.check().unwrap());
+    join(&mut fs, MemDevice::new(4000), 2);
+    let id = fs.parts()[0].id;
+    let images: Vec<Vec<u8>> = fs.devices().map(|device| device.image().to_vec()).collect();
+    for (case, steps) in [0, 1, 2, 3, 4, 5, 7, 9, 13, 30, 90, 5000].into_iter().flat_map(|steps| [(0, steps), (1, steps), (2, steps)]) {
+        let mut fs = Fs::open_parts(images.iter().cloned().map(MemDevice::from_image).collect(), OpenOptions::default()).unwrap();
+        let mut now = now.clone();
+        let context = |at: u64| format!("case {case}, {steps} steps, at {at}");
+        fs.separate(&id).unwrap();
+        let mut done = false;
+        for at in 0..steps {
+            if at < 150 && (case != 2 || at % 3 == 0) {
+                let (file, n) = (at % FILES, at * 7 % PIECES);
+                write(&mut fs, &mut now, file, n, 900_000 + at, Durability::Atomic).unwrap();
+            }
+            if case == 1 && at < 30 {
+                let commits = fs.commits().unwrap();
+                fs.drop_commit(commits[commits.len() / 2].sequence).unwrap();
+            }
+            common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{} before the step: {e}", context(at)));
+            done = fs.move_some(Slice { blocks: 32, pieces: 8 }).unwrap() == Moving::Done;
+            common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{} after the step: {e}", context(at)));
+            if done {
+                break;
+            }
+        }
+        assert_eq!(done, steps == 5000);
+        if !done {
+            match fs.stop_separating() {
+                Ok(()) | Err(Error::NotSeparated(_)) => {}
+                Err(e) => panic!("{}: {e:?}", context(steps)),
+            }
+        }
+        let mut more = 0;
+        while more < 40 && put(&mut fs, &format!("more{more}"), &pattern(more, 200_000)).is_ok() {
+            more += 1;
+        }
+        common::adds_up(&mut fs).unwrap();
+        sound(&mut fs).unwrap();
+        for n in 0..more {
+            assert!(get(&mut fs, &format!("more{n}")).unwrap() == pattern(n, 200_000), "{}", context(steps));
+        }
+        for (file, pieces) in now.iter().enumerate() {
+            let want: Vec<u8> = pieces.iter().flat_map(|&seed| piece(seed)).collect();
+            assert!(get(&mut fs, &format!("f{file}")).unwrap() == want, "{}", context(steps));
+        }
+        assert!(fs.scrub().unwrap().errors.is_empty(), "{}", context(steps));
+    }
+}
+
 /// A device on which some blocks do not read.
 struct Bad {
     inner: MemDevice,
