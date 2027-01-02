@@ -22,9 +22,13 @@
 //! exception is `insert_root`, a node on its own at a location the caller owns
 //! (its table's lock), which shared sections do at once: it links to nothing,
 //! and claims its node in an atomic bitmap, so two of them write no node in
-//! common (`docs/locking.md` 6.2). The fields are atomics, relaxed, for that:
+//! common (`docs/locking.md` 6.2). The same section then starts the list of
+//! holders of the object it has just made (`join`). The fields are atomics, relaxed, for that:
 //! what orders them is the lock that lets the caller at the location.
 #![forbid(unsafe_code)]
+
+#[cfg(any(test, feature = "fake"))]
+use std::vec::Vec;
 
 use core::sync::atomic::AtomicU16;
 use core::sync::atomic::Ordering::Relaxed;
@@ -44,6 +48,9 @@ struct Node {
     /// Its siblings; `NIL` for a node without a parent, which has none.
     next: AtomicU16,
     prev: AtomicU16,
+    /// The next and the previous holder of what its capability names
+    /// (`join`); `NIL` at the ends and for a node that is on no list.
+    holders: [AtomicU16; 2],
 }
 
 impl Node {
@@ -54,7 +61,29 @@ impl Node {
             child: AtomicU16::new(NIL),
             next: AtomicU16::new(NIL),
             prev: AtomicU16::new(NIL),
+            holders: [const { AtomicU16::new(NIL) }; 2],
         }
+    }
+}
+
+/// The first of a list of holders (`Tree::join`): whoever keeps the list, an
+/// object, has one.
+pub struct Holders(AtomicU16);
+
+impl Holders {
+    pub const fn new() -> Holders {
+        Holders(AtomicU16::new(NIL))
+    }
+
+    /// Forgets the list: for an object new in its place.
+    pub fn clear(&self) {
+        set(&self.0, NIL);
+    }
+}
+
+impl Default for Holders {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -114,6 +143,8 @@ impl<const N: usize, const W: usize> Tree<N, W> {
             set(&node.child, NIL);
             set(&node.next, NIL);
             set(&node.prev, NIL);
+            set(&node.holders[0], NIL);
+            set(&node.holders[1], NIL);
         }
         self.used.clear();
     }
@@ -229,6 +260,68 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         set(&node.next, NIL);
         set(&node.prev, NIL);
         self.used.give_back(usize::from(n));
+    }
+
+    /// Puts the node of the capability at `at` first on `list`, the holders
+    /// of what it names. It stays on it wherever the capability moves.
+    ///
+    /// `&self`, as `insert_root`: a shared section does this for the first
+    /// capability to an object it has just made, whose list nobody else can
+    /// reach, and so writes its own node and the list's head alone. Every
+    /// other caller has the world lock exclusively.
+    pub fn join(&self, list: &Holders, at: usize) {
+        tally::links(1);
+        let n = get(&self.of[at]);
+        assert!(n != NIL, "a holder has a node");
+        let first = get(&list.0);
+        let node = &self.nodes[usize::from(n)];
+        set(&node.holders[0], first);
+        set(&node.holders[1], NIL);
+        if first != NIL {
+            set(&self.nodes[usize::from(first)].holders[1], n);
+        }
+        set(&list.0, n);
+    }
+
+    /// Takes the node of the capability at `at` off `list`, which it is on.
+    pub fn leave(&mut self, list: &Holders, at: usize) {
+        tally::links(1);
+        let n = get(&self.of[at]);
+        assert!(n != NIL, "a holder has a node");
+        let node = &self.nodes[usize::from(n)];
+        let (next, prev) = (get(&node.holders[0]), get(&node.holders[1]));
+        set(&node.holders[0], NIL);
+        set(&node.holders[1], NIL);
+        if next != NIL {
+            set(&self.nodes[usize::from(next)].holders[1], prev);
+        }
+        if prev != NIL {
+            set(&self.nodes[usize::from(prev)].holders[0], next);
+        } else {
+            assert!(get(&list.0) == n, "on the list it says");
+            set(&list.0, next);
+        }
+    }
+
+    /// Where the first capability on `list` is.
+    pub fn first_holder(&self, list: &Holders) -> Option<usize> {
+        tally::links(1);
+        self.at(some(get(&list.0))?)
+    }
+
+    /// Where each capability on `list` is. Panics if the links do not agree.
+    /// For tests.
+    #[cfg(any(test, feature = "fake"))]
+    pub fn holders(&self, list: &Holders) -> Vec<usize> {
+        let (mut at, mut before, mut found) = (get(&list.0), NIL, Vec::new());
+        while at != NIL {
+            assert!(found.len() < N, "a list of holders is a cycle");
+            let node = &self.nodes[usize::from(at)];
+            assert_eq!(get(&node.holders[1]), before, "node {at}");
+            found.push(self.at(at).expect("a free node is on a list"));
+            (before, at) = (at, get(&node.holders[0]));
+        }
+        found
     }
 
     /// Makes `n` the first child of `parent`, if there is one. `n`'s own
