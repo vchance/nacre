@@ -18,6 +18,8 @@ pub enum Action {
     Fault,
     /// `Driver::meet`.
     Meet,
+    /// `Driver::chain`.
+    Chain,
     /// A device asks for memory.
     Access,
     /// A device interrupts.
@@ -58,7 +60,8 @@ pub fn of(number: u8) -> Action {
         201..=220 => Action::Call(39 + (n - 201) % 4),
         221..=228 => Action::Call(43 + (n - 221) % 2),
         229..=232 => Action::Call(call::RECOVER),
-        233..=236 => Action::Call(call::REPLY_INFO),
+        233..=234 => Action::Call(call::REPLY_INFO),
+        235..=236 => Action::Chain,
         237..=238 => Action::NoCall(1000 + n),
         239 => Action::NoCall(u64::MAX),
         240..=242 => Action::Access,

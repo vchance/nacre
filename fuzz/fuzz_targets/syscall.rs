@@ -65,7 +65,11 @@ const BUDGET: usize = 200;
 /// kernel objects take frames from sandbox memory and give them back.
 const FLOOR: usize = 24;
 const BUDGET_SLOT: u64 = abi::BUDGET_SLOT as u64;
+/// Where the programs start with their memory object, the device control and
+/// the random number generator.
+const MEMORY: u64 = 3;
 const CONTROL: u64 = 4;
+const ENTROPY: u64 = 5;
 const AWKWARD: [u64; 20] = [
     0,
     1,
@@ -372,6 +376,81 @@ impl Driver {
         self.makes(p, call::SEND, [0, abi::info::MOVE, object | !0xffff, NEVER, 0, 0, 0, 0]);
         if seed & 0x40 == 0 {
             self.makes(taker, call::DELETE, [room, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        Some(())
+    }
+
+    /// `p` makes `number`, which makes a capability in its lowest free slot:
+    /// that slot, if the call succeeded.
+    fn makes_slot(&mut self, p: usize, number: u64, mut args: [u64; WORDS]) -> Option<u64> {
+        let slot = self.free(p)?;
+        args[abi::destination_word(number).expect("it makes a capability")] = slot;
+        (self.makes(p, number, args)?[0] == status::OK).then_some(slot)
+    }
+
+    /// Calls that each need the one before, which random ones hardly ever
+    /// make in a row: `seed` says which chain, and with what. What they make
+    /// stays, for other calls to use and take apart.
+    fn chain(&mut self, p: usize, seed: u64) -> Option<()> {
+        const NONE: u64 = u64::MAX;
+        let at = device_address(seed >> 16);
+        // Any budget it holds: one it split can be destroyed under all this.
+        let budget = self.named(p, seed >> 40, is_budget)?;
+        match seed % 5 {
+            // A device that reaches the program's memory.
+            0 => {
+                let function = u64::from(FUNCTIONS[(seed >> 8) as usize % 3]);
+                let claim = [CONTROL, function, 0, abi::dma::accept::SHARED, 0, 0, 0, 0];
+                let device = self.makes_slot(p, call::PCI_CLAIM, claim)?;
+                let space = self.makes_slot(p, call::DMA_CREATE, [budget,0, 0, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::DMA_MAP, [space, MEMORY, at, abi::dma::access::WRITE, 0, 0, 0, 0])?;
+                self.makes(p, call::DMA_ATTACH, [space, device, 0, 0, 0, 0, 0, 0])?;
+                let reached = fake_dma::device_access(function as u32, at, seed & 1 << 32 != 0);
+                note(Action::Access, Some(if reached.is_some() { status::OK } else { status::BAD_ADDRESS }));
+            }
+            // A device with no IOMMU, told where the memory is.
+            1 => {
+                let claim = [CONTROL, u64::from(FUNCTIONS[3]), 0, 0, 0, 0, 0, 0];
+                let device = self.makes_slot(p, call::PCI_CLAIM, claim)?;
+                self.makes(p, call::DMA_PHYSICAL, [device, MEMORY, seed >> 8 & 1, 0, 0, 0, 0, 0])?;
+            }
+            // A child with a region that the program fills.
+            2 => {
+                let child = self.makes_slot(p, call::DOMAIN_CREATE, [budget,0, 0, 0, 0, 0, 0, 0])?;
+                let start = USER_BASE as u64 + (seed >> 8) % 4 * 4096;
+                let region = [child, start, 8, abi::access::READ_WRITE, NONE, 0, 0, 0];
+                let region = self.makes_slot(p, call::REGION_CREATE, region)?;
+                self.makes(p, call::REGION_ATTACH, [region, MEMORY, abi::NO_SLOT, 0, 1, 0, 0, 0])?;
+                let page = (seed >> 16) % 8;
+                self.makes(p, call::REGION_MAP, [region, page, 0, seed >> 24 & 1, 1, abi::access::READ_WRITE, 0, 0])?;
+                if seed & 1 << 32 != 0 {
+                    self.makes(p, call::REGION_UNMAP, [region, page, 1, 0, 0, 0, 0, 0])?;
+                }
+            }
+            // A thread on a context with a budget.
+            3 => {
+                let context = self.makes_object(p, abi::kind::CONTEXT)?;
+                let set = [context, abi::sched::RESERVATION, NONE, abi::sched::BUDGET_MIN_NS, 100_000_000, 0, 0, 0];
+                self.makes(p, call::CONTEXT_SET, set)?;
+                let thread = [budget, abi::NO_SLOT, 0, 0, 0, 0, 0, 0];
+                let thread = self.makes_slot(p, call::THREAD_CREATE, thread)?;
+                self.makes(p, call::CONTEXT_BIND, [context, thread, 0, 0, 0, 0, 0, 0])?;
+                let entry = USER_BASE as u64 + 0x40;
+                self.makes(p, call::THREAD_START, [thread, entry, entry + 0x1000, 0, 0, 0, 0, 0])?;
+            }
+            // The serial port the kernel's log goes to, a range in a range,
+            // and bytes from a generator nobody seeded, or the program did.
+            _ => {
+                let range = self.makes_slot(p, call::RANGE_CREATE, [budget, 8, 32, 1, 0, 0, 0, 0])?;
+                self.makes_slot(p, call::RANGE_DERIVE, [range, 8 + (seed >> 8) % 16, 1 + (seed >> 16) % 16, 1, 0, 0, 0, 0])?;
+                let credit = (seed >> 24) % 257;
+                self.makes(p, call::ENTROPY_ADD, [ENTROPY, 32 | credit << abi::entropy::CREDIT_SHIFT, seed, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::ENTROPY_READ, [ENTROPY, abi::entropy::ALLOW_WEAK, 0, 0, 0, 0, 0, 0])?;
+                let (first, count) = COM_PORTS[0];
+                let port = [CONTROL, u64::from(first), u64::from(count), 0, 0, 0, 0, 0];
+                let port = self.makes_slot(p, call::PORTS_CREATE, port)?;
+                self.makes(p, call::CONSOLE_WRITE, [port, (seed >> 32) % 17, 0x0a61_6263, 0, 0, 0, 0, 0])?;
+            }
         }
         Some(())
     }
@@ -844,8 +923,6 @@ impl Driver {
                     args[3] = [1, 4, 1 << 63, args[3]][(seed >> 24) as usize % 4];
                 }
             }
-            // A range around where the faults of `event` are taken, or
-            // beside it, a place to go on at, and now and then none.
             // Regions of a child, around where its threads fault, with memory
             // and an endpoint for a pager.
             call::REGION_CREATE => {
@@ -904,6 +981,15 @@ impl Driver {
                 args[4] %= 3;
                 args[5..].fill(0);
             }
+            call::ENTROPY_READ => {
+                args[0] = ENTROPY;
+                args[1] %= 3;
+            }
+            call::ENTROPY_ADD => {
+                args[0] = ENTROPY;
+                args[1] = 32 | (seed % 258) << abi::entropy::CREDIT_SHIFT;
+                args[6..].fill(0);
+            }
             call::TIME_SET => {
                 args[0] = 6;
                 args[1] = abi::time::EARLIEST + args[1] % (1 << 60);
@@ -916,6 +1002,8 @@ impl Driver {
                 args[4] = [0, 1, 2000, 2060, args[4]][(seed >> 16) as usize % 5];
                 args[5..].fill(0);
             }
+            // A range around where the faults of `event` are taken, or
+            // beside it, a place to go on at, and now and then none.
             call::RECOVER => {
                 let base = USER_BASE as u64;
                 args[0] = base + [0, 0x40, 0x41, 0x80][seed as usize % 4];
@@ -1140,6 +1228,12 @@ fuzz_target!(|data: &[u8]| {
             Action::Fault => (true, u64::MAX),
             Action::Meet => {
                 let whole = d.meet(p, args[5]).is_some();
+                note(action, Some(if whole { status::OK } else { status::INVALID }));
+                d.check();
+                continue;
+            }
+            Action::Chain => {
+                let whole = d.chain(p, args[5]).is_some();
                 note(action, Some(if whole { status::OK } else { status::INVALID }));
                 d.check();
                 continue;
