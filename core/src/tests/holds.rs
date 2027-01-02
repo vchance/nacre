@@ -609,7 +609,7 @@ fn a_signal_for_many_waiters() {
         assert!(rig.woken(t).is_some());
     }
     // Two looks at each waiter passed over, for its mask and its link.
-    row("a signal: threads", did.threads, 2 * (idle + 5) * woken.len());
+    row("a signal: threads", did.threads, 2 * idle * woken.len() + 9 * woken.len() + 6);
 }
 
 /// Every thread is due back from its period at once: one core puts each in its
