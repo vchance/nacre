@@ -3437,12 +3437,18 @@ impl<H: Host> Locked<'_, '_, H> {
             let Some(parent) = self.g.tree.parent(node) else {
                 continue;
             };
-            let parent = self.g.tree.at(parent).and_then(|at| self.capability_at(at));
+            let above = self.g.tree.at(parent);
+            let parent = above.and_then(|at| self.capability_at(at));
             let parent = parent.expect("a parent is somewhere");
             // One of the two may be dead before the other: the object is being
-            // destroyed, a number of its holders a hold (`make_dead`).
+            // destroyed, a number of its holders a hold (`make_dead`). Or one is being deleted, and is dead until its children are
+            // handed up (`make_dead_in_place`).
             let half_dead = (child.object == cap::DEAD) != (parent.object == cap::DEAD);
-            if half_dead {
+            let deleting = |at: usize| at < TABLE_PLACES && self.tables[at / cap::SLOTS].is_deleting(at % cap::SLOTS);
+            let dead = if child.object == cap::DEAD { Some(place) } else { above };
+            if half_dead && dead.is_some_and(deleting) {
+                // Nothing to compare.
+            } else if half_dead {
                 let live = if child.object == cap::DEAD { parent.object } else { child.object };
                 let owner = self.g.objects.owner(live).or_else(|| {
                     let mut devices = self.g.device_objects.iter().flatten();

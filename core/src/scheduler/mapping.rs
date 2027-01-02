@@ -723,28 +723,65 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.tables[d].peek(slot).is_none() {
             return true;
         }
-        // Nothing more is derived from it: what is left gets fewer.
-        let most = self.g.drop_step.1;
-        if self.unblock_within(d, slot, allowance)
-            && !self.g.tree.shed_children(slot_place(d, slot), most).1
-        {
-            self.delete_finish(d, slot);
-            return true;
+        // A later hold may never come: the thread may be stopped (`THREAD_STOP`,
+        // or a `DESTROY` of what pays for it alone). So a hold that leaves
+        // work leaves nobody waiting for the next, and no right.
+        if !self.unblock_within(d, slot, allowance) {
+            self.tell_deleted(d, slot);
+            return false;
         }
-        self.tell_deleted(d, slot);
-        false
+        // Nothing more is derived from it. A child that is deleted meanwhile
+        // leaves it its own children, of which there are fewer places each
+        // time: it comes to an end.
+        let most = self.g.drop_step.1;
+        if self.g.tree.shed_children(slot_place(d, slot), most).1 {
+            self.make_dead_in_place(d, slot);
+            return false;
+        }
+        self.delete_finish(d, slot);
+        true
     }
 
-    /// The capability in `slot` of domain `d` is being deleted and stays for a
-    /// later hold, which may never come: the thread may be stopped
-    /// (`THREAD_STOP`, or a `DESTROY` of what pays for it alone). So whoever
-    /// waits for what it let the domain do is told now, as if it were gone:
-    /// the domain's own threads first, then those at an endpoint that nobody
-    /// can receive from any more. Again in a later hold, it finds nobody.
+    /// The capability in `slot` of domain `d` is being deleted, and mappings
+    /// or pagers are left for a later hold. Whoever waits for what it let the
+    /// domain do is told now, as if it were gone: the domain's own threads
+    /// first, then those at an endpoint that nobody can receive from any more.
+    /// Again in a later hold, it finds nobody.
     fn tell_deleted(&mut self, d: usize, slot: usize) {
         let capability = self.tables[d].peek(slot).expect("it stays");
         self.wake_unheld(d, &capability);
         self.close_deleted(d, slot, &mut Allowance::new((0, 0)));
+    }
+
+    /// The capability in `slot` of domain `d` is being deleted, nothing stands
+    /// in its way, and only children are left to hand up. It lets go of all
+    /// that `delete_finish` would and is dead from now on, as after a
+    /// `DESTROY`: its slot and its node are all that is left of it. So
+    /// whatever the kind, no right outlasts this hold, and the object goes
+    /// with the last of the others.
+    fn make_dead_in_place(&mut self, d: usize, slot: usize) {
+        let capability = self.tables[d].peek(slot).expect("it stays");
+        let object = capability.object;
+        // The last reference to memory, every child being dead too: its pages
+        // are freed by the steps that follow the last hold (`answer_freed`).
+        // Nothing is mapped, and nobody can use it.
+        let last_memory = matches!(self.g.objects.get(object), Some(Object::Memory { .. }))
+            && self.g.objects.references(object) == 1;
+        if capability.kind == Kind::Dead || last_memory {
+            return;
+        }
+        let place = slot_place(d, slot);
+        let node = self.g.tree.node(place).expect("a capability has a node");
+        self.hand_up(node, self.g.tree.parent(node));
+        self.g.leave_holders(place, object);
+        let dead = Capability {
+            object: cap::DEAD,
+            kind: Kind::Dead,
+            slot: 0,
+            ..capability
+        };
+        self.tables[d].replace(slot, dead);
+        self.let_go(d, &capability);
     }
 
     /// The first part of `delete_within`, of the capability in `slot`, which
@@ -998,6 +1035,13 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         self.g.leave_holders(place, capability.object);
         self.g.tree.remove(place);
+        self.let_go(d, &capability);
+    }
+
+    /// `capability` is no longer in domain `d`'s table, or dead there: ends
+    /// all that it alone let the domain do or kept for it, and its reference
+    /// to the object.
+    fn let_go(&mut self, d: usize, capability: &Capability) {
         match capability.kind {
             Kind::Interrupt => self.unbind_through(capability.slot, capability.id),
             Kind::Ports => self.note_ports(d, capability.kind),
@@ -1005,10 +1049,10 @@ impl<H: Host> Locked<'_, '_, H> {
         }
 
         // Before the object can go.
-        self.wake_unheld(d, &capability);
+        self.wake_unheld(d, capability);
         // The last capability to receive from an endpoint closes it, waking
         // every sender and caller still queued.
-        self.note_unreceived(&capability);
+        self.note_unreceived(capability);
         // The last capability to a reply object: whoever waits on it, to be
         // armed or answered, will wait for ever.
         if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {

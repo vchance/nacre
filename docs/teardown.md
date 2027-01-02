@@ -222,12 +222,45 @@ finishes the deletion. Model:
 
 If the deleting thread alone is stopped (`THREAD_STOP`, or a `DESTROY` of the
 budget that pays for it while its domain stays), nobody carries on until the
-next `DELETE` of the slot or the domain's end. So nobody may be left waiting
-for the last hold: the first one that leaves work closes an endpoint that only
-this capability received from, and answers `GONE` to everybody queued there and
-to the domain's own receivers (`tell_deleted`, as `close_ending` does for a
-domain). A page fault queued there fails as its pager's end would fail it. A
-call or a page fault that a receiver has already taken waits for its reply
-object, which the `DELETE` does not touch: it can still be answered. Tests:
-`tests/regions.rs`, the four named `…_is_never_finished`; model:
+next `DELETE` of the slot or the domain's end. So no hold may leave somebody
+waiting for the next, or a right:
+
+- *Mappings, windows or pagers are left* (more than 16, or 512 pages): a hold
+  closes an endpoint that only this capability received from, and answers
+  `GONE` to everybody queued there and to the domain's own receivers
+  (`tell_deleted`, as `close_ending` does for a domain).
+- *Only children are left to hand up*: the capability lets go of everything,
+  the object too, and is dead in its slot, as after a `DESTROY`
+  (`make_dead_in_place`). Later holds move children and free the slot.
+
+When each right ends, if the capability has more children than one hold hands
+up. "First" is the hold that marks it; no call can name it from then on.
+
+| Kind | What it let the domain do | Ends in |
+|---|---|---|
+| Any | Be named in a call | the first |
+| Memory, device memory | Mappings made through it, executable ones too | the first 16 or 512 pages in the first, the rest in the holds after it, before any child is handed up: as before K2 |
+| Memory | DMA windows made through it | the same, a window counted as a mapping |
+| DMA space, the last to it | The windows of the space | the same |
+| Region, the last with `CONTROL` | Its mappings | the same |
+| Endpoint, the last that receives | Receiving; its pagers | the first; the pagers 16 a hold, as before K2 |
+| Notification | Waiting | the first |
+| Interrupt | The binding made through it | the first |
+| Ports | Using the ports | the first |
+| PCI function | Keeping it claimed and attached | the first: it goes with the last of the others |
+| Budget, reservation, thread, domain, service | Keeping the object | the first, likewise |
+| Reply | Answering | the first: none is derived from it |
+
+One reference is kept to the last hold: the last to memory all of whose other
+capabilities are dead. Nothing is mapped and nobody can name it; its pages are
+freed by the steps after that hold, as the call promises.
+
+A call, or a fault that a fault handler has taken, waits for its reply object,
+which the `DELETE` does not touch: it can still be answered
+(`a_fault_already_taken_is_answered_after_the_endpoint_has_gone`). A region's
+page fault, queued or taken, fails with `GONE` when its pager is closed. A
+taken one whose pager is left for a later hold can be answered until then.
+
+Tests: those named `…_is_never_finished` in `tests/regions.rs`,
+`tests/devices.rs` and `tests/dma.rs`; model:
 `loom_a_delete_of_the_last_receiver_in_steps_racing_a_send`.

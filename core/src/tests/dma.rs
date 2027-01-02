@@ -1103,6 +1103,39 @@ fn abandoned_deletes_of_a_space_and_its_function_are_not_a_violation() {
     d.w.rig.check();
 }
 
+/// A function, and a mapping of memory, whose capability has more derived from
+/// it than one hold hands up: the thread that deletes it is stopped after the
+/// first. The capability keeps nothing: what it mapped for the device is gone,
+/// and the function is let go with the last of the others.
+#[test]
+fn a_delete_that_is_never_finished_keeps_no_function_and_no_window() {
+    let mut w = world();
+    let (space, device) = w.attached();
+    let memory = w.memory(1);
+    w.ok(call::DMA_MAP, [space, memory, 0, WRITE]);
+    w.rig.scheduler.global().drop_step = (16, 4);
+    let budget = w.rig.budget(300);
+    let q = w.rig.spawn(&[], budget);
+    let (mine, theirs) = (w.rig.domain(w.p), w.rig.domain(q));
+    let give = |slot| (0..10).map(|_| w.rig.scheduler.give(mine, slot, theirs, rights::ALL)).collect::<Vec<_>>();
+    let (_, devices) = (give(memory), give(device));
+    let p = w.p;
+    let thread = w.rig.second_thread(p);
+    w.rig.delete_and_stop(p, thread, memory, |_| {
+        assert_eq!(writes(EDU, 0), None, "unmapped in the first hold");
+    });
+    let thread = w.rig.second_thread(p);
+    w.rig.delete_and_stop(p, thread, device, |_| {});
+    for slot in devices {
+        w.rig.ok(q, call::DELETE, [slot, 0, 0, 0]);
+    }
+    // Nobody holds the function: it can be claimed again.
+    let (again, _) = w.claim(EDU);
+    w.ok(call::DMA_ATTACH, [space, again, 0, 0]);
+    w.ok(call::DELETE, [device, 0, 0, 0]);
+    w.ok(call::DELETE, [memory, 0, 0, 0]);
+}
+
 #[test]
 fn a_space_held_twice_goes_with_its_last_capability() {
     let mut w = world();

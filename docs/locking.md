@@ -642,7 +642,7 @@ object's capabilities to another's, and it can be locked an object at a time.
 | Operation | Takes |
 |---|---|
 | A new capability to a new object (`ALLOCATE`, `CREATE`, `SPLIT`) | own table; the node hangs from a root nobody else can reach yet |
-| `DERIVE`, `DELETE` | own table, then holders of the object. `DELETE` relinks children in the tree only; it touches no other table |
+| `DERIVE`, `DELETE` | own table, then holders of the object. `DELETE` relinks children in the tree only, 128 a hold; it touches no other table |
 | Transfer in a message, `DOMAIN_GIVE` | both tables ascending, then holders, one object at a time |
 | `REVOKE`, per leaf | below |
 

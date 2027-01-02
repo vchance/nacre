@@ -72,7 +72,8 @@ feature.
 
 - **A largest value is what was seen, not a bound.** A few minutes of one load
   does not reach the longest path the tables allow (`docs/realtime.md`
-  section 7: a `DESTROY` of what pays for the caller, `settle`, a reseed of the entropy pool are not provoked here).
+  section 7: a `DESTROY` of what pays for the caller, `settle`, a reseed of the
+  entropy pool are not provoked here).
 - **SMIs, and whatever else the firmware or the CPU does unseen** (a change of
   frequency, the exit from a deep sleep state, a slow MSR or TLB flush): their
   time is in the figures, and nothing says that it was them. A large figure on

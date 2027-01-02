@@ -512,19 +512,8 @@ fn stopped_in_a_delete(in_the_way: fn(&mut Client, u64, usize), receives: bool) 
     let (mine, theirs) = (c.rig.domain(c.p), c.rig.domain(q));
     let way = c.rig.scheduler.give(mine, endpoint, theirs, rights::SEND);
     in_the_way(&mut c, endpoint, theirs);
-    let mut thread = || {
-        let cap = c.rig.ok(c.p, call::THREAD_CREATE, [B, abi::NO_SLOT, 0, 0])[1];
-        c.rig.ok(c.p, call::THREAD_START, [cap, USER_BASE as u64, BASE, 5]);
-        let object = c.rig.object_in(c.p, cap).unwrap();
-        let t = match c.rig.scheduler.global().objects.get(object) {
-            Some(&Object::Thread { slot, .. }) => slot,
-            _ => panic!("not a thread"),
-        };
-        let run = c.rig.world.take_run(c.rig.scheduler.id(t)).expect("queued by the start");
-        assert!(c.rig.scheduler.admit(run.id(), 1).is_some());
-        (cap, t)
-    };
-    let ((cap, deleter), (_, receiver)) = (thread(), thread());
+    let deleter = c.rig.second_thread(c.p);
+    let (_, receiver) = c.rig.second_thread(c.p);
     let none = crate::scheduler::NONE;
     let send = [way, 0, none, NEVER];
     let waiter = if receives { receiver } else { q };
@@ -536,22 +525,13 @@ fn stopped_in_a_delete(in_the_way: fn(&mut Client, u64, usize), receives: bool) 
         c.rig.call(q, call::SEND, send)
     };
     assert_eq!(waits, Outcome::Blocked);
-    c.rig.paused = true;
-    c.rig.core = 1;
-    assert_eq!(c.rig.call(deleter, call::DELETE, [endpoint, 0, 0, 0]), Outcome::Blocked);
     c.rig.core = 0;
-    assert_eq!(c.rig.woken(waiter), Some([status::GONE, 0, 0]), "told in the first hold");
-    c.rig.check();
-    let id = c.rig.scheduler.id(deleter);
-    assert_eq!(c.rig.call(c.p, call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Blocked);
-    c.rig.scheduler.interrupted(id);
-    c.rig.collect();
-    assert_eq!(c.rig.woken(c.p), Some([status::OK, 0, 0]));
-    assert!(c.rig.object_in(c.p, endpoint).is_some(), "nobody carries on");
+    c.rig.delete_and_stop(c.p, deleter, endpoint, |rig| {
+        assert_eq!(rig.woken(waiter), Some([status::GONE, 0, 0]), "told in the first hold");
+    });
     assert_eq!(c.rig.call(q, call::SEND, send), failed(status::GONE));
     c.rig.check();
     // Whoever does finishes it.
-    c.rig.paused = false;
     c.rig.ok(c.p, call::DELETE, [endpoint, 0, 0, 0]);
     assert!(c.rig.object_in(c.p, endpoint).is_none());
     c.rig.check();

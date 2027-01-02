@@ -702,9 +702,9 @@ calls. Built so:
   which keeps `user::delete` as it was. A thread stopped in the middle
   (`THREAD_STOP`, or a `DESTROY` of the budget that pays for the thread alone)
   leaves the capability being deleted, for the next `DELETE` of the slot or the
-  domain's end. Nobody waits for that: a hold that leaves work first wakes the
-  threads that wait for what only this capability let the domain do, and closes
-  an endpoint that nobody else receives from (`tell_deleted`).
+  domain's end. Nobody waits for that, and no right but what is still mapped
+  outlasts the first hold (docs/teardown.md, "A capability that is being
+  deleted").
 - **Who else changed.** A domain's end marks all its capabilities being
   deleted, removes at once those with nothing mapped, and leaves the rest to
   `free_domain_step`, which unmaps along the domain's ring within the same
