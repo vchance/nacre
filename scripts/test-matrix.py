@@ -20126,8 +20126,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
-SAVE_USBROOT_PLACES = 29
+SAVE_PLACES = 24  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was, and (was 25) the list capability held until the shell starts
+SAVE_USBROOT_PLACES = 28  # 29 before the list endpoint took a place
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
