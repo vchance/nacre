@@ -276,7 +276,7 @@ fn programs_go_on_and_cannot_take_the_room() {
                 Err(e) => panic!("{n}: {e:?}"),
             }
         }
-        match fs.move_some(Slice { blocks: 2, pieces: 2 }).unwrap() {
+        match fs.move_some(Slice { blocks: 1, pieces: 1 }).unwrap() {
             Moving::More => {}
             Moving::Done => break,
             other => panic!("{n}: {other:?}, {:?}", fs.separation()),

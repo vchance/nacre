@@ -813,7 +813,7 @@ mod tests {
     /// that runs out part of the way fails the pool.
     #[test]
     fn what_a_move_has_taken_is_asked_for_with_every_change() {
-        any_room_is_enough(&scattered(), 1);
+        any_room_is_enough(&scattered(), 0..60);
     }
 
     /// The same where what moves was moved here before, block by block, and now
@@ -851,7 +851,8 @@ mod tests {
         fill(&mut fs, "short", 12, 3000);
         fs.join(MemDevice::new(26000), [3; 16]).unwrap();
         let images: Vec<Vec<u8>> = fs.into_devices().into_iter().map(MemDevice::into_image).collect();
-        any_room_is_enough(&images, 3);
+        // Where it is refused or only just enough, and some that are more.
+        any_room_is_enough(&images, (0..32).step_by(4).chain(32..64).chain((64..90).step_by(4)));
     }
 
     /// Nodes that do not read, and that the cache does not have: nothing is
@@ -907,9 +908,9 @@ mod tests {
     /// Moves until much is taken and no root names it. Then, with every number
     /// of places for nodes that is enough for the checkpoint that is due, a
     /// removal is done or refused, and never fails the pool.
-    fn any_room_is_enough(images: &[Vec<u8>], step: usize) {
+    fn any_room_is_enough(images: &[Vec<u8>], numbers: impl Iterator<Item = u64>) {
         let (mut done, mut refused) = (0, 0);
-        for places in (0..60u64).step_by(step) {
+        for places in numbers {
             let devices = images.iter().cloned().map(MemDevice::from_image).collect();
             let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
             let (root, id) = (fs.root(), fs.parts()[0].id);
