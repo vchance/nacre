@@ -130,27 +130,36 @@ fn removals_go_on_while_history_is_left_to_give_up() {
 /// fails the pool.
 #[test]
 fn a_commit_is_given_up_only_where_there_is_room() {
-    let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
-    let mut names = Vec::new();
-    while names.len() < 3000 && put(&mut fs, &format!("s{}", names.len()), BLOCK, None).is_ok() {
-        names.push(format!("s{}", names.len()));
-    }
-    let head = fs.head();
-    fs.pin("all", head).unwrap();
-    fs.checkpoint().unwrap();
-    for name in names.iter().step_by(2).take(1500) {
-        let _ = remove(&mut fs, name, Durability::Atomic);
-    }
-    let checkpointed = fs.checkpoint();
-    fs.unpin("all").unwrap();
     let (mut dropped, mut no_room) = (0, 0);
-    for commit in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
-        let done = fs.drop_commit(commit);
-        dropped += u64::from(done.is_ok());
-        no_room += u64::from(done == Err(Error::NoSpace));
-        assert!(!fs.info().failed, "dropping {commit}: {done:?} ({} names, {checkpointed:?})", names.len());
+    // How much is free when nothing more is taken differs with the ballast.
+    for ballast in 0..if common::short() { 4 } else { 24 } {
+        let mut fs = Fs::format(MemDevice::new(2048), options()).unwrap();
+        put(&mut fs, "ballast", (1 + ballast) * BLOCK, None).unwrap();
+        let mut names = Vec::new();
+        while put(&mut fs, &format!("s{}", names.len()), BLOCK, None).is_ok() {
+            names.push(format!("s{}", names.len()));
+        }
+        let head = fs.head();
+        if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
+            assert!(!fs.info().failed, "ballast {ballast}: the pin");
+            continue;
+        }
+        for name in names.iter().step_by(2) {
+            let _ = remove(&mut fs, name, Durability::Atomic);
+        }
+        let checkpointed = fs.checkpoint();
+        if fs.unpin("all").is_err() {
+            assert!(!fs.info().failed, "ballast {ballast}: the unpin, after {checkpointed:?}");
+            continue;
+        }
+        for commit in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
+            let done = fs.drop_commit(commit);
+            dropped += u64::from(done.is_ok());
+            no_room += u64::from(done == Err(Error::NoSpace));
+            assert!(!fs.info().failed, "ballast {ballast}, dropping {commit}: {done:?} ({} names, {checkpointed:?})", names.len());
+        }
     }
-    println!("{dropped} dropped, {no_room} without room, {} names", names.len());
+    println!("{dropped} dropped, {no_room} without room");
     assert!(no_room > 0, "every drop had room: the case was not met");
 }
 

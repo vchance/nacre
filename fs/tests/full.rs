@@ -144,7 +144,7 @@ fn a_dropped_commit_leaves_no_block_without_an_owner_after_a_restart() {
 /// A removal that is refused for space leaves the counts right.
 #[test]
 fn a_refused_removal_leaves_no_block_without_an_owner() {
-    let mut refused = 0;
+    let (mut done, mut refused) = (0, 0);
     for ballast in 0..60 {
         let mut fs = Fs::format(MemDevice::new(384), options()).unwrap();
         if ballast > 0 && put(&mut fs, "ballast", ballast * BLOCK).is_err() {
@@ -154,13 +154,27 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
         while files < 400 && put(&mut fs, &format!("s{files}"), BLOCK).is_ok() {
             files += 1;
         }
-        for n in 0..files.min(6) {
+        // While all of this is kept a removal frees nothing, and each needs
+        // blocks of its own.
+        let head = fs.head();
+        if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
+            continue;
+        }
+        let before = refused;
+        for n in (0..files).take_while(|n| *n < 400) {
             fs = again(&fs);
-            refused += usize::from(remove(&mut fs, &format!("s{n}")).is_err());
+            match remove(&mut fs, &format!("s{n}")) {
+                Ok(()) => done += 1,
+                Err(Error::NoSpace) => refused += 1,
+                Err(e) => panic!("ballast {ballast}, remove {n}: {e:?}"),
+            }
             sound(&mut fs).unwrap_or_else(|e| panic!("ballast {ballast}, remove {n}: {e}"));
+            if refused > before + 3 {
+                break;
+            }
         }
     }
-    println!("{refused} removals refused");
+    println!("{done} removals done, {refused} refused");
     assert!(refused > 0, "no removal was refused: the case was not met");
 }
 
