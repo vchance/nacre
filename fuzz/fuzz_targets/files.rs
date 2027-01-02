@@ -684,6 +684,7 @@ struct Client {
 }
 
 struct Parked {
+    /// The checkpoint its answer waits for: the next, or the last if nothing was unsaved.
     target: u64,
     /// The handle the create it is was given.
     handle: Option<u64>,
@@ -832,6 +833,18 @@ impl Rig {
         let out = self.service.fs().map(what);
         self.driver.plan.quiet.set(false);
         out
+    }
+
+    /// After a request that only asks about the volume: it holds what it held.
+    /// Where something on the drive is damaged, a file may not read.
+    fn as_before(&mut self, what: &str) {
+        if self.lies() > 0 {
+            return;
+        }
+        let head = self.head.clone();
+        if let Some(Err(error)) = self.look(|fs| holds(fs, &head)) {
+            panic!("{what} changed the volume: {error}");
+        }
     }
 
     /// The pool was opened again: it holds the model at its checkpoint, with
@@ -1035,8 +1048,16 @@ impl Rig {
         }
         match submitted {
             Submitted::Parked => {
-                let target = self.service.pool_sequence() + 1;
+                // With nothing unsaved it waits for the take-over alone (format note, 7.3), which writes no new root. Then it may
+                // have changed nothing either.
+                let unsaved = self.service.fs().is_none_or(|fs| fs.unsaved());
+                let target = self.service.pool_sequence() + u64::from(unsaved);
+                let before = (!unsaved).then(|| self.head.clone());
+                // Not on the pool's word alone: what was answered before is in its last checkpoint.
+                let last = self.at.keys().next_back().copied().unwrap_or(0);
+                assert!(unsaved || last <= target, "nothing is unsaved, and {last} is not written");
                 let out = self.judge(&call, None, target);
+                assert!(before.is_none_or(|before| before == self.head), "a change is parked, and the pool has nothing unsaved");
                 let client = self.clients[slot].as_mut().expect("a request with no session was parked");
                 client.waiting = Some(ticket);
                 let generation = self.service.generation();
@@ -1270,6 +1291,23 @@ impl Rig {
 
         match op {
             op::INFO => {}
+            op::VOLUME => {
+                let name = options().name;
+                assert!(out.len() == 16 + name.len() && out[..16] == options().pool && out[16..] == *name.as_bytes(), "the volume's identifier and name: {out:?}");
+                assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
+                self.as_before("VOLUME");
+            }
+            // The volume has one partition here, all of it in use, and it stays.
+            op::PARTS => {
+                let line = proto::PartLine::decode(out.as_slice().try_into().expect("one partition"));
+                let blocks = self.driver.drive.borrow().blocks();
+                let in_use = nacre_fs::format::PartState::InUse as u64;
+                assert_eq!((line.blocks, line.left, line.state), (blocks, 0, in_use), "the partition");
+                assert_eq!(words[0], out.len() as u64, "the partitions");
+                assert!(words[1] <= words[2] && words[2] < blocks, "{} blocks free, {} for data, of {blocks}", words[1], words[2]);
+                assert_eq!(words[3], self.service.generation(), "PARTS of another generation");
+                self.as_before("PARTS");
+            }
             op::LOOKUP => {
                 let dir = held(&client, a);
                 need(&dir, Rights::LOOKUP, "lookup");
@@ -1663,6 +1701,7 @@ impl Rig {
             assert_eq!(client.waiting.take(), Some(flushed.ticket));
             if flushed.reply.status == status::OK {
                 assert!(self.service.pool_sequence() >= parked.target, "OK before the checkpoint");
+                assert!(self.service.fs().is_some_and(|fs| !fs.durable_pending()), "OK with something not known to be on the drive");
                 // A change that changed nothing may have made no checkpoint.
                 self.durable = self.durable.max(parked.target.min(self.service.pool_sequence()));
                 if let Some(handle) = parked.handle {

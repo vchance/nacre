@@ -228,7 +228,8 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     fn put_context(&mut self, id: ObjectId, context: Context) {
-        self.keep(id, &context);
+        let payer = self.context_of(id).and_then(|stored| stored.payer);
+        self.keep(id, payer, &context);
         if let Some(object) = self.g.objects.get_mut(id) {
             *object = Object::Context {
                 priority: context.priority,
@@ -249,14 +250,25 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Keeps `context.kept` for `id`, or forgets what was kept.
-    fn keep(&mut self, id: ObjectId, context: &Context) {
-        for entry in &mut self.g.kept {
-            tally::links(1);
-            if entry.is_some_and(|(of, _)| of == id) {
-                *entry = None;
+    /// Keeps `context.kept` for `id`, or forgets what was kept. `payer` is who
+    /// pays as the object says so far: what was kept is in that domain's
+    /// places and nowhere else, as this puts it there, and a domain that ends
+    /// empties its places (`surrender_places`) before its contexts change
+    /// hands.
+    fn keep(&mut self, id: ObjectId, payer: Option<(usize, u32)>, context: &Context) {
+        if let Some((d, _)) = payer {
+            for entry in &mut self.g.kept[places(d)] {
+                tally::links(1);
+                if entry.is_some_and(|(of, _)| of == id) {
+                    *entry = None;
+                }
             }
         }
+        #[cfg(any(test, feature = "fake"))]
+        assert!(
+            self.g.kept.iter().flatten().all(|&(of, _)| of != id),
+            "a record of {id:?} outside its payer's places"
+        );
         let (Some(kept), Some((d, _))) = (context.kept.filter(|_| context.unstarted), context.payer)
         else {
             return;
@@ -684,7 +696,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // Nothing to fit, so nothing to refuse.
             let _ = self.recount(id, Some(&context), unstarted, ran, None, now);
             // Its record's place is free for the next.
-            self.keep(id, &Context { kept: None, ..context });
+            self.keep(id, context.payer, &Context { kept: None, ..context });
         }
     }
 
