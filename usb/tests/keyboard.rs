@@ -1,7 +1,7 @@
 //! The boot keyboard's reports and the boot options (`docs/design-usb.md` U9),
 //! with reports and words that a stranger could write.
 
-use nacre_usb::hid::{CODES_MAX, Keyboard, REPEAT_DELAY_NS, REPEAT_NS};
+use nacre_usb::hid::{CODES_MAX, Keyboard, MOUSE_BYTES, Motion, REPEAT_DELAY_NS, REPEAT_NS, mouse_report};
 use nacre_usb::bind::PortPath;
 use nacre_usb::options::{Options, Refused, parse};
 
@@ -214,7 +214,8 @@ fn the_port_is_named_only_by_a_word_that_is_understood() {
         cut: false,
         unknown: false,
         keyboard: Ok(None),
-        net: Ok(None)
+        net: Ok(None),
+        mouse: Ok(None)
     });
     let at = |text| Ok(PortPath::parse(text));
     assert_eq!(keyboard("usb-keyboard=5"), at("5"));
@@ -265,4 +266,28 @@ fn the_network_port_is_named_by_the_same_rule() {
     assert_eq!(parse(b"usb-net=04 usb-net=4").net, Err(Refused::NetNotAPath));
     assert_eq!(parse(b"usb-net= usb-keyboard=2").net, Err(Refused::NetNotAPath));
     assert_eq!(parse(b"").net, Ok(None));
+}
+
+#[test]
+fn the_mouse_port_is_named_by_the_same_rule() {
+    let named = parse(b"usb-keyboard=2 usb-mouse=3.1\n");
+    assert_eq!(named.mouse, Ok(PortPath::parse("3.1")));
+    assert_eq!(named.keyboard, Ok(PortPath::parse("2")));
+    assert!(!named.unknown);
+    assert_eq!(parse(b"usb-mouse=4 # usb-mouse=5").mouse, Ok(PortPath::parse("4")));
+    assert_eq!(parse(b"usb-mouse=4\nusb-mouse=5").mouse, Err(Refused::MouseTwice));
+    assert_eq!(parse(b"usb-mouse=04 usb-mouse=4").mouse, Err(Refused::MouseNotAPath));
+    assert_eq!(parse(b"usb-mouse= usb-keyboard=2").mouse, Err(Refused::MouseNotAPath));
+    assert_eq!(parse(b"").mouse, Ok(None));
+}
+
+#[test]
+fn a_mouse_report_is_its_first_three_bytes() {
+    // Fewer than three change nothing, whatever they hold.
+    for length in 0..MOUSE_BYTES {
+        assert_eq!(mouse_report(&[0xff; 2][..length]), None);
+    }
+    assert_eq!(mouse_report(&[1, 2, 0xfd]), Some(Motion { buttons: 1, dx: 2, dy: -3 }));
+    // Three buttons and no more, and what is after the third byte is a device's own.
+    assert_eq!(mouse_report(&[0xff, 0x80, 0x7f, 5, 6]), Some(Motion { buttons: 7, dx: -128, dy: 127 }));
 }

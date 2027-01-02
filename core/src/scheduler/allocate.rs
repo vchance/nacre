@@ -139,6 +139,7 @@ impl<H: Host> Scheduler<H> {
 
 impl<H: Host> Scheduler<H> {
     pub(super) fn making(&self, t: usize) -> Guard<'_, Making<H>> {
+        tally::threads(1);
         self.making[t].lock_rank(rank::PAGES | t as u32)
     }
 

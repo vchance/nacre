@@ -276,7 +276,9 @@ impl Sessions {
         // What a class driver is told of: a stick's two bulk endpoints, or a
         // keyboard's interrupt endpoint and no other.
         let endpoints = match grant.kind() {
-            nacre_usb::bind::Kind::Keyboard => grant.interrupt_in().map(|e| (e.address, e.packet_size, 0, 0)),
+            nacre_usb::bind::Kind::Keyboard | nacre_usb::bind::Kind::Mouse => {
+                grant.interrupt_in().map(|e| (e.address, e.packet_size, 0, 0))
+            }
             _ => grant.bulk_in().zip(grant.bulk_out()).map(|(i, o)| (i.address, i.packet_size, o.address, o.packet_size)),
         };
         let (Some((bulk_in, in_size, bulk_out, out_size)), Ok(lend)) = (endpoints, lend) else {

@@ -328,3 +328,23 @@ proptest! {
         common::invariants::terminal(&script);
     }
 }
+
+#[test]
+fn what_is_marked_is_copied_and_output_takes_the_mark_away() {
+    let mut terminal = console::terminal::Terminal::<64, 64>::new();
+    terminal.resize(8, 4);
+    b"ab cd\r\nef\r\nghij".iter().for_each(|&b| terminal.feed(b));
+    let mut out = [0; 32];
+    assert_eq!(terminal.selected(&mut out), 0, "no mark");
+    // Given backwards: from the `d` to the `h`, blanks at a line's end left out.
+    terminal.select((1, 2), (4, 0));
+    let len = terminal.selected(&mut out);
+    assert_eq!(&out[..len], b"d\nef\ngh");
+    // No more than there is room for, and a place beyond the screen is its edge.
+    assert_eq!(terminal.selected(&mut out[..3]), 3);
+    terminal.select((0, 0), (99, 99));
+    let len = terminal.selected(&mut out);
+    assert_eq!(&out[..len], b"ab cd\nef\nghij\n");
+    terminal.feed(b'k');
+    assert_eq!(terminal.selected(&mut out), 0);
+}

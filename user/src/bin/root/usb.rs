@@ -229,6 +229,12 @@ pub fn there(control: u64) -> bool {
         .any(|f| f.class == CLASS && f.reason == 0 && confined(f.quality & (CONFINED | WEAKER | TRUSTED)))
 }
 
+/// Whether the boot options name a mouse's port.
+#[cfg(not(feature = "usb-report"))]
+pub fn mouse_named(boot: &Boot) -> bool {
+    matches!(nacre_usb::options::parse(boot.image("options")).mouse, Ok(Some(_)))
+}
+
 /// Whether the boot options name a keyboard's port.
 #[cfg(not(feature = "usb-report"))]
 pub fn keyboard_named(boot: &Boot) -> bool {
@@ -251,7 +257,7 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
     for slot in [control, abi::boot::ENTROPY_SLOT as u64, abi::boot::CLOCK_SLOT as u64] {
         delete(slot).map_err(|_| "could not delete")?;
     }
-    serve(boot, function, memory, pages, None, false, false)
+    serve(boot, function, memory, pages, None, None, false, false)
 }
 
 /// Starts `xhci` on a controller that was claimed and supervises it and the
@@ -259,21 +265,24 @@ pub fn run(boot: &Boot, control: u64) -> Result<(), &'static str> {
 /// endpoint with the badge that may send `KEYS`, if a keyboard may type.
 /// `typing`: there is a shell to type into, so that a keyboard which types
 /// nothing is said. `network`: the network's supervisor is at the other end of
-/// the link, for the adapter `usb-net=` names.
+/// the link, for the adapter `usb-net=` names. `pointer`: the console's
+/// endpoint with the badge that may send `POINTER`, if a mouse may move it.
 #[cfg(not(feature = "usb-report"))]
+#[allow(clippy::too_many_arguments)]
 pub fn serve(
     boot: &Boot,
     function: u64,
     memory: u64,
     pages: usize,
     console: Option<u64>,
+    pointer: Option<u64>,
     typing: bool,
     network: bool,
 ) -> Result<(), &'static str> {
     let options = nacre_usb::options::parse(boot.image("options"));
     #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
     let mut keyboard = match (options.keyboard, console) {
-        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console)?),
+        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console, false)?),
         (Err(refused), _) => {
             println!("root: usb: {}", refused.sentence());
             None
@@ -291,6 +300,20 @@ pub fn serve(
         keyboard.ends_when_typing =
             boot.image("options").split(u8::is_ascii_whitespace).any(|word| word == b"usbroot-ends");
     }
+    // The mouse's port, by the same rule; a kernel with no `usbmouse` says
+    // nothing of one.
+    let mouse = match (options.mouse, pointer) {
+        (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console, true)?),
+        (Err(refused), Some(_)) => {
+            println!("root: usb: {}", refused.sentence());
+            None
+        }
+        (Ok(Some(_)), None) if typing => {
+            println!("root: usb: usb-mouse= is given, but this kernel has no USB mouse");
+            None
+        }
+        _ => None,
+    };
     let adapter = match options.net {
         Ok(Some(port)) if network => netlink::NetLink::new(port.word()),
         _ => None,
@@ -302,7 +325,7 @@ pub fn serve(
     });
     let wake = create_notification(BUDGET).map_err(|_| "no notification")?;
     LISTS.with(wake, |Store { lists, lost }| {
-        supervise::run(boot, function, memory, pages, lists, lost, keyboard, typing, adapter)
+        supervise::run(boot, function, memory, pages, lists, lost, keyboard, mouse, typing, adapter)
     })
 }
 
@@ -519,6 +542,7 @@ fn print(r: &Record) {
         verdict::HUB => "hub, bound",
         verdict::NOT_SERVED => "not served, listed only",
         verdict::PORT_NOT_NAMED => "port not named, listed only",
+        verdict::MOUSE => "mouse, bound",
         verdict::SECOND => "second of its kind, listed only",
         verdict::PART => "part of the adapter",
         verdict::ADAPTERS_PORT => "kept for a network adapter",

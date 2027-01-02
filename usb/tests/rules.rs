@@ -17,6 +17,7 @@ fn named() -> Named {
     Named {
         keyboard: Some(port()),
         net: Some(port()),
+        mouse: None,
     }
 }
 
@@ -229,7 +230,8 @@ fn what_serving_needs() {
     assert!(serves(&kbd, &|_| ()));
     for (from, to) in [
         ("03010100", "03000100"),
-        ("03010100", "03010200"),
+        // No such boot protocol (2 is a mouse's).
+        ("03010100", "03010300"),
         ("07058103080007", "07058103070007"),
         ("07058103", "07050103"),
     ] {

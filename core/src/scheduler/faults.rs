@@ -42,7 +42,7 @@ use crate::pager;
 mod reference;
 
 /// A bit for each domain.
-type Domains = u32;
+type Domains = u64;
 const _: () = assert!(MAX_DOMAINS <= Domains::BITS as usize);
 
 /// What a search for answerable faults needs of the tables and the threads,
@@ -66,7 +66,8 @@ impl Search {
     /// that is not waiting for a handler or is among `good`.
     fn answerable(&self, holders: Domains, good: u64) -> bool {
         let stuck = self.faulted & !good;
-        self.threads.iter().enumerate().any(|(d, &threads)| {
+        every_domain().any(|d| {
+            let threads = self.threads[d];
             holders & 1 << d != 0 && (threads == 0 || threads & !stuck != 0)
         })
     }
@@ -684,8 +685,8 @@ impl<H: Host> Locked<'_, '_, H> {
             };
             search.waiting |= 1 << t;
         }
-        for (d, table) in self.tables.iter().enumerate() {
-            for (_, c) in table.iter() {
+        for d in every_domain() {
+            for (_, c) in self.tables[d].iter() {
                 match c.kind {
                     Kind::Endpoint if c.rights & rights::RECEIVE != 0 => {
                         if asked == Some(c.slot) {
@@ -702,7 +703,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let thread = s.thread(t);
             if thread.alive && !thread.dying {
                 search.threads[thread.domain] |= 1 << t;
@@ -874,11 +875,11 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         loop {
             let due = |t: &usize| self.g.pending[*t].is_some();
-            let first = (0..MAX_THREADS)
+            let first = every_thread()
                 .filter(due)
                 .find(|&t| s.thread(t).pager.is_some())
                 .or_else(|| {
-                    (0..MAX_THREADS)
+                    every_thread()
                         .filter(due)
                         .find(|&t| self.g.pending[t] != Some(Pending::Redeliver))
                 });
@@ -891,7 +892,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let Some(t) = lost else {
                 return taken
                     .into_iter()
-                    .chain(0..MAX_THREADS)
+                    .chain(every_thread())
                     .find(|&t| self.g.pending[t].is_some());
             };
             self.take_back(t);

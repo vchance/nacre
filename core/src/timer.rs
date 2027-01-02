@@ -25,6 +25,7 @@
 
 use crate::scheduler::ThreadId;
 use crate::sync::{SpinLock, rank};
+use crate::tally;
 use crate::sync::atomic::AtomicU64;
 use crate::sync::atomic::Ordering::{Acquire, Release};
 
@@ -95,6 +96,7 @@ impl<const N: usize> Queue<N> {
         let at = self
             .position(|e| e.deadline > entry.deadline)
             .unwrap_or(self.length);
+        tally::links(self.length - at);
         self.entries.copy_within(at..self.length, at + 1);
         self.entries[at] = Some(entry);
         self.length += 1;
@@ -103,11 +105,13 @@ impl<const N: usize> Queue<N> {
     fn position(&self, wanted: impl Fn(&Entry) -> bool) -> Option<usize> {
         self.entries[..self.length]
             .iter()
+            .inspect(|_| tally::links(1))
             .position(|e| e.as_ref().is_some_and(&wanted))
     }
 
     fn remove(&mut self, at: usize) -> Entry {
         let entry = self.entries[at].expect("an entry is there");
+        tally::links(self.length - at);
         self.entries.copy_within(at + 1..self.length, at);
         self.length -= 1;
         self.entries[self.length] = None;
