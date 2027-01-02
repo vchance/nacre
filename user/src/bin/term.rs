@@ -440,6 +440,9 @@ fn main(argument: usize) {
     let mut due = NEVER;
     loop {
         let received = receive(SERVICE, current, 2, due);
+        if let Ok(got) = &received {
+            println!("dbg: got {:x} badge {:x}", got.message.label, got.badge);
+        }
         let now = clock();
         let (held, dirty) = STATE.with(lock, |state| {
             let mut held = false;

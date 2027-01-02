@@ -185,11 +185,13 @@ pub fn add_text(number: u32, name: &str) -> Option<Made> {
         return None;
     };
     let lent = derive(TERM, rights::SEND | rights::GRANT, u64::from(number)).ok();
+    user::println!("dbg: added, asking term");
     // Before `term` is asked: a window it took on after the shell gave up is
     // then still asked about, and goes.
     TEXT.fetch_or(1 << made.place, SeqCst);
     let deadline = clock().saturating_add(OPENING);
     let shown = ask(TERM, Request::Open { number }, [Some(desk), Some(console)], deadline) == Some(Reply::Done);
+    user::println!("dbg: term answered {shown}");
     // `term` has its own: these are not revoked, only forgotten.
     for slot in [desk, console] {
         let _ = delete(slot);

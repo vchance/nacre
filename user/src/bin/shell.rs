@@ -1297,11 +1297,13 @@ impl Jobs {
                 return Err(why(error));
             }
         };
+        println!("dbg: start {name}");
         // A text program's console is a window of its own where `--term`
         // asked for one, or where the command was typed in the shell's pane.
         let text = start.console
             && self.argument & user::link::shell::WITH_TERM != 0
             && (self.term_asked || desktop::from_pane());
+        println!("dbg: text {text}");
         // Its window is there, at the console and in the picture, before it runs.
         let window = match (start.window, text) {
             (false, false) => None,
