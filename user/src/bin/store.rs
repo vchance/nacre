@@ -20,7 +20,7 @@ use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, Unflushed};
 use nacre_files::open::{holds, volume_of, Holds};
 use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, BLOCK};
-use nacre_store::free::{self, Free, FREE_BADGE};
+use nacre_store::free::{self, Free, FREE_BADGE, USED_AT};
 use nacre_store::{choose, may_look, partitions_from, same_volume, Range, INFO_NACRE, INFO_OTHERS_SHIFT, NACRE_POOL, PARTS_MOST};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
@@ -188,6 +188,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     for one in &free {
         println!("store: partition {} is in no volume in use", one.number);
     }
+    let used = free::used(&found, &parts);
     // The range capability makes ranges and nothing else. Probed with calls
     // that do nothing when answered (`SHUTDOWN` and `RELEASE` are not fired
     // at a live driver, even to be refused).
@@ -205,7 +206,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     for (place, range) in ranges[1..].iter_mut().zip(parts) {
         *place = Some(range);
     }
-    serve(&ranges, &free, chosen.alone, logical_usize, flags)
+    serve(&ranges, &free, &used, chosen.alone, logical_usize, flags)
 }
 
 /// Reads whole logical blocks of the disk through this program's buffer,
@@ -306,7 +307,7 @@ struct Session {
 }
 
 /// `alone`: the pool is the disk's only partition of its type.
-fn serve(ranges: &[Option<Range>; RANGES_MOST], free: &[Free], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; RANGES_MOST], free: &[Free], used: &[Free], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
     let mut sessions: [Option<Session>; RANGES_MOST] = [const { None }; RANGES_MOST];
@@ -374,7 +375,12 @@ fn serve(ranges: &[Option<Range>; RANGES_MOST], free: &[Free], alone: bool, logi
             // The free partition of this place, and how many there are.
             drop_slot(brought);
             let count = free.len() as u64;
-            let words = match usize::try_from(incoming.message.words[0]).ok().and_then(|at| free.get(at)) {
+            let at = incoming.message.words[0];
+            let (list, at) = match at.checked_sub(USED_AT) {
+                Some(at) => (used, at),
+                None => (free, at),
+            };
+            let words = match usize::try_from(at).ok().and_then(|at| list.get(at)) {
                 Some(one) => [u64::from(one.number), one.start, one.blocks, count],
                 None => [0, 0, 0, count],
             };

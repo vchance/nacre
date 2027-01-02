@@ -1422,6 +1422,11 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         capabilities[count + 1] = give(off.answer, user::link::shell::OFF_ANSWER, WAIT, 0);
         argument |= user::link::shell::WITH_OFF;
         count += 2;
+        if let Some(parts) = off.parts {
+            capabilities[count] = give(off.ask, user::link::shell::PARTS_SIGNAL, SIGNAL, supervise_storage::ASK_PARTS);
+            capabilities[count + 1] = give(parts, user::link::shell::PARTS, SEND, 0);
+            count += 2;
+        }
     }
     if let Some(network) = terminal.network {
         capabilities[count] = give(network, user::link::shell::NETWORK, SEND | GRANT, 0);
@@ -2345,7 +2350,8 @@ fn virtio_steps(
         wait_ended(files, "the file service did not end")?;
         delete(files).map_err(|_| "virtio-blk could not delete")?;
         let ranges = take_ranges(data_cap, more);
-        let free = ranges.as_ref().map_or(nacre_store::free::Record::NONE, |ranges| free_partitions(client_ep, driver_ep, ranges));
+        let unknown = supervise_storage::Partitions::UNKNOWN;
+        let partitions = ranges.as_ref().map_or(unknown, |ranges| partitions(client_ep, driver_ep, ranges));
         domain_end(store).map_err(|_| "storage manager did not end")?;
         wait_ended(store, "storage manager did not end")?;
         // Its session and the file service's first, as below. The supervisor
@@ -2373,7 +2379,7 @@ fn virtio_steps(
         let ranges = ranges?;
         // The supervisor has the driver and its budget from here.
         kept[2] = None;
-        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, free, terminal).0;
+        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, partitions, terminal).0;
     }
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
@@ -2486,7 +2492,7 @@ fn virtio_steps(
             // (`docs/restart-r5.md`). What is running comes back.
             let first = driver.take().ok_or("no driver")?;
             let (result, outcome) =
-                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, nacre_store::free::Record::NONE, terminal);
+                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, supervise_storage::Partitions::UNKNOWN, terminal);
             driver = outcome.driver;
             // What came back may be another instance, on a budget of its own.
             kept[2] = driver.as_ref().map(|d| d.budget);
@@ -2561,10 +2567,10 @@ fn pin_first(data_cap: u64, driver_ep: u64, part: u32) -> Result<usize, &'static
 /// checked against the drive's size, as its driver says it, and everything in
 /// use on it: the volume's `ranges` and the EFI partition
 /// (`docs/design-strands.md` 7.1). Nothing is believed of a record that fails,
-/// or that is not told in full.
+/// or that is not told in full. And the numbers of the volume's partitions.
 #[inline(never)]
-fn free_partitions(client_ep: u64, driver_ep: u64, ranges: &supervise_storage::Ranges) -> nacre_store::free::Record {
-    use nacre_store::free::{Free, Record, FREE_BADGE, FREE_MOST};
+fn partitions(client_ep: u64, driver_ep: u64, ranges: &supervise_storage::Ranges) -> supervise_storage::Partitions {
+    use nacre_store::free::{Free, Record, FREE_BADGE, FREE_MOST, USED_AT};
     let ask = |endpoint: u64, badge: u64, at: u64| -> Option<[u64; 4]> {
         let asker = derive(endpoint, SEND, badge).ok()?;
         let said = call(asker, &Message::new(nacre_blk::op::INFO, [at, 0, 0, 0]), 0, clock().saturating_add(VIRTIO_PATIENCE));
@@ -2599,14 +2605,24 @@ fn free_partitions(client_ep: u64, driver_ep: u64, ranges: &supervise_storage::R
             }
         }
     };
-    let record = told().unwrap_or_else(|| {
+    let free = told().unwrap_or_else(|| {
         println!("root: the free partitions are not known: none of them can be joined");
         Record::NONE
     });
-    if !record.all().is_empty() {
-        println!("root: {} partitions of the drive are in no volume", record.all().len());
+    if !free.all().is_empty() {
+        println!("root: {} partitions of the drive are in no volume", free.all().len());
     }
-    record
+    // Only to be shown: one that is not the range's, or is another's too, is not.
+    let mut numbers = [0; user::files::wiring::PARTS_MOST];
+    for (at, &range) in ranges.all().iter().enumerate() {
+        let said = ask(client_ep, FREE_BADGE, USED_AT + at as u64).zip(user::range_info(range).ok());
+        let number = said.filter(|([_, start, blocks, _], info)| (*start, *blocks) == (info.start, info.blocks)).and_then(|(said, _)| u32::try_from(said[0]).ok());
+        let Some(number) = number else { continue };
+        if !numbers.contains(&number) && !free.all().iter().any(|one| one.number == number) {
+            numbers[at] = number;
+        }
+    }
+    supervise_storage::Partitions { free, numbers }
 }
 
 /// The second start of the file service as it was before R3: no supervision,

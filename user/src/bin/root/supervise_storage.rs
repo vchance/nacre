@@ -20,14 +20,16 @@ use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
 use nacre_supervise::off::{Asked, Disk, Files, Report};
+use nacre_supervise::strand::{self, Joined, Kind, Line};
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
+use nacre_store::free::{Free, Record};
 use user::boot::Boot;
 use user::files::wiring::PARTS_MOST;
 use user::rights::{ALL, CONTROL, GRANT, READ, RECEIVE, SEND, SIGNAL, WAIT};
 use user::spawn::{DEEP_STACK_PAGES, Give};
 use user::{
-    BUDGET, Message, NEVER, call, clock, create_notification, delete, derive, destroy, domain_end, domain_info, println,
-    revoke, wait_until,
+    BUDGET, Message, NEVER, call, clock, create_endpoint, create_notification, create_reply, delete, derive, destroy,
+    domain_end, domain_info, println, receive, reply, revoke, wait_until,
 };
 
 use super::{FILES_GRANT, PAGES, SHELL_GRANT, VIRTIO_PATIENCE, files_pages, give, sleep_until, start, start_on_kept, start_shell, Terminal};
@@ -54,17 +56,24 @@ mod ev {
     pub const END_DRIVER: u64 = 128;
     /// The shell asks for the files to be finished, before the power goes.
     pub const OFF: u64 = 256;
+    /// The shell calls about the drive's partitions (`nacre_supervise::strand`).
+    pub const PARTS: u64 = 512;
 }
 
 /// What the shell's capability to ask is badged with.
 pub const ASK_OFF: u64 = ev::OFF;
+/// And the one to say that it calls about partitions.
+pub const ASK_PARTS: u64 = ev::PARTS;
 
-/// What `start_shell` gives the shell for `off`: the notification it may
-/// signal [`ASK_OFF`] on, and the one that is answered on.
+/// What `start_shell` gives the shell to ask this supervisor with: the
+/// notification it may signal [`ASK_OFF`] and [`ASK_PARTS`] on, the one that
+/// `off` is answered on, and the endpoint for calls about partitions, if there
+/// is one.
 #[derive(Clone, Copy)]
 pub struct Off {
     pub ask: u64,
     pub answer: u64,
+    pub parts: Option<u64>,
 }
 
 /// How long the file service may take to finish: a checkpoint is a few calls to the
@@ -556,6 +565,24 @@ impl Ranges {
     pub fn all(&self) -> &[u64] {
         &self.slots[..self.count]
     }
+    /// Takes the last one away, if it is not the only one.
+    fn pop(&mut self) -> Option<u64> {
+        let last = self.count.checked_sub(1).filter(|&last| last != 0)?;
+        self.count = last;
+        Some(core::mem::replace(&mut self.slots[last], u64::from(user::NO_SLOT)))
+    }
+}
+
+/// What the storage manager said of the drive's partitions, as far as it was believed.
+pub struct Partitions {
+    /// Those in no volume, which `join` may take (`docs/design-strands.md` 7.1).
+    pub free: Record,
+    /// The numbers of the volume's, in their order; 0 is not known.
+    pub numbers: [u32; PARTS_MOST],
+}
+
+impl Partitions {
+    pub const UNKNOWN: Self = Self { free: Record::NONE, numbers: [0; PARTS_MOST] };
 }
 
 /// Everything the supervisor holds beyond the policy.
@@ -571,9 +598,9 @@ struct State<'a> {
     events: u64,
     /// Of each partition of the volume; as many are used as there are ranges.
     extents: [Extent; PARTS_MOST],
-    /// The partitions of the drive that are in no volume, which `join` may
-    /// take (`docs/design-strands.md` 7.1).
-    free: nacre_store::free::Record,
+    partitions: Partitions,
+    /// The bytes of a logical block, as the first driver said; 0 if it did not.
+    logical: u32,
     /// The ranges given to the current files instance.
     ranges: Ranges,
     latch: Latch,
@@ -636,7 +663,7 @@ pub fn run(
     function: Option<u64>,
     first: Driver,
     ranges: Ranges,
-    free: nacre_store::free::Record,
+    partitions: Partitions,
     terminal: &Cell<Option<Terminal>>,
 ) -> (Result<(), &'static str>, Outcome) {
     let events = match create_notification(BUDGET) {
@@ -652,7 +679,8 @@ pub fn run(
         function,
         events,
         extents: [Extent { start: 0, blocks: 0, write: false }; PARTS_MOST],
-        free,
+        partitions,
+        logical: 0,
         ranges,
         latch: Latch::new(),
         flushes: None,
@@ -721,7 +749,9 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     }
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
-    st.observe(driver_info(driver_ep));
+    let said = driver_info(driver_ep);
+    st.logical = said.map_or(0, |words| words[0] as u32);
+    st.observe(said);
     // With the latch set the service is given a range that takes no writes.
     // Whether it does is a field of the kernel's range object, which the driver
     // goes by, and not a right of the capability: a copy with fewer rights is
@@ -801,8 +831,10 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         Some(_) => Some(create_notification(BUDGET).map_err(|_| "could not make a notification")?),
         None => None,
     };
+    // Without it the shell is told nothing of partitions, and runs as well.
+    let parts = answers.and_then(|_| create_endpoint(BUDGET).ok());
     let client = match shell {
-        Some(terminal) => start_shell(boot, terminal, Some(grants), answers.map(|answer| Off { ask: events, answer }))?,
+        Some(terminal) => start_shell(boot, terminal, Some(grants), answers.map(|answer| Off { ask: events, answer, parts }))?,
         None => start(boot, "files", argument, caps, PAGES).ok_or("the second reader did not start")?,
     };
     st.client = Some(client);
@@ -882,6 +914,9 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         if driver_dead || files_dead {
             println!("root: {} slots are free after the restart", user::slots::free());
         }
+        if bits & ev::PARTS != 0 && let Some(parts) = parts {
+            answer_parts(st, parts);
+        }
         // After what had ended before was started again: what the file service
         // had taken is finished on the new driver. Nothing is started from here on.
         if bits & ev::OFF != 0 && let Some(answers) = answers {
@@ -897,8 +932,8 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
             break;
         }
     }
-    if let Some(answers) = answers {
-        let _ = delete(answers);
+    for held in [answers, parts].into_iter().flatten() {
+        let _ = delete(held);
     }
     if restarts != 0 {
         println!("root: the file service was restarted {restarts} times");
@@ -1003,6 +1038,132 @@ fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32
     let action = policy.died(1, clock())[1];
     restart_files(st, policy, action, Cause::Own(how), restarts, given_up);
     true
+}
+
+/// The shell has signalled that it calls about the drive's partitions: takes one
+/// call and answers it. There is none if the shell gave up waiting before this
+/// task came to it.
+#[inline(never)]
+fn answer_parts(st: &mut State<'_>, parts: u64) {
+    let Ok(to) = create_reply(BUDGET) else { return };
+    let got = receive(parts, to, 0, clock().saturating_add(strand::CALL_NS));
+    if let Ok(got) = got && got.message.called() {
+        let words = got.message.words;
+        let (label, words) = match got.message.label {
+            strand::op::LIST => match partition_line(st, words[0]) {
+                Some(line) => (strand::LINE, line.words()),
+                None => (strand::END, [0; 4]),
+            },
+            strand::op::JOIN => {
+                let asked = u32::try_from(words[0]).map(|number| Free { number, start: words[1], blocks: words[2] });
+                let joined = asked.map_or(Joined::NotFree, |asked| join_partition(st, asked));
+                println!("root: partition {} was to join the volume: {joined:?}", words[0]);
+                let (label, word) = joined.answer();
+                (label, [word, 0, 0, 0])
+            }
+            _ => (strand::END, [0; 4]),
+        };
+        let _ = reply(to, &Message::new(label, words));
+    }
+    let _ = delete(to);
+}
+
+/// The `at`th line of what the shell is told: the volume's partitions, and then
+/// those that may join it.
+fn partition_line(st: &State<'_>, at: u64) -> Option<Line> {
+    let at = usize::try_from(at).ok()?;
+    let logical = st.logical;
+    match at.checked_sub(st.ranges.count) {
+        None => {
+            let extent = st.extents[at];
+            Some(Line { number: st.partitions.numbers[at], kind: Kind::Volume, start: extent.start, blocks: extent.blocks, logical })
+        }
+        Some(at) => {
+            let Free { number, start, blocks } = *st.partitions.free.all().get(at)?;
+            Some(Line { number, kind: Kind::Free, start, blocks, logical })
+        }
+    }
+}
+
+/// A free partition, which a person has confirmed by its number and its size,
+/// joins the volume while the file service runs (`docs/design-strands.md` 7.1).
+///
+/// It is noted as the volume's **before** the service is asked: one that is
+/// started again is given it too, and leaves it out if it has no label yet
+/// (`nacre_fs::OpenOptions::leave_out_strangers`). It is taken back only where the
+/// service says that it has let go of it. Where nothing is heard it stays noted,
+/// for it may be a part.
+#[inline(never)]
+fn join_partition(st: &mut State<'_>, asked: Free) -> Joined {
+    if !st.partitions.free.has(asked) {
+        return Joined::NotFree;
+    }
+    if !st.extents().all(|extent| st.latch.write_right(extent.write)) {
+        return Joined::ReadOnly;
+    }
+    let place = st.ranges.count;
+    if place >= PARTS_MOST {
+        // The service would say the same.
+        return Joined::Refused(0);
+    }
+    let Some(cap) = st.rewire_cap else { return Joined::NotNow };
+    let Some(driver_ep) = running_driver(st.driver.as_ref(), st.driver_ep) else { return Joined::NotNow };
+    let Some((instance, driver_node)) = st.files.as_ref().filter(|files| !ended(files.domain)).map(|files| (files.instance, files.driver_node)) else {
+        return Joined::NotNow;
+    };
+    // A badge that is still to be released may be the one that is given now, from
+    // a try before this one: it must not be released later, under the service.
+    if !st.pending.is_empty() && release_pending(driver_ep, &mut st.pending) != 0 {
+        return Joined::NotNow;
+    }
+    let extent = Extent { start: asked.start, blocks: asked.blocks, write: true };
+    let Ok(range) = fresh_range(st.range_sender, extent, true) else { return Joined::NotNow };
+    let badge = nacre_blk::part_badge(nacre_blk::client_badge(instance), place as u32);
+    st.extents[place] = extent;
+    st.ranges.push(range);
+    st.partitions.numbers[place] = asked.number;
+    st.partitions.free.take(asked);
+    if let Some(files) = st.files.as_mut() {
+        files.parts = st.ranges.count;
+    }
+    let asks = || -> Result<Message, user::Error> {
+        let driver = derive(driver_node, SEND | GRANT, badge)?;
+        let answer = derive(range, READ, 0).and_then(|range| {
+            let message = Message::new(nacre_files::proto::op::JOIN, [0; 4]).with_capabilities(&[driver as u16, range as u16], false);
+            let answer = call(cap, &message, 0, clock().saturating_add(nacre_files::attach::JOIN_ANSWER_NS));
+            let _ = delete(range);
+            answer
+        });
+        let _ = delete(driver);
+        answer
+    };
+    let joined = if pin_session(driver_ep, badge, extent.start, extent.blocks, true) {
+        match asks() {
+            Ok(said) if said.label == nacre_files::proto::status::OK => return Joined::Done,
+            Ok(said) if said.words[0] == 0 => match (said.label, said.words[1]) {
+                (nacre_files::proto::status::READ_ONLY, _) => Joined::ReadOnly,
+                (_, 0) => Joined::Failed,
+                (_, why) => Joined::Refused(u32::try_from(why - 1).unwrap_or(u32::MAX)),
+            },
+            _ => return Joined::Unknown,
+        }
+    } else {
+        Joined::NotNow
+    };
+    // The service holds nothing of it.
+    if let Some(range) = st.ranges.pop() {
+        let _ = delete(range);
+    }
+    st.partitions.numbers[place] = 0;
+    st.partitions.free.give_back(asked);
+    if let Some(files) = st.files.as_mut() {
+        files.parts = st.ranges.count;
+    }
+    st.pending.push(badge);
+    if let Some(driver_ep) = running_driver(st.driver.as_ref(), st.driver_ep) {
+        release_pending(driver_ep, &mut st.pending);
+    }
+    joined
 }
 
 /// Gives the shell its answer: the bits go with a badge of their own.
@@ -1251,7 +1412,7 @@ fn driver_died(
                 // No answer counts as a refusal: read-only for the rest of the boot.
                 let said = driver_info(st.driver_ep);
                 st.observe(said);
-                if !st.free.all().is_empty() && !st.free.driver_restarted(said.map(|words| words[1])) {
+                if !st.partitions.free.all().is_empty() && !st.partitions.free.driver_restarted(said.map(|words| words[1])) {
                     println!("root: the new driver does not say the same size of the drive: no partition can be joined until the next start");
                 }
                 if st.latch.is_set() && !before {

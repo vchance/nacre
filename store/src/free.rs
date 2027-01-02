@@ -10,6 +10,11 @@ use crate::{Partition, Range, NACRE_POOL};
 /// How many free partitions are told of. The rest wait for the next start.
 pub const FREE_MOST: usize = 8;
 
+/// Asked for the place `USED_AT + n`, the storage manager says the same of the
+/// partition that it handed out as the `n`th of the volume: for its number, which
+/// nobody else knows.
+pub const USED_AT: u64 = FREE_MOST as u64;
+
 /// The badge of the storage manager's endpoint that is answered about free
 /// partitions and nothing else. Only the root task has it. The badges below it
 /// name the partitions that are handed out.
@@ -35,8 +40,16 @@ pub fn free(found: &[Partition], parts: &[Range], unknown: &[u64]) -> Vec<Free> 
         let start = part.range.start;
         part.type_guid == NACRE_POOL && part.range.write && !unknown.contains(&start) && !parts.iter().any(|used| used.start == start)
     };
-    let of = |part: &Partition| Free { number: part.number, start: part.range.start, blocks: part.range.blocks };
     found.iter().filter(may).take(FREE_MOST).map(of).collect()
+}
+
+fn of(part: &Partition) -> Free {
+    Free { number: part.number, start: part.range.start, blocks: part.range.blocks }
+}
+
+/// The partitions that are handed out, `parts`, in that order.
+pub fn used(found: &[Partition], parts: &[Range]) -> Vec<Free> {
+    parts.iter().filter_map(|used| found.iter().find(|part| part.range.start == used.start)).map(of).collect()
 }
 
 /// Why a record is void.
@@ -109,6 +122,14 @@ impl Record {
         if let Some(at) = self.all().iter().position(|entry| *entry == taken) {
             self.entries.copy_within(at + 1..self.count, at);
             self.count -= 1;
+        }
+    }
+
+    /// `taken` was not used after all.
+    pub fn give_back(&mut self, taken: Free) {
+        if self.count < FREE_MOST && self.drive != 0 && !self.has(taken) {
+            self.entries[self.count] = taken;
+            self.count += 1;
         }
     }
 

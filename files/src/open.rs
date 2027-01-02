@@ -255,7 +255,7 @@ pub const GIVE_UP_RUNS: u64 = 16 << 10;
 /// How the service opens its pool: its node cache is bounded from the first
 /// node read, for the service has a bounded heap.
 pub(crate) fn options() -> OpenOptions {
-    OpenOptions { cache_limit: Some(nacre_fs::CACHE_BYTES), ..OpenOptions::default() }
+    OpenOptions { cache_limit: Some(nacre_fs::CACHE_BYTES), leave_out_strangers: true, ..OpenOptions::default() }
 }
 
 /// What [`open_pool`] is to do, decided before any pool is held: a program's

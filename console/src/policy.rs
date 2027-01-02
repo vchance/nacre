@@ -625,14 +625,14 @@ pub const YES: &[u8] = b"y\n";
 
 /// The line typed at a question, which comes in parts.
 #[derive(Clone, Copy, Debug)]
-pub struct Answer {
-    yes: &'static [u8],
+pub struct Answer<'a> {
+    yes: &'a [u8],
     parts: bool,
 }
 
-impl Answer {
+impl<'a> Answer<'a> {
     /// **Yes is the line `yes`**, with its end, and nothing else.
-    pub fn new(yes: &'static [u8]) -> Self {
+    pub fn new(yes: &'a [u8]) -> Self {
         Answer { yes, parts: false }
     }
 
