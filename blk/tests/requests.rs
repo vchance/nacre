@@ -551,6 +551,10 @@ fn a_status_the_device_gave_a_write_or_a_flush_is_its_failure() {
         assert_eq!(Why::Status(status).status(true), Status::Medium(0), "{status}");
     }
     assert_eq!(Why::Status(3).status(false), Status::Invalid);
+    // Of a read only the device's word for it is a block that does not read.
+    assert_eq!(Why::Status(1).status(false), Status::Medium(0));
+    assert_eq!(Why::Short.status(false), Status::Failed);
+    assert_eq!(Why::Short.status(true), Status::Medium(0));
     for changes in [false, true] {
         assert_eq!(Why::Status(S_UNSUPP).status(changes), Status::Unsupported);
         assert_eq!(Why::Invalid.status(changes), Status::Invalid);

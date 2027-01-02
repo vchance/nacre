@@ -213,6 +213,13 @@ continues. The two should be the same sentence.
 the pool is opened again, as a failed write is. A hash failure stays
 `CORRUPT` and the pool goes on (`a_read_meets_a_failed_device`).
 
+*Narrowed, 2027-01-02.* For a block that does not read, on a device that
+answers, it is the other of the two fixes: `CORRUPT`, and the pool goes on.
+On a real drive one bad block of one file had every client's transactions
+aborted and what was not yet durable lost each time it was read, and the
+second time left the pool read-only. A device that does not answer, and
+every failed write, still takes the section 10 path.
+
 ## Not filed
 
 - A `DURABLE` bit on an operation that makes no checkpoint still holds the
