@@ -8350,7 +8350,8 @@ def run_desk_laptop(machine, name, log, timeout, size, usb=False):
     if usb:
         stick = os.path.join(OUT, name + "-stick.img")
         make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, b"usb-keyboard=6\nusb-mouse=7\n")
-        command = [a.replace(nvme_file(STICK, "fulldesk"), stick) for a in command]
+        command = [a.replace(nvme_file(STICK, "fulldeskplain"), stick) for a in command]
+        assert any(stick in a for a in command), "the machine does not boot from the stick with the ports' options"
     for event in NVME_TRACE_EVENTS:
         command += ["-trace", f"enable={event}"]
     problems = []
