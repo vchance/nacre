@@ -7847,7 +7847,8 @@ def desk_text_session(screen):
     screen.to_text(held)
     for number in range(8, 15):
         screen.command("run --term panes talk", f"started {number}")
-    # Programs not asked for with `--mem` share the shell's first 16 MiB, which seven of 2 MiB fill.
+    # Programs not asked for with `--mem` share the shell's first 16 MiB, which seven of 2 MiB fill, whatever the shell has beside (470 MiB
+    # on this 1 GiB): the eighth is refused, and starts with `--mem 2M`.
     screen.command("run --term panes talk", "not asked for with --mem")
     screen.command("run --mem 2M --term panes talk", "started 15")
     screen.command("run --mem 2M --term panes talk", "8 programs run already")
