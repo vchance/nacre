@@ -1646,3 +1646,32 @@ fn a_holder_of_a_space_cannot_keep_its_destroy_going() {
     let other = w.ok(call::DMA_CREATE, [B, 0, 0, 0])[1];
     w.ok(call::DMA_ATTACH, [other, function, 0, 0]);
 }
+
+/// The same with memory: a live program makes a window of it in a space of
+/// its own again between any two steps, each of which would take that away.
+#[test]
+fn a_holder_of_memory_cannot_keep_its_destroy_going_with_windows() {
+    let mut w = world();
+    let sub = w.ok(call::SPLIT, [B, 40, 0, 0])[1];
+    let memory = w.ok(call::ALLOCATE, [sub, 1, 0, 0])[1];
+    let object = w.rig.object_in(w.p, memory).expect("made");
+    let budget = w.rig.budget(300);
+    let x = w.rig.spawn(&[], budget);
+    let theirs = w.rig.scheduler.give(w.rig.domain(w.p), memory, w.rig.domain(x), rights::ALL);
+    let space = w.rig.ok(x, call::DMA_CREATE, [B, 0, 0, 0])[1];
+    w.rig.ok(x, call::DMA_MAP, [space, theirs, 0x3000, WRITE]);
+    w.rig.paused = true;
+    let p = w.p;
+    let mut outcome = w.rig.call(p, call::DESTROY, [sub, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 60, "the DESTROY does not end");
+        let again = w.rig.call(x, call::DMA_MAP, [space, theirs, 0x3000, WRITE]);
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE | status::OCCUPIED, ..])), "{again:?}");
+        outcome = w.rig.step(p);
+        steps += 1;
+    }
+    assert_eq!(outcome, Outcome::Reply([status::OK, 0, 0]));
+    assert!(!w.rig.exists(object));
+    w.rig.check();
+}
