@@ -1254,3 +1254,48 @@ fn a_reopening_in_place_never_goes_on_from_an_older_pool() {
         }
     }
 }
+
+/// A volume of two partitions whose driver goes: it waits for a new one, and is
+/// put on both of its ranges at once. With one of them missing it is not served.
+#[test]
+fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
+    let (one, two) = (Drive::new(1024), Drive::new(700));
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let first = Driver::on(one.clone());
+    let second = Driver { lost: first.lost.clone(), budget: first.budget.clone(), ..Driver::on(two.clone()) };
+    let mut fs = Fs::format(first.clone(), options).unwrap();
+    fs.set_smallest_part(256);
+    fs.join(second, [9; 16]).unwrap();
+    let service = Service::new(fs, Config::F3).with_instance(2).unwrap();
+    let mut rig = Rig { service, driver: first, buffer: vec![0; BUFFER], now: SECOND };
+    let slot = rig.open();
+    for round in 0..4u8 {
+        // Long enough to lie on both.
+        for n in 0..3 {
+            rig.file(slot, &format!("r{round}-{n}"), &vec![round; 60_000]);
+        }
+        rig.lose_after(0);
+        let _ = rig.call(slot, op::COMMIT | DURABLE, [0; 4], &[]);
+        let _ = rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, 4, 0], b"r0-0");
+        rig.service.take_interrupted();
+        let first = Driver::on(one.clone());
+        let second = Driver { lost: first.lost.clone(), budget: first.budget.clone(), ..Driver::on(two.clone()) };
+        if round == 2 {
+            assert!(matches!(rig.service.rewire_parts(vec![first.clone()], true), Err(RewireError::Open(_))));
+            assert!(rig.service.detached());
+        }
+        rig.service.rewire_parts(vec![second, first.clone()], true).unwrap();
+        rig.driver = first;
+        assert_eq!(rig.service.fs().unwrap().parts().len(), 2);
+        for earlier in 0..=round {
+            let name = format!("r{earlier}-2");
+            let file = rig.ok(slot, op::LOOKUP, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes()).0[0];
+            let (_, data) = rig.ok(slot, op::READ, [file, 0, 0, 60_000], &[]);
+            assert!(!data.is_empty() && data.iter().all(|&byte| byte == earlier));
+        }
+    }
+    let fs = rig.service.fs().unwrap();
+    fs.checkpoint().unwrap();
+    let second = fs.parts()[1].first;
+    assert!(fs.check().unwrap().ok() && fs.live_runs().unwrap().iter().any(|run| run.address >= second));
+}
