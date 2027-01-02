@@ -1441,12 +1441,13 @@ impl Rig {
                 let (lines, rest) = out.as_slice().as_chunks();
                 let lines: Vec<_> = lines.iter().map(proto::PartLine::decode).collect();
                 assert!(rest.is_empty() && !lines.is_empty(), "the partitions: {} bytes", out.len());
-                if let Some((parts, _)) = self.parts() {
-                    assert_eq!(lines.len(), parts, "the partitions");
-                }
+                let (parts, held) = self.parts().unwrap_or((1, lines.len()));
+                assert_eq!(lines.len(), held, "the partitions");
                 let in_use = nacre_fs::format::PartState::InUse as u64;
-                for (line, blocks) in lines.iter().zip([self.driver.blocks, SECOND_PART]) {
-                    assert_eq!((line.blocks, line.left, line.state), (blocks, 0, in_use), "a partition");
+                for (n, (line, blocks)) in lines.iter().zip([self.driver.blocks, SECOND_PART]).enumerate() {
+                    // One that may be a part and is none has no state.
+                    let state = if n < parts { in_use } else { 0 };
+                    assert_eq!((line.blocks, line.left, line.state), (blocks, 0, state), "partition {n}");
                 }
                 let blocks: u64 = lines.iter().map(|line| line.blocks).sum();
                 assert_eq!(words[0], out.len() as u64, "the partitions");
