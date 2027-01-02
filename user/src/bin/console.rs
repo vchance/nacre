@@ -758,6 +758,8 @@ impl State {
                 self.urgent = true;
             }
             Action::Pane { x, y, buttons, pressed } => self.mark(x, y, buttons, pressed),
+            // A press before the picture is there is on nothing yet.
+            Action::Space { .. } if desktop.awaits_space() => {}
             Action::Space { x, y } => desktop.space_event(Event::Pointer { x, y, buttons: pointer::LEFT }),
         }
     }
