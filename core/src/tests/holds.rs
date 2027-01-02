@@ -186,6 +186,7 @@ fn destroying_one_object() {
     made(&mut rig, p, sub, kind::REPLY, 0);
     let did = destroyed(&mut rig, p, sub);
     // One holder: what it names, and the budget's own.
+    println!("hold: destroying one object: places: {}, at most 8", did.places);
     assert!(did.places <= 8, "destroying one object: {} places", did.places);
 }
 

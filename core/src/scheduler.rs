@@ -3376,7 +3376,8 @@ struct Locked<'l, 't, H: Host> {
 impl<H: Host> Locked<'_, '_, H> {
     /// Panics unless the tree's links agree, it has a node exactly where there
     /// is a capability, and every capability names what its parent names (or
-    /// both are dead) with no right the parent lacks. For tests.
+    /// both are dead, or the object is being destroyed and one of them is)
+    /// with no right the parent lacks. For tests.
     fn check_tree(&self) {
         self.g.tree.check();
         for place in 0..PLACES {
@@ -3391,7 +3392,20 @@ impl<H: Host> Locked<'_, '_, H> {
             };
             let parent = self.g.tree.at(parent).and_then(|at| self.capability_at(at));
             let parent = parent.expect("a parent is somewhere");
-            assert_eq!(child.object, parent.object, "place {place}");
+            // One of the two may be dead before the other: the object is being
+            // destroyed, a number of its holders a hold (`make_dead`).
+            let half_dead = (child.object == cap::DEAD) != (parent.object == cap::DEAD);
+            if half_dead {
+                let live = if child.object == cap::DEAD { parent.object } else { child.object };
+                let owner = self.g.objects.owner(live).or_else(|| {
+                    let mut devices = self.g.device_objects.iter().flatten();
+                    devices.find(|(object, _)| *object == live).map(|&(_, owner)| owner)
+                });
+                let doomed = [Some(live), owner].into_iter().flatten().any(|id| self.g.objects.doomed(id));
+                assert!(doomed, "place {place}: dead apart from its parent, and {live:?} stays");
+            } else {
+                assert_eq!(child.object, parent.object, "place {place}");
+            }
             assert_eq!(child.rights & !parent.rights, 0, "place {place}");
         }
     }
