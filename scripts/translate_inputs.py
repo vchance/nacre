@@ -145,6 +145,19 @@ def near_a_mebibyte():
     return made
 
 
+def of_functions(count):
+    """`count` functions as those of `near_a_mebibyte`: the translator's memory grows by some 7 KiB a function."""
+    return component([work(i, 12) for i in range(count)])
+
+
+def over_the_most():
+    """Under the 4 MiB the translator reads, and over the 8 MiB it may write (a compiled file has about 2.15 times the bytes of
+    a component of such functions): `x86-full-translate-jaq`, which also checks on Linux that it is."""
+    made = component([work(i, 12) for i in range(15_800)])
+    assert 3_900_000 < len(made) < 4 << 20, len(made)
+    return made
+
+
 def deep_blocks():
     """100000 blocks, one inside the other."""
     return component([((), I32, b"\x02\x40" * 100_000 + b"\x0b" * 100_000 + b"\x41\x07")])

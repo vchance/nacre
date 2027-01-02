@@ -11342,6 +11342,113 @@ def translate_run_case(_elf):
 
 
 
+def translate_jaq_files():
+    """(jaq as its authors' source builds it for wasm32-wasip1, what the compiler tool on Linux makes of it), from scripts/wasm-build.sh."""
+    folder = os.environ.get("W1_DIR")
+    if not folder:
+        raise OSError("W1_DIR is not set: the part that runs this machine builds its programs with scripts/wasm-build.sh (WASM_TOOLS=1)")
+    refused = os.path.join(folder, "tools", "jaq.refused")
+    if os.path.exists(refused):
+        with open(refused, errors="replace") as said:
+            raise OSError(f"jaq was not built: {said.read().strip().splitlines()[-1:]}")
+    with open(os.path.join(folder, "tools", "jaq.wasm"), "rb") as f, open(os.path.join(folder, "tools", "jaq.cwasm"), "rb") as g:
+        return f.read(), g.read()
+
+
+def translate_over_the_most():
+    """A component the translator reads and whose translation is over 8 MiB, as the compiler tool on Linux says."""
+    wasm = translate_components.over_the_most()
+    tool = os.path.join(ROOT, "wasm-tools", "target", "release", "nacre-wasm-compile")
+    with tempfile.TemporaryDirectory() as made:
+        source, out = os.path.join(made, "huge.wasm"), os.path.join(made, "huge.cwasm")
+        with open(source, "wb") as f:
+            f.write(wasm)
+        subprocess.run([tool, source, out], check=True, stdout=subprocess.DEVNULL)
+        size = os.path.getsize(out)
+    if size <= 8 << 20:
+        raise OSError(f"the test component's translation has {size} bytes, not over 8 MiB: make it larger (scripts/translate_inputs.py)")
+    return wasm
+
+
+def translate_jaq_case(_elf):
+    """`run jaq.wasm`, whose translation is over 4 MiB: stopped by Ctrl-C and then translated, kept and run, its second start takes the
+    kept copy. By hand into an --output of 4 MiB it is refused with the translator's peak said. A component whose translation is over 8 MiB
+    is refused in words and nothing is kept (run_posix compares the kept copy with what Linux made, on the host)."""
+    runner, translator = wasm_tool_files()
+    wasm, compiled = translate_jaq_files()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "bin/translate": translator, "in/JAQ.WSM": wasm,
+             "in/HUGE.WSM": translate_over_the_most(), "in/data.json": TOOLS_INPUT["in/data.json"]}
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    jaq = "run --read /in /in/JAQ.WSM -M -c"
+    steps.append((jaq + " \"[.a,.b]\" /in/data.json\r", ["JAQ.WSM: first start of this file: translating it"]))
+    steps.append(("\x03", ["JAQ.WSM: translation stopped; nothing was kept", "> "]))
+    run("translation list", ["no translation is kept"])
+    run(jaq + " \"[.a+1,.b]\" /in/data.json", ["JAQ.WSM: first start of this file", "translated in", "and kept", "[42,[1,2,3]]",
+                                                "JAQ.WSM exited with code 0"])
+    run("translation list", ["JAQ.WSM", "KiB, translated in", "the copy is whole", "1 of 64 kept"])
+    run(jaq + " \"[.a+2,.b]\" /in/data.json", ["[43,[1,2,3]]", "JAQ.WSM exited with code 0"])
+    run("run --mem 96M --input /in/JAQ.WSM --output /out/j /bin/translate",
+        ["KiB of heap at most", "more than the output holds (4 MiB)", "a translation of up to 8 MiB", "translate exited with code 2"])
+    # Memory that was said and is too little for the translation is refused in the words of a compiled file, by the number it needs.
+    least = (max(8 << 20, (4 << 20) + len(compiled) // 10 * 9) + (1 << 20) - 1) >> 20
+    run("run --mem 8M --read /in /in/JAQ.WSM -n 1", [f"needs more memory than this run has (8192 KiB): give it --mem {least}M or more"])
+    run("run /in/HUGE.WSM", ["HUGE.WSM: first start of this file", "HUGE.WSM: cannot be translated: the compiled file has",
+                             "more than the output holds (8 MiB), which is the most there is"])
+    run("translation list", ["JAQ.WSM", "the copy is whole", "1 of 64 kept"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
+# Functions of each file of `x86-full-translate-edge`: 250 apart, some 2 MiB of the translator's memory, so that one of them at least needs more
+# than what is beside room for a large result and no more than what was there before a translation could be larger (4 MiB more).
+EDGE_FILES = {f"E{count}.WSM": count for count in range(5500, 7001, 250)}
+
+
+def translate_edge_case(_elf):
+    """A computer with a middling amount of memory: a file that fits only beside room for an ordinary output is still translated (the
+    translator is started again with that room). Each file is translated and then forgotten."""
+    runner, translator = wasm_tool_files()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator}
+    files.update({f"in/{name}": translate_components.of_functions(count) for name, count in EDGE_FILES.items()})
+    steps = []
+
+    def run(typed, said):
+        steps.append((typed + "\r", said + ["> "]))
+
+    run("stats", ["capability places free"])
+    for name in EDGE_FILES:
+        run(f"run /in/{name}", [f"{name}: first start of this file"])
+        run("translation remove all", ["no translation is kept"])
+    script, expected = [], ["nacre shell; type help", "> "]
+    for typed, said in steps:
+        script.append((expected, typed))
+        expected = said
+    script.append((expected, None))
+    return files, script
+
+
+def translate_jaq_small_case(_elf):
+    """`run jaq.wasm` where the shell has 16 MiB: refused in words before anything is read or started, and nothing is kept."""
+    runner, translator = wasm_tool_files()
+    wasm, _ = translate_jaq_files()
+    files = {wasm_tool_path("run"): runner, wasm_tool_path("tr"): translator, "in/JAQ.WSM": wasm}
+    script = [
+        (["nacre shell; type help", "> "], "run /in/JAQ.WSM -n 1\r"),
+        (["JAQ.WSM: this computer has too little memory to translate it: the shell has 16 MiB for programs", "nothing was kept", "> "],
+         "translation list\r"),
+        (["no translation is kept", "> "], None),
+    ]
+    return files, script
+
+
 # A core module that only exports a memory: a library, there is no `_start` in it (`nacre_start::wasm::module_exports_start`).
 MODULE_LIBRARY = b"\0asm\x01\0\0\0" + b"\x05\x03\x01\x00\x01" + b"\x07\x0a\x01\x06memory\x02\x00"
 # The magic and the version of a module, and then bytes that are no section: the translator says it cannot compile it.
@@ -13190,7 +13297,8 @@ def posix_output_more_case(elf):
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
                "limits-gigabytes": limits_gigabytes_case,
-               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case}
+               "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case,
+               "translate-jaq": translate_jaq_case, "translate-jaq-small": translate_jaq_small_case, "translate-edge": translate_edge_case}
 
 
 
@@ -13366,6 +13474,31 @@ def translate_module_machine():
                 note="a core module is translated at its first start and kept, the second start takes the kept copy; an import it is not given is named, a library is said, a module that cannot be read is not kept")
 
 
+def translate_jaq_machine():
+    """`run jaq.wasm`, translated on Nacre into more than 4 MiB, on the machine of `translate_run_machine`."""
+    machine = translate_run_machine()
+    # jaq seeds its hash tables from Nacre's generator, which needs a CPU with RDSEED.
+    return dict(machine, name="x86-full-translate-jaq", command=machine["command"] + ["-cpu", "max"], what="translate-jaq", tools=True,
+                timeout=900,
+                note="jaq.wasm, whose translation is over 4 MiB, is translated, kept and run, and the second start takes the kept copy; one over 8 MiB is refused and nothing is kept")
+
+
+def translate_edge_machine():
+    """`run x.wasm` where the shell has some 70 MiB: at the edge of what the translator needs for files of `EDGE_FILES`."""
+    return dict(with_memory(translate_run_machine(), "568M"), name="x86-full-translate-edge", what="translate-edge", timeout=900,
+                note="a file that fits only beside room for an ordinary output is translated with it at the second try")
+
+
+def translate_jaq_small_machine():
+    """`run jaq.wasm` where the shell has 16 MiB."""
+    machine = translate_run_machine()
+    small = shell_files_machine()
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = small["command"][small["command"].index("-m") + 1]
+    return dict(machine, name="x86-full-translate-jaq-small", command=command, ram=small["ram"], what="translate-jaq-small", tools=True,
+                note="where the shell has 16 MiB, jaq.wasm is refused in words before anything is read or started")
+
+
 WASM_POLICY_NO_MEMORY = ("[permissions]\nfs.read = [\"/in\", \"${dir}\"]\n" + POLICY_REST).encode()
 
 
@@ -13505,7 +13638,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module", "translate-jaq", "translate-jaq-small", "translate-edge"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -13617,6 +13750,31 @@ def run_posix(machine, name, log, timeout):
                      if (count := text.count(f"{name}: first start of this file")) != want]
         if not host_reads_nothing(disk, translate_run_kept(TRANSLATE_RUN_BAD)):
             problems.append("a broken file was kept")
+    if what == "translate-jaq":
+        # What is kept is what Linux makes of jaq, byte for byte, and over 4 MiB; nothing is kept of the other, nor written by hand.
+        wasm, compiled = translate_jaq_files()
+        problems += host_file_is(disk, translate_run_kept(wasm), compiled)
+        if len(compiled) <= 4 << 20:
+            problems.append(f"jaq's translation has {len(compiled)} bytes, not over 4 MiB: this boot no longer tests what it is for")
+        problems += [f"{path} was written" for path in (translate_run_kept(translate_components.over_the_most()), "out/j")
+                     if not host_reads_nothing(disk, path)]
+        if (count := text.count("JAQ.WSM: first start of this file")) != 2:
+            problems.append(f"the first start of jaq was said {count} times, not 2 (once stopped, once kept)")
+        print("\n".join(re.findall(r"[^\r\n]*(?:translated in|KiB of heap at most|more than the output holds)[^\r\n]*", text)), flush=True)
+    if what == "translate-edge":
+        again = []
+        for name in EDGE_FILES:
+            part = text.split(f"{name}: first start of this file", 1)[-1].split("translation remove all", 1)[0]
+            tried, kept = "trying again with room for 4 MiB" in part, "and kept" in part
+            print(f"{name}: {'tried again' if tried else 'at once'}, {'kept' if kept else 'refused'}", flush=True)
+            if tried and kept:
+                again.append(name)
+        if not again:
+            problems.append("no file was translated only after trying again: the machine's memory is not at the edge for these files")
+    if what == "translate-jaq-small":
+        wasm, _ = translate_jaq_files()
+        if not host_reads_nothing(disk, translate_run_kept(wasm)):
+            problems.append("a translation was kept on a shell too small to make one")
     if what == "output2" and "/out/stale" in text.replace("run --output /out/stale /in/words", ""):
         problems.append("`access` showed the output of a start that was refused")
     if what == "translate-module":
@@ -13628,7 +13786,7 @@ def run_posix(machine, name, log, timeout):
                 problems.append("a library or a module that cannot be read was kept")
         problems += [f"{what}: the first start of {name} was said {count} times, not 1"
                      for name in ("W1.WSM", "W1BAD.WSM", "JUNK.WSM") if (count := text.count(f"{name}: first start of this file")) != 1]
-    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
+    if what.startswith("limits") or what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module", "translate-jaq", "translate-jaq-small", "translate-edge"):
         # Each line as it stands: `type_script` also takes one with other text between its letters.
         problems += [f"no line '{want}'" for expected, _ in script for want in expected if want != "> " and want not in text]
         if "cannot be read now" in text:
@@ -25011,6 +25169,9 @@ def main():
         translate_machine(),
         translate_run_machine(),
         translate_module_machine(),
+        translate_jaq_machine(),
+        translate_jaq_small_machine(),
+        translate_edge_machine(),
         translate_setup_machine(),
         translate_torn_machine(),
         translate_policy_machine(),

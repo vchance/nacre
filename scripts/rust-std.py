@@ -157,6 +157,7 @@ FILES = [
     ("abi/src/lib.rs", "pal/nacre/abi.rs"),
     ("start/src/lib.rs", "pal/nacre/start.rs"),
     ("start/src/wasm.rs", "pal/nacre/start/wasm.rs"),
+    ("start/src/translation_most.rs", "pal/nacre/start/translation_most.rs"),
     ("rt/src/blocks.rs", "pal/nacre/blocks.rs"),
     ("rust-std/sys/alloc.rs", "alloc/nacre.rs"),
     ("rust-std/sys/stdio.rs", "stdio/nacre.rs"),

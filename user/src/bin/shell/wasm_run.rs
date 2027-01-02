@@ -31,8 +31,11 @@ use super::{COMPONENT_LEAST, INPUT_MOST, Job, Jobs, LOOK_NS, Name, OUTPUT_AT, Ru
 
 /// The most the translator is given, in MiB, where the shell has it free. Measured (`translate`'s own peak of heap): 24 MiB for 782 KiB of
 /// input, 27 for 910 KiB, 49 for 1.6 MiB, 79 for 2.7 MiB of many small functions, 65 for the 3.5 MiB of jaq; and about 10 MiB more of --mem
-/// than the peak. 192 covers the 4 MiB an input may be.
+/// than the peak. 192 covers the 4 MiB an input may be and the 8 MiB a translation may be.
 const TRANSLATOR_MOST: usize = 192;
+/// The smallest file the translator is first given room for a result of [`nacre_start::TRANSLATION_MOST`]: a result has been up to 2.2
+/// times its file, so one under this has its result well inside an ordinary output's 4 MiB.
+const LARGE_FROM: usize = 1 << 20;
 
 /// What the image says of the runner and the translator: the SHA-256 of each, in digits, or nothing where this build was made without
 /// them (a `.wasm` is then refused in words).
@@ -258,8 +261,9 @@ impl Jobs {
         }
         if image.len() > INPUT_MOST {
             return Err(self.cannot(format_args!(
-                "this WebAssembly file is {} bytes: the translator takes 4 MiB at most (and makes 4 MiB at most): compile it on another machine with nacre-wasm-compile, and run the .cwasm, which the runner takes up to 8 MiB",
-                image.len()
+                "this WebAssembly file is {} bytes: the translator takes 4 MiB at most (and makes {} MiB at most): compile it on another machine with nacre-wasm-compile, and run the .cwasm, which the runner takes up to 8 MiB",
+                image.len(),
+                COPY_MOST >> 20
             )));
         }
         if launch.mem.is_none() {
@@ -452,10 +456,10 @@ impl Jobs {
         Ok((made, length, true))
     }
 
-    /// A new output object for the translator: 4 MiB and its length word, which holds the object's whole size, so that a translator
-    /// that put nothing is told from one that did.
-    fn translation_output(&mut self) -> Option<u64> {
-        let bytes = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
+    /// A new output object for the translator: room for `holds` bytes and its length word, which holds the object's whole size, so that
+    /// a translator that put nothing is told from one that did.
+    fn translation_output(&mut self, holds: usize) -> Option<u64> {
+        let bytes = nacre_start::OUTPUT_HEADER + holds;
         let memory = user::allocate(bytes.div_ceil(4096)).ok()?;
         let Ok(through) = derive(memory, rights::READ | rights::WRITE, 0) else {
             let _ = delete(memory);
@@ -478,6 +482,15 @@ impl Jobs {
     /// The translation, done now, in this job's place: the object of the compiled file. Nothing is kept unless `keep`.
     fn translate_now(&mut self, plain: &Plain, place: usize, translator: &Hash, keep: bool) -> Result<(u64, usize), Refusal> {
         let name = printable(&plain.name);
+        // The translator is never given less than 24 MiB for a small file and 48 for another (below).
+        let floor: usize = if plain.bytes < 256 << 10 { 24 } else { 48 };
+        // A shell that has not that much in all cannot translate, whatever runs: said before anything is read.
+        let all = super::pool() >> 8;
+        if all < floor {
+            return Err(self.cannot(format_args!(
+                "{name}: this computer has too little memory to translate it: the shell has {all} MiB for programs, and translating needs {floor} MiB or more; nothing was kept"
+            )));
+        }
         let tool = self.read_wasm_tool(TOOL, false)?;
         // SAFETY: `read_wasm_tool` left `bytes` bytes mapped at `TOOL` after the length, which nothing writes until the capability is deleted.
         let image = unsafe { core::slice::from_raw_parts((TOOL.here() + storage::HEADER) as *const u8, tool.bytes) };
@@ -486,79 +499,94 @@ impl Jobs {
             plain.bytes.div_ceil(1024)
         ))?;
         let began = clock();
-        let Some(output) = self.translation_output() else {
-            let _ = delete(tool.memory);
-            return Err(self.cannot(format_args!("{name}: no room for the translator's output (4 MiB, from the shell's own memory)")));
-        };
-        // What the shell has free, less 2 MiB for itself, and TRANSLATOR_MOST at the most; never less than 24 MiB for a small file and 48 for
-        // another, which is what a shell of 64 MiB gives. The budget is taken whole while it runs: where under 194 MiB are free, only 2 are
-        // left for anything else paid from the shell, which waits for the translator.
-        let floor: usize = if plain.bytes < 256 << 10 { 24 } else { 48 };
-        let mebibytes = (super::free_pages() >> 8).saturating_sub(2).min(TRANSLATOR_MOST).max(floor);
-        let pages = mebibytes << 8;
-        let files = [("input", plain.memory)];
-        let arguments: [&[u8]; 1] = [b"translate"];
-        let label = format!("{name} (translating)");
-        let started = self.take_on(&Start {
-            name: Name::new(&label),
-            image,
-            index: abi::boot::MAX_IMAGES + place,
-            pages,
-            arguments: Some(&arguments),
-            place,
-            said: None,
-            files: &files,
-            libraries: &[],
-            library_paths: &[],
-            needing: None,
-            folders: None,
-            on_stick: None,
-            asked: pages,
-            component: false,
-            output: Some(output),
-            console: false,
-            window: false,
-        });
-        let number = match started {
-            Ok(number) => number,
-            Err(error) => {
+        // Room for the most a translation is for a file that may need it, where that leaves the translator its least and the shell 2 MiB;
+        // else the room of any output. A file that then has too little memory is translated again with that room, and so with all that it
+        // had before a translation could be larger: what a computer could translate it still can.
+        let enough = (nacre_start::TRANSLATION_MOST >> 12) + ((floor + 2) << 8);
+        let large = plain.bytes >= LARGE_FROM && super::free_pages() >= enough;
+        let mut holds = if large { nacre_start::TRANSLATION_MOST } else { nacre_start::OUTPUT_MOST };
+        let (output, code) = loop {
+            let Some(output) = self.translation_output(holds) else {
+                let _ = delete(tool.memory);
+                return Err(self.cannot(format_args!("{name}: no room for the translator's output ({} MiB, from the shell's own memory)", holds >> 20)));
+            };
+            // What the shell has free, less 2 MiB for itself, and TRANSLATOR_MOST at the most; never less than the floor above, which is what
+            // a shell of 64 MiB gives. The budget is taken whole while it runs: where under 194 MiB are free, only 2 are left for anything
+            // else paid from the shell, which waits for the translator.
+            let mebibytes = (super::free_pages() >> 8).saturating_sub(2).min(TRANSLATOR_MOST).max(floor);
+            let pages = mebibytes << 8;
+            let files = [("input", plain.memory)];
+            let arguments: [&[u8]; 1] = [b"translate"];
+            let label = format!("{name} (translating)");
+            let started = self.take_on(&Start {
+                name: Name::new(&label),
+                image,
+                index: abi::boot::MAX_IMAGES + place,
+                pages,
+                arguments: Some(&arguments),
+                place,
+                said: None,
+                files: &files,
+                libraries: &[],
+                library_paths: &[],
+                needing: None,
+                folders: None,
+                on_stick: None,
+                asked: pages,
+                component: false,
+                output: Some(output),
+                console: false,
+                window: false,
+            });
+            let number = match started {
+                Ok(number) => number,
+                Err(error) => {
+                    let _ = delete(output);
+                    let _ = delete(tool.memory);
+                    return Err(match error {
+                        RunError::NoRoom => self.cannot(format_args!(
+                            "{name}: no memory for the translator now ({mebibytes} MiB beside the shell's own): end a program (`list`) or wait for one to end"
+                        )),
+                        _ => self.cannot(format_args!("{name}: the translator could not be started")),
+                    });
+                }
+            };
+            let Some(job) = self.find(number) else {
                 let _ = delete(output);
                 let _ = delete(tool.memory);
-                return Err(match error {
-                    RunError::NoRoom => self.cannot(format_args!(
-                        "{name}: no memory for the translator now ({mebibytes} MiB beside the shell's own): end a program (`list`) or wait for one to end"
-                    )),
-                    _ => self.cannot(format_args!("{name}: the translator could not be started")),
-                });
+                return Err(self.cannot(format_args!("{name}: the translator ended at its start")));
+            };
+            let waited = self.wait_for(&job);
+            let code = Self::exit_code(&job, place);
+            self.finish_job(job, place);
+            match waited {
+                Waited::Ended => {}
+                Waited::Interrupted => {
+                    let _ = delete(output);
+                    let _ = delete(tool.memory);
+                    self.wr_say(format_args!("{name}: translation stopped; nothing was kept"))?;
+                    return Err(Refusal::Reported);
+                }
+                Waited::GaveUp => {
+                    let _ = delete(output);
+                    let _ = delete(tool.memory);
+                    return Err(self.cannot(format_args!("{name}: gave up after 10 minutes; nothing was kept")));
+                }
             }
-        };
-        let Some(job) = self.find(number) else {
-            let _ = delete(output);
-            let _ = delete(tool.memory);
-            return Err(self.cannot(format_args!("{name}: the translator ended at its start")));
-        };
-        let waited = self.wait_for(&job);
-        let code = Self::exit_code(&job, place);
-        self.finish_job(job, place);
-        match waited {
-            Waited::Ended => {}
-            Waited::Interrupted => {
+            // 3: the translator had too little memory.
+            if code == Some(3) && holds > nacre_start::OUTPUT_MOST {
                 let _ = delete(output);
-                let _ = delete(tool.memory);
-                self.wr_say(format_args!("{name}: translation stopped; nothing was kept"))?;
-                return Err(Refusal::Reported);
+                holds = nacre_start::OUTPUT_MOST;
+                self.wr_say(format_args!("{name}: too little memory beside room for a large result: trying again with room for {} MiB", holds >> 20))?;
+                continue;
             }
-            Waited::GaveUp => {
-                let _ = delete(output);
-                let _ = delete(tool.memory);
-                return Err(self.cannot(format_args!("{name}: gave up after 10 minutes; nothing was kept")));
-            }
-        }
+            break (output, code);
+        };
         // The translator's domain is gone: its output is the shell's alone.
         let _ = delete(tool.memory);
         let secs = (clock().saturating_sub(began) / 1_000_000_000) as u32;
         // Read through a capability of its own, read only, so that the mapping goes with it.
-        let object = nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST;
+        let object = nacre_start::OUTPUT_HEADER + holds;
         let Ok(through) = derive(output, rights::READ, 0) else {
             let _ = delete(output);
             return Err(self.cannot(format_args!("{name}: its output could not be read")));
@@ -568,7 +596,7 @@ impl Jobs {
             // SAFETY: the object is mapped at `OUTPUT_AT`, at least 8 bytes of it, and this is the one read of the length.
             let length = u64::from_le(unsafe { core::ptr::read_volatile(OUTPUT_AT.here() as *const u64) });
             // A length that is not one (the word as the shell left it, or more than an output holds) is no words and no result.
-            let length = if length > nacre_start::OUTPUT_MOST as u64 { 0 } else { length as usize };
+            let length = if length > holds as u64 { 0 } else { length as usize };
             made_length = length;
             // SAFETY: the object is mapped there, `length` bytes after its length word, and the translator's domain has ended.
             let bytes = unsafe { core::slice::from_raw_parts((OUTPUT_AT.here() + nacre_start::OUTPUT_HEADER) as *const u8, length) };
@@ -612,7 +640,7 @@ impl Jobs {
             _ => return Err(self.cannot(format_args!("{name}: what the translator made is not a compiled WebAssembly {}: nothing was kept", if plain.component { "component" } else { "module" }))),
         }
         if bytes.len() > COPY_MOST as usize {
-            return Err(self.cannot(format_args!("{name}: the translation is over 4 MiB, which is the most this machine makes and keeps: the runner takes a compiled program of up to 8 MiB, so compile it on another machine with nacre-wasm-compile and run the .cwasm")));
+            return Err(self.cannot(format_args!("{name}: the translation is over {} MiB, which is the most this machine makes and keeps: nothing was kept", COPY_MOST >> 20)));
         }
         if !keep {
             return Ok(());

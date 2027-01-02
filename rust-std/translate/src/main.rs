@@ -29,6 +29,8 @@ mod hooks;
 mod heap;
 #[allow(unsafe_code)]
 mod sys;
+#[path = "../../../start/src/translation_most.rs"]
+mod translation_most;
 
 /// Heap that the compiler asks for at the least, in bytes, for an input of `length` bytes with `functions` functions. Less
 /// than was measured for anything (docs/plan-rust-std.md, section 9), so that nothing that would have fitted is refused;
@@ -96,14 +98,23 @@ fn main() {
         exit(NO_MEMORY)
     }
     // A compiled file has mostly been about twice its component: a guess, so only said, and the work goes on.
-    if wasm.len() > sys::OUTPUT_MOST / 2 {
-        eprintln!("translate: the result will probably be larger than 4 MiB, which is the most an output holds");
+    let room = output.room();
+    if wasm.len() > room / 2 {
+        eprintln!("translate: the result will probably be larger than {} MiB, which is the most this output holds", room >> 20);
     }
     let from = Instant::now();
     let compiled = compile(wasm).unwrap_or_else(|why| end(format_args!("the input cannot be compiled: {}", printable(&format!("{why:#}")))));
     let took = from.elapsed().as_millis();
-    if compiled.len() > sys::OUTPUT_MOST {
-        end(format_args!("the compiled file has {} bytes, more than the output holds (4 MiB)", compiled.len()));
+    if compiled.len() > room {
+        let (size, holds, peak) = (compiled.len(), room >> 20, heap::peak().div_ceil(1024));
+        eprintln!("translate: {peak} KiB of heap at most");
+        if room < sys::OUTPUT_MOST {
+            let most = sys::OUTPUT_MOST >> 20;
+            end(format_args!(
+                "the compiled file has {size} bytes, more than the output holds ({holds} MiB): `run FILE.wasm` makes a translation of up to {most} MiB where the computer has the memory for it"
+            ));
+        }
+        end(format_args!("the compiled file has {size} bytes, more than the output holds ({holds} MiB), which is the most there is"));
     }
     output.write(&compiled).unwrap_or_else(|why| end(format_args!("{why}")));
     println!("translate: {} bytes -> {} bytes", wasm.len(), compiled.len());

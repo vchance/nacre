@@ -204,16 +204,23 @@ fn blend_time(wide: usize, high: usize) -> Option<u64> {
 fn component_least(bytes: usize) -> usize {
     (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9)).div_ceil(1 << 20) << 20
 }
+/// The pages a compiled file of `bytes` is given where nothing was said of its memory, in a shell of `total` bytes.
+fn component_unsaid(bytes: usize, total: usize) -> usize {
+    let wanted = (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9 + (2 << 20))).div_ceil(1 << 20) << 20;
+    let room = (total.saturating_sub(bytes + RUNNER_START) >> 20) << 20;
+    wanted.min(room).max(component_least(bytes)) / 4096
+}
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
-/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::OUTPUT_MOST`).
+/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::TRANSLATION_MOST`).
 const INPUT_MOST: usize = 4 << 20;
 /// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
 /// which refuses a `--read` of that name beside it.
 const INPUT_NAME: &str = "input";
 const OUTPUT_NAME: &str = "output";
-/// Where the output of a run is read when the program has ended (and written, once, when it is made ready).
-const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST + 4096);
+/// Where the output of a run is read when the program has ended (and written, once, when it is made ready): a translation's is the
+/// largest of them.
+const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::TRANSLATION_MOST + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
 const LIBRARY_1: Spot = user::spot!(0x4800_0000, PART);
 const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
@@ -2217,6 +2224,19 @@ impl Jobs {
     }
 
     /// Prints why the program is not started with what it was to have.
+    /// A compiled WebAssembly program, or one just translated, that `pages` do not hold: it needs `least` bytes. Said in the words of a
+    /// run under a policy where `policy`.
+    fn short_of_memory(&mut self, pages: usize, least: usize, policy: bool) -> Refusal {
+        let how = if policy {
+            alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
+        } else {
+            alloc::format!("give it --mem {}M or more", least >> 20)
+        };
+        self.cannot(format_args!(
+            "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
+            pages * 4
+        ))
+    }
     fn cannot(&mut self, why: core::fmt::Arguments<'_>) -> Refusal {
         self.failed += 1;
         match writeln!(self, "{ERROR}{why}{PLAIN}") {
@@ -3182,21 +3202,12 @@ impl System for Jobs {
                             // over the 10 that `component_least` gives and 3 over the 9 it needed when measured), but not more than the shell has left
                             // after the file and the runner's own file and start (`RUNNER_START`; programs already running are not counted, so with some
                             // running the default may be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
-                            let wanted = (COMPONENT_LEAST.max(COMPONENT_FIXED + file.bytes / 10 * 9 + (2 << 20))).div_ceil(1 << 20) << 20;
-                            let room = (total.saturating_sub(file.bytes + RUNNER_START) >> 20) << 20;
-                            pages = wanted.min(room).max(least) / 4096;
+                            pages = component_unsaid(file.bytes, total);
                         }
                         if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
-                            let how = if shell.showing.is_some() {
-                                alloc::format!("put memory = \"{}MiB\" or more under [limits] in the policy", least >> 20)
-                            } else {
-                                alloc::format!("give it --mem {}M or more", least >> 20)
-                            };
-                            return Err(shell.cannot(format_args!(
-                                "a compiled WebAssembly program needs more memory than this run has ({} KiB): {how} (the runner, its stacks and its heap do not fit in less; a larger program needs more)",
-                                pages * 4
-                            )));
+                            let policy = shell.showing.is_some();
+                            return Err(shell.short_of_memory(pages, least, policy));
                         }
                         // A guard: the read of the file refuses first, at the same number (`storage::PROGRAM_MOST`).
                         if file.bytes > COMPONENT_MOST {
@@ -3313,6 +3324,13 @@ impl System for Jobs {
                 }
                 // Watched as a command is: Ctrl-C stops the translation (the watch of the reading ended with it).
                 let (translated, length, _fresh) = self.attended(|shell| shell.translation_of(plain, place))?;
+                // Memory that was said, by `--mem` or a policy, and is too little for a compiled file of these bytes: refused as one is.
+                // Only now are the bytes known; the translation is kept, so the next start is quick.
+                let least = component_least(length);
+                if (launch.mem.is_some() || by_policy) && pages < least / 4096 {
+                    let _ = delete(translated);
+                    return Err(self.short_of_memory(pages, least, by_policy));
+                }
                 // The runner runs it where it lies: nobody may be able to write it from here on (`seal_component`); this shell gives up its own right, and
                 // the translator has ended.
                 let translated = self.seal_component(translated, OUTPUT_AT, length, plain.component, None)?;
@@ -3322,6 +3340,9 @@ impl System for Jobs {
                 let mut with = alloc::vec![(COMPONENT, translated)];
                 with.extend_from_slice(&held);
                 self.policy_done = Some(by_policy);
+                // Nothing said of the memory: as for a compiled file of the same bytes, which only now are known (a large one needs more than
+                // the least). Under a policy the person was asked about the memory before there was a translation: it stays.
+                let pages = if launch.mem.is_none() && !by_policy { component_unsaid(length, pool() * 4096).max(pages) } else { pages };
                 let done = self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
                 self.policy_done = None;
                 let _ = delete(translated);
