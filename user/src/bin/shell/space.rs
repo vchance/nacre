@@ -1,6 +1,8 @@
 //! The shell's part of the space (docs/design-ui.md 9e): the folders as
 //! slabs, the remembered runs as panes on them and what running programs hold
-//! as threads. It only shows, and changes nothing.
+//! as threads. It changes nothing itself: what the person chooses to do there
+//! is written down for the shell's prompt, where the command of that meaning
+//! asks as ever (9f, [`propose`]).
 //!
 //! Two threads of the shell's own do it, so that a command that works does not
 //! keep it away. One **draws** and takes the keys, and never asks the file
@@ -20,7 +22,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, Release, SeqC
 
 use console::draw::Canvas;
 use console::picture::{self, BEAT_AT, COUNT_AT, Damage, FRAME_AT, HEADER, RECTS, RECTS_AT};
-use console::space::{Arrow, At, Did, How, Listing, Names, Places, SLABS, Space, changed, child, enlarged, redraw};
+use console::space::{Arrow, At, Chosen, Deed, Did, How, Listing, Names, Places, SLABS, Space, changed, child, enlarged, redraw};
 use console::window::{Event, PAGE, Receiver, Reply, Request};
 use nacre_files::proto::{ROOT_HANDLE, kind, status};
 use nacre_files::undo::{Line, What};
@@ -184,6 +186,50 @@ impl Shared {
     fn running(&self) -> impl Iterator<Item = &Program> {
         self.programs.iter().filter(|program| !super::ended(program.domain))
     }
+}
+
+/// What was chosen here for the shell's prompt.
+static CHOSEN: Mutex<Chosen> = Mutex::new(Chosen::new());
+
+/// Said where a key cannot do what it is for.
+const NOT_NOW: &str = "not now: the prompt is not free (a command works, a program has the terminal, or something is typed there)";
+const NO_RUN: &str = "u undoes a run: go to its pane first";
+
+/// The shell is about to read; `free`: at its prompt, with nothing before.
+pub fn prompt(free: bool) {
+    let note = NOTE.load(SeqCst);
+    if note != 0 {
+        CHOSEN.with_first_bit(note, |chosen| chosen.open(free));
+    }
+}
+
+/// It has read `line`, or was interrupted: what it is to do instead, if that
+/// was chosen here.
+pub fn prompted(line: Option<&[u8]>) -> Option<Deed> {
+    let note = NOTE.load(SeqCst);
+    if note == 0 { None } else { CHOSEN.with_first_bit(note, |chosen| chosen.close(line)) }
+}
+
+/// Has the shell's prompt do `deed`, which asks the person there, on the text:
+/// whether it will. If not, nothing of it is kept.
+fn propose(note: u64, deed: Deed) -> bool {
+    if !CHOSEN.with_first_bit(note, |chosen| chosen.offer(deed)) {
+        return false;
+    }
+    let taken = ask(CONSOLE, Request::Act, [None, None], clock().saturating_add(CONSOLE_PATIENCE)) == Some(Reply::Done);
+    if !taken {
+        CHOSEN.with_first_bit(note, Chosen::withdraw);
+    }
+    taken
+}
+
+/// The program whose run `number` was, if it is remembered.
+pub fn program_of(number: u32) -> Option<String> {
+    let note = NOTE.load(SeqCst);
+    if note == 0 {
+        return None;
+    }
+    SHARED.with_first_bit(note, |shared| shared.runs.iter().find(|run| run.number == number).map(|run| run.program.clone()))
 }
 
 /// The drawing thread's alone; some tens of KiB, so not on its stack.
@@ -718,6 +764,8 @@ enum Act {
     Go(Arrow),
     /// Enter: lifts the pane they are at, or puts it back.
     Lift,
+    /// Undoes the run whose pane they are at, once they said yes at the prompt.
+    Undo,
     /// A press at this pixel of the screen's part below the line: goes to what
     /// is there, and is as Enter on the pane they are at already.
     Press(usize, usize),
@@ -734,6 +782,7 @@ enum Act {
 fn act(key: &[u8]) -> Option<Act> {
     Some(match key {
         b"\r" | b"\n" => Act::Lift,
+        b"u" => Act::Undo,
         #[cfg(feature = "desk-test")]
         b"w" => Act::Whole,
         [0x1b, b'[' | b'O', b'A'] => Act::Go(Arrow::Up),
@@ -787,6 +836,8 @@ extern "C" fn drawer(packed: usize) -> ! {
     let mut at = None;
     // The pane that is lifted: always the one the person is at.
     let mut lifted = None;
+    // Why the last key did nothing, until the next one.
+    let mut notice = None;
     // Which of the two spaces was drawn last, and whether all of it is drawn
     // each time, as the test build can be told to.
     let mut last = 0;
@@ -852,6 +903,7 @@ extern "C" fn drawer(packed: usize) -> ! {
         }
         SEEN.store(u32::from(shown), SeqCst);
         if !shown {
+            notice = None;
             // Whoever comes back finds every pane where it lies.
             if lifted.take().is_some() {
                 SHARED.with_first_bit(note, |shared| shared.lift = None);
@@ -894,10 +946,24 @@ extern "C" fn drawer(packed: usize) -> ! {
             }
             let space = &spaces[next];
             let places = Places::of(space, picture.width, picture.height, *dot);
-            let (was, was_lifted) = (at, lifted);
+            let (was, was_lifted, was_notice) = (at, lifted, notice);
             at = space.settle(at, &places);
             for one in &acts {
+                notice = None;
                 let lift = match *one {
+                    Act::Undo => {
+                        let Some(At::Pane { run, .. }) = at else {
+                            notice = Some(NO_RUN);
+                            continue;
+                        };
+                        if propose(note, Deed::Undo(run)) {
+                            // The text is shown now: what else was pressed
+                            // was pressed before the person saw it.
+                            break;
+                        }
+                        notice = Some(NOT_NOW);
+                        false
+                    }
                     Act::Go(arrow) => {
                         at = space.moved(at, arrow, &places);
                         false
@@ -932,13 +998,16 @@ extern "C" fn drawer(packed: usize) -> ! {
                     Some(At::Pane { slab, run }) => numbers.path(slab).map(|folder| Lift { folder, run, found: Found::Waiting }),
                     _ => None,
                 };
-                next = 1 - last;
-                SHARED.with_first_bit(note, |shared| {
-                    shared.lift = lift;
-                    build(&mut spaces[next], shared, &mut numbers);
-                });
+                SHARED.with_first_bit(note, |shared| shared.lift = lift);
                 WANTED.store(1, SeqCst);
                 let _ = signal(TELLS.load(SeqCst));
+            }
+            if lifted != was_lifted || notice != was_notice {
+                next = 1 - last;
+                SHARED.with_first_bit(note, |shared| build(&mut spaces[next], shared, &mut numbers));
+            }
+            if next != last {
+                spaces[next].notice(notice);
             }
             let size = (picture.width, picture.height);
             let damage = match fresh || whole {

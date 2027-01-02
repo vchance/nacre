@@ -4,7 +4,7 @@
 
 use console::draw::{Canvas, Rect};
 use console::space::{
-    Arrow, At, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, changed, child, draw,
+    Arrow, At, Chosen, Deed, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, changed, child, draw,
     enlarged, redraw, text_scale,
 };
 use font::Layout;
@@ -16,6 +16,40 @@ fn said(space: &Space, at: At) -> String {
     let mut line = Line::new();
     space.say(Some(at), &mut line);
     line.as_str().into()
+}
+
+#[test]
+fn what_was_chosen_is_for_the_prompt_that_waited_and_for_no_later_one() {
+    let undo = Deed::Undo(3);
+    let mut chosen = Chosen::new();
+    // No prompt waits: nothing is kept for the next.
+    assert!(!chosen.offer(undo));
+    chosen.open(true);
+    assert_eq!(chosen.close(Some(b"\n")), None);
+    // Chosen at a prompt, which an empty line then ends: once.
+    chosen.open(true);
+    assert!(chosen.offer(undo));
+    assert_eq!(chosen.close(Some(b"\n")), Some(undo));
+    assert!(!chosen.offer(undo));
+    chosen.open(true);
+    assert_eq!(chosen.close(Some(b"\n")), None);
+    // The prompt got something else first, or was interrupted; then Enter.
+    for other in [Some(&b"list\n"[..]), Some(b"li"), Some(b""), None] {
+        chosen.open(true);
+        assert!(chosen.offer(undo));
+        assert_eq!(chosen.close(other), None);
+        chosen.open(true);
+        assert_eq!(chosen.close(Some(b"\n")), None);
+    }
+    // The console said that it cannot be done now; then Enter.
+    chosen.open(true);
+    assert!(chosen.offer(undo));
+    chosen.withdraw();
+    assert_eq!(chosen.close(Some(b"\n")), None);
+    // The rest of a line is read, or `log` waits to go on.
+    chosen.open(false);
+    assert!(!chosen.offer(undo));
+    assert_eq!(chosen.close(Some(b"\n")), None);
 }
 
 /// `slabs` folders, a run on every one of `runs` (each the slabs it lies on),
@@ -473,6 +507,7 @@ proptest! {
             if what == 5 && let Some(At::Pane { slab, run }) = at {
                 space.lift(slab, run, if arrow == 0 { Listing::Waiting } else { Listing::WasNot });
             }
+            space.notice((what == 4).then_some("not now"));
             let damage = changed((&before, was), (&space, at), (width, height), dot);
             redraw(&mut Canvas::new(&mut pixels, width, height, layout).unwrap(), &space, at, dot, &damage);
             let mut wanted = vec![0; width * height];

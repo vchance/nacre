@@ -90,6 +90,11 @@ pub enum Request {
     /// The shell's, to the console: that picture has another frame, which its
     /// header tells of.
     Drawn,
+    /// The shell's, to the console: the person chose something to do in the
+    /// space. The text is to be shown and the shell's waiting prompt ended
+    /// with an empty line; refused where no prompt of the shell's own waits
+    /// with nothing typed on it (docs/design-ui.md 9f).
+    Act,
 }
 
 /// The badge of the capability the console is given to the screen program,
@@ -177,6 +182,7 @@ impl Request {
                 13
             }
             Request::Drawn => 14,
+            Request::Act => 15,
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -230,6 +236,7 @@ impl Request {
             }
             13 if w[1..] == [0; 3] => Request::Space { width: low(w[0]), height: high(w[0]) },
             14 if *w == [0; 4] => Request::Drawn,
+            15 if *w == [0; 4] => Request::Act,
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -331,8 +338,8 @@ pub enum Server {
 /// - the shell, with no badge: add and remove; ask the console where the last
 ///   line was typed; have `term` open a window or say its program ended; and,
 ///   at the console, for the space: hand over the ring of its keys, ask the
-///   size, hand over its picture, or say with [`Request::Bare`] that there is
-///   no memory for one;
+///   size, hand over its picture, say with [`Request::Bare`] that there is
+///   no memory for one, or have its prompt ended for what was chosen there;
 /// - a window's badge, at the console: hand over its ring, and answer a copy;
 /// - a window's badge, at the screen program: ask its size, hand over its
 ///   picture, say what of it changed, and let it go;
@@ -350,7 +357,13 @@ pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
     let allowed = match (request, number_of(badge)) {
         (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0 && server != Server::Term,
         (
-            Request::Where | Request::Ring | Request::Size | Request::Bare | Request::Space { .. } | Request::Drawn,
+            Request::Where
+            | Request::Ring
+            | Request::Size
+            | Request::Bare
+            | Request::Space { .. }
+            | Request::Drawn
+            | Request::Act,
             None,
         ) => badge == 0 && server == Server::Console,
         (Request::Open { .. } | Request::Ended { .. }, None) => badge == 0 && server == Server::Term,

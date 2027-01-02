@@ -96,6 +96,11 @@ impl Question {
         (self.open, self.answer) = (None, None);
     }
 
+    /// Whether there is a question without an answer, on the screen or not.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// The question that is to be written on the screen now, once: the program
     /// calls this while the text face is shown. Not before a line that is
     /// being typed has ended.

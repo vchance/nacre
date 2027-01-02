@@ -16,7 +16,10 @@ use core::fmt::Write;
 
 use crate::pointer::ARROW_SPAN;
 
+mod chosen;
 mod look;
+
+pub use chosen::{Chosen, Deed};
 
 pub use look::{FAINTEST, Places, Stack, changed, draw, redraw};
 
@@ -454,6 +457,7 @@ pub struct Space {
     run_refused: bool,
     program_refused: bool,
     lifted: Option<Lifted>,
+    notice: Option<&'static str>,
 }
 
 /// A pane that is lifted: run `run`'s on the slab `slab`, and what that folder
@@ -517,6 +521,7 @@ impl Space {
             run_refused: false,
             program_refused: false,
             lifted: None,
+            notice: None,
         }
     }
 
@@ -530,6 +535,13 @@ impl Space {
         self.slabs_more = More::NONE;
         (self.run_refused, self.program_refused) = (false, false);
         self.lifted = None;
+        self.notice = None;
+    }
+
+    /// What the words below say instead of what the person is at: why the last
+    /// key did nothing. Nacre's own words.
+    pub fn notice(&mut self, words: Option<&'static str>) {
+        self.notice = words;
     }
 
     /// Lifts run `run`'s pane, and with it those above, off the slab `slab`:
@@ -799,6 +811,10 @@ impl Space {
     /// What `at` is, in words.
     pub fn say(&self, at: Option<At>, out: &mut Line) {
         const NAME: usize = 48;
+        if let Some(words) = self.notice {
+            let _ = write!(out, "{words}");
+            return;
+        }
         let _ = match at {
             None => write!(out, "nothing to show yet"),
             Some(At::Slab(id)) => {
@@ -833,7 +849,7 @@ impl Space {
                 let _ = write!(out, "run {} of program ", run.number);
                 run.program.write(out, NAME);
                 let others = if run.others { "; something else may have written there too" } else { "" };
-                write!(out, "{others}; the command changes {} lists more", run.number)
+                write!(out, "{others}; u undoes it, after asking; the command changes {} lists more", run.number)
             }
             Some(At::Program(number)) => {
                 let Some(program) = self.programs.iter().flatten().find(|p| p.number == number) else {

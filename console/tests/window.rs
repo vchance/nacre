@@ -32,6 +32,7 @@ fn all() -> Vec<Request> {
         Request::Order { numbers: [3, 1, 2, 0, 0, 0, 0, 0] },
         Request::Space { width: 960, height: 427 },
         Request::Drawn,
+        Request::Act,
     ]
 }
 
@@ -71,7 +72,7 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             let shell = match request {
                 Request::Add { .. } | Request::Remove { .. } => server != Server::Term,
                 Request::Where | Request::Ring | Request::Size | Request::Bare => server == Server::Console,
-                Request::Space { .. } | Request::Drawn => server == Server::Console,
+                Request::Space { .. } | Request::Drawn | Request::Act => server == Server::Console,
                 Request::Open { .. } | Request::Ended { .. } => server == Server::Term,
                 _ => false,
             };

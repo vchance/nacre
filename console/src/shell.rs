@@ -91,6 +91,7 @@ a compiled WebAssembly component (.cwasm, told by its content) is run by
 const DESKTOP_HELP: &str = "windows:    Ctrl-] shows them, Ctrl-\\ comes back to the text, Alt-Tab and
             Alt-Shift-Tab go round them and the shell's pane, Shift-PgUp and
             PgDn scroll, Alt-C copies, Alt-V pastes
+            In the space u on a run's pane is undo of that run
 run --window <program> [args]  with a window of its own drawing and no console
 run --term <program> [args]    with its console in a window; so is every program
                      typed in the shell's pane among the windows
@@ -1907,6 +1908,18 @@ impl Shell {
             }
         }
         Ok(())
+    }
+
+    /// Whether the next line is a command, from its beginning.
+    pub fn is_at_prompt(&self) -> bool {
+        self.len == 0 && !self.overflowed && !self.paging
+    }
+
+    /// Carries out `command`, which was chosen and not typed, at the prompt: as
+    /// the typed one is, and a prompt follows.
+    pub fn carry_out(&mut self, command: Command<'_>, system: &mut impl System) -> core::fmt::Result {
+        execute(Ok(command), system)?;
+        prompt(system)
     }
 
     /// The read was interrupted: forget the part of a line and start again.

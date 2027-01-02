@@ -21,7 +21,7 @@ use console::policy::Asked;
 use console::date::{Network, SERVERS, Settings};
 #[cfg(feature = "stick-save")]
 use console::shell::Sources;
-use console::shell::{AliasCommand, At, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, FreeNow, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
+use console::shell::{AliasCommand, At, Command, DateCommand, Destination, ERROR, EndError, Failure as Refusal, FileCommand, FreeNow, Launch, LibraryCommand, NetCommand, PLAIN, RunError, SHELLS, Shell, System, print_bytes, words};
 use nacre_supervise::off::{Report, State, Step};
 use user::boot::Boot;
 use user::link::shell::{
@@ -73,7 +73,7 @@ mod undo;
 mod space;
 #[path = "shell/parts.rs"]
 mod parts;
-use console::space::How;
+use console::space::{Deed, How};
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -907,6 +907,23 @@ impl Jobs {
             self.save_network_time()?;
         }
         Ok(())
+    }
+
+    /// Writes what was chosen in the space as it would have been typed, and
+    /// what the person is to know of it before the command asks.
+    fn say_chosen(&mut self, deed: Deed) -> fmt::Result {
+        match deed {
+            Deed::Undo(run) => {
+                writeln!(self, "undo {run}   (chosen in the space)")?;
+                // The name is anyone's to choose, and ends its line.
+                if let Some(program) = space::program_of(run) {
+                    write!(self, "run {run} was of program ")?;
+                    print_bytes(self, program.as_bytes(), false)?;
+                    writeln!(self)?;
+                }
+                writeln!(self, "it is undo and not a trial: what the program sent or copied elsewhere stays")
+            }
+        }
     }
 
     /// The newest time two operators agreed on becomes the floor of the next start: saved, without a word, when there is one newer than what
@@ -3939,13 +3956,24 @@ fn main(argument: usize) {
             println!("shell: WRONG, lost the console");
             return;
         }
-        said = match console.read() {
+        space::prompt(shell.is_at_prompt());
+        let read = console.read();
+        let chosen = space::prompted(match &read {
+            Ok(Input::Data(data)) => Some(data.as_bytes()),
+            _ => None,
+        });
+        said = match read {
             Ok(Input::Data(data)) => {
                 // A command may ask the file service, whatever the one
                 // before it heard (`user::files::set_patience`).
                 user::files::new_command();
                 jobs.keep_last();
-                shell.input(data.as_bytes(), &mut jobs)
+                match chosen {
+                    Some(deed) => jobs.say_chosen(deed).and_then(|()| match deed {
+                        Deed::Undo(run) => shell.carry_out(Command::Undo(Some(run)), &mut jobs),
+                    }),
+                    None => shell.input(data.as_bytes(), &mut jobs),
+                }
             }
             Ok(Input::Interrupted) => shell.interrupted(&mut jobs),
             // Ctrl-D: there is nothing to leave to.

@@ -1354,11 +1354,32 @@ impl State {
         }
     }
 
+    /// Shows the text and ends the shell's prompt with an empty line, for what
+    /// the person chose in the space. Not while a command works or a program
+    /// has the terminal, with something typed on the line, or with a question
+    /// about a device, which would come up with the text and take the keys.
+    fn act(&mut self) -> bool {
+        let space = self.desktop.as_ref().is_some_and(|d| d.face() == Face::Space);
+        let waits = self.console.is_reading() && !self.is_programs() && !self.console.is_editing();
+        if !space || !waits || self.question.is_open() {
+            return false;
+        }
+        self.to_text();
+        self.typed(b'\n', true);
+        true
+    }
+
     /// A request about windows (`console::window`): from the shell, which
     /// says which there are, or from a window's own program, which hands over
     /// the page of its events. Every capability that is not kept is deleted.
     fn window(&mut self, message: &Message, badge: u64, caps: [Option<u64>; 2], from: u64) {
         let (request, mut caps) = (window::gate(Server::Console, badge, &from_window(message)), caps);
+        // It carries no capability.
+        if request == Some(WindowRequest::Act) {
+            let answer = if self.act() { WindowReply::Done } else { WindowReply::Refused };
+            let _ = reply(from, &window_message(&answer.encode(), [None, None]));
+            return;
+        }
         // The person asked for this window in the shell's pane, and has
         // done nothing since.
         let asked = self.last_line.asks();

@@ -19,7 +19,8 @@
 //!     was|PATH|RUN                   that run's pane on the folder PATH is lifted
 //!     then|NAME                      a name that was in the folder before it
 //!     silent                         the file service said nothing of the last folder
-//!     arrow|X|Y                      the mouse's arrow, its tip there on the screen
+//!     notice|WORDS                   why the last key did nothing
+//!     arrow|X|Y                     the mouse's arrow, its tip there on the screen
 
 use console::bar::{self, COLUMNS, Face};
 use console::draw::Canvas;
@@ -195,6 +196,7 @@ fn told(text: &str) -> Told {
                 let (name, folder) = kind(name);
                 was.as_mut().expect("a lifted pane first").2.add(name, folder, None);
             }
+            ["notice", words] => space.notice(Some(String::from(words).leak())),
             ["silent"] => silent.push(slabs.len() - 1),
             ["arrow", x, y] => arrow = Some((x.parse().expect("x"), y.parse().expect("y"))),
             _ => panic!("not a line of a space: {line}"),

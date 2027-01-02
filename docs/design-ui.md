@@ -1242,8 +1242,9 @@ around none of the shell's checks. This replaces the confirming Enter in the lin
 2. The console shows the text face and ends the shell's waiting read with an empty line. It does so only if the shell is reading, nothing is typed
    on the line, no program has the terminal and no question about a device is there. Otherwise nothing happens, and the line says "busy".
 3. The shell's first thread, at its prompt, takes what was written down, writes the command as it would be typed, and runs the same function that
-   the typed one runs. An empty line answers every question with "no", so one that comes at a wrong moment does nothing. A line that is typed
-   throws away what was written down.
+   the typed one runs. An empty line answers every question with "no", so one that comes at a wrong moment does nothing. **What was written down
+   is for that one prompt**: if the console says "busy", or the prompt gets anything else first, it is thrown away at once, so that an Enter
+   pressed later never brings up a question nobody expects any more.
 4. The command says what it will do and asks, through the one function that asks (`ask`): it forgets all that was typed before the question, so
    neither a held key nor the key of the space answers it.
 5. The person stays on the text face with the answer. Ctrl-] leads back.
@@ -1265,6 +1266,11 @@ The space itself never changes anything, and has no question in it.
 **Different from the rules in 1.1, and why.** R11 cuts one thread. A program's things are one grant at the file service, which can be taken away
 only as a whole, so E cuts all of them and the question lists each. Cutting one alone would change the file service, and is not proposed here.
 R10's dropping on a running program stays out.
+
+**Cut, in detail.** `cut N` asks when it is typed too. The list of the program's things is read when the command runs, shown with the question, and
+read again after the `yes`: if it grew in between, the new list is shown and asked about, and nothing unseen is cut. A program cannot hold up its
+own cut: the requests are the shell's own and have a deadline. If the `SYNC` before the `UNDERIVE` fails or does not come back in time, the answer
+says what was cut and what was not, and whether the run has a pane.
 
 **Names.** A command line has no way to write some names (one with both a blank and a quote in it, say). Since the parts of an act are not read
 from text, they would reach the right file all the same; but the person could not check the written line by typing it. Such a name is refused in the

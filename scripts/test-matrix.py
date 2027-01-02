@@ -8125,6 +8125,139 @@ def desk_space_fast_session(screen, size):
     screen.to_text(f"text   keys: Nacre   {silent}")
 
 
+def desk_space_peel_machine():
+    """Acting in the space (docs/design-ui.md 9f): `u` on a run's pane is `undo` of that run, which asks at the prompt on the text
+    face, and only a typed `yes` does it. Where the prompt is not free nothing happens, and nothing comes of it later."""
+    machine = desk_machine()
+    return dict(machine, name="x86-full-desk-space-peel", timeout=600,
+                runner=functools.partial(run_desk_space, session=desk_space_peel_session),
+                note="peel: a key in the space asks at the prompt whether to undo a run; yes, no, a held key, and a prompt that is not free")
+
+
+def desk_space_peel_session(screen):
+    key, type_text = screen.monitor.key, screen.monitor.type
+    question, unchanged = "type yes to do it: ", "nothing was changed"
+    screen.start()
+    for number, run in enumerate(("garden.txt", "gone"), 1):
+        screen.command(f"run --write /notes /check change 0 {run}", f"(run {number};")
+    top = ["slab|", "name|big", "name|check", "name|letters/", "name|notes/", "name|reports/", "name|work/"]
+    others = ["slab|letters", "name|bank.txt", "slab|reports", "name|2026.csv", "slab|work", "name|invoices/"]
+    runs = ["run|1|check", "change|notes|garden.txt|changed", "run|2|check", "change|notes|gone|removed"]
+    folders = ["slab|notes", "name|garden.txt|changed|1", "name|ideas.txt", *top, *others, *runs]
+    not_now = "notice|not now: the prompt is not free (a command works, a program has the terminal, or something is typed there)"
+
+    def is_gone(gone):
+        mark = screen.type_line("files /notes")
+        screen.said("ideas.txt", mark)
+        screen.prompt(mark, "'files'")
+        if ("gone" in screen.output()[mark:]) == gone:
+            raise OSError(f"/notes/gone is {'there' if gone else 'not there'}")
+
+    def asks_nothing(what):
+        """Enter at the prompt is only Enter."""
+        mark = screen.type_line("")
+        time.sleep(1.5)
+        if question in screen.output()[mark:] or "undo" in screen.output()[mark:]:
+            raise OSError(f"Enter brought up a question {what}")
+
+    def peel(times=1):
+        """`u` on run 2's pane, from the text, `times` times as fast as a held key repeats: where the log stood before."""
+        key("ctrl-bracket_right")
+        screen.space(folders)
+        key("up")
+        screen.space(folders, "u")
+        mark = len(screen.output())
+        type_text("u" * times)
+        screen.said(question, mark)
+        screen.text_face()
+        said = screen.output()[mark:]
+        for words in ("undo 2   (chosen in the space)", "run 2 was of program check", "it is undo and not a trial", "notes/gone"):
+            if words not in said:
+                raise OSError(f"the question does not say '{words}'")
+        return mark
+
+    # On a folder the key does nothing, and says so; the next key takes that away.
+    key("ctrl-bracket_right")
+    screen.space(folders)
+    key("u")
+    screen.space([*folders, "notice|u undoes a run: go to its pane first"])
+    key("right")
+    screen.space(folders, "r")
+    key("left")
+    screen.to_text()
+
+    # No; then Enter alone.
+    for answer in ("no\r", "\r"):
+        mark = peel()
+        type_text(answer)
+        screen.said(unchanged, mark)
+        screen.prompt(mark, "the answer")
+        is_gone(True)
+        asks_nothing("after the answer")
+        # The person is where they were; the peel begins at the folder again.
+        key("ctrl-bracket_right")
+        screen.space(folders, "u")
+        key("down")
+        screen.space(folders)
+        screen.to_text()
+
+    # The key repeats, as a held one does, before the question and after it (QEMU's monitor cannot hold one down so that it repeats):
+    # that is no yes, and what it typed there spoils one.
+    mark = peel(times=12)
+    type_text("uuu")
+    if unchanged in screen.output()[mark:]:
+        raise OSError("a repeated key answered the question")
+    type_text("yes\r")
+    screen.said(unchanged, mark)
+    screen.prompt(mark, "the answer to the held key")
+    is_gone(True)
+    key("ctrl-bracket_right")
+    screen.space(folders, "u")
+
+    # The prompt is not free: a line is begun there. Nothing happens, the line stays, and no question comes later.
+    screen.to_text()
+    mark = len(screen.output())
+    type_text("li")
+    time.sleep(0.5)
+    key("ctrl-bracket_right")
+    screen.space(folders, "u")
+    key("u")
+    screen.space([*folders, not_now], "u")
+    screen.to_text()
+    type_text("st\r")
+    screen.said("programs:", mark)
+    screen.prompt(mark, "the line that was begun")
+    asks_nothing("that was refused over a begun line")
+
+    # Nor while a command works.
+    mark = screen.type_line("show big")
+    screen.said("line 000050 ", mark)
+    key("ctrl-bracket_right")
+    key("u")
+    screen.space([*folders, not_now], "u", "working: Ctrl-C stops it|")
+    if "line 039999 " in screen.output()[mark:]:
+        raise OSError("the command ended before the key was pressed")
+    key("ctrl-backslash")
+    screen.said("interrupted", mark)
+    screen.prompt(mark, "the command that was stopped")
+    screen.text_face()
+    asks_nothing("that was refused while a command worked")
+    is_gone(True)
+
+    # Yes: the file is back, and the undo is a run of its own.
+    key("ctrl-bracket_right")
+    screen.space(folders, "u")
+    key("down")
+    screen.space(folders)
+    screen.to_text()
+    mark = peel()
+    type_text("yes\r")
+    screen.said("put back 1", mark)
+    screen.prompt(mark, "the undo")
+    is_gone(False)
+    screen.command("show /notes/gone", "an old list")
+
+
 def run_desk_space(machine, name, log, timeout, session=None):
     files = {"check": startcheck_elf(), "letters/bank.txt": b"a letter\n", "notes/garden.txt": b"beans\n", "notes/gone": b"an old list\n",
              "notes/ideas.txt": b"none\n", "reports/2026.csv": b"1,2\n", "work/invoices/001.txt": b"12.00\n", "work/invoices/002.txt": b"7.50\n"}
@@ -25006,6 +25139,7 @@ def main():
         desk_space_machine(),
         desk_space_fast_machine("", 1280, 800),
         desk_space_fast_machine("-1080", 1920, 1080),
+        desk_space_peel_machine(),
         desk_text_machine(),
         desk_mouse_machine(),
         desk_laptop_machine("", 1280, 800),
