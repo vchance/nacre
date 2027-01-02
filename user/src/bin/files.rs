@@ -455,10 +455,7 @@ impl DiskDevice {
     /// drive that answers, is told apart: it costs that read and not the pool.
     /// A write or a flush the drive fails is never told so.
     fn unread(&self, ended: nacre_blk::Ended, block: u64) -> DeviceError {
-        match ended {
-            nacre_blk::Ended::Answered(nacre_blk::answer::MEDIUM) => DeviceError::Medium(block),
-            ended => self.failed(ended),
-        }
+        if nacre_blk::unread(ended) { DeviceError::Medium(block) } else { self.failed(ended) }
     }
 
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
