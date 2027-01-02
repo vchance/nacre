@@ -505,7 +505,8 @@ decides whether such a screen gets 60 or 30 frames a second for moving things.
 A program started by the shell has 2 MiB unless `--mem` says more; the shell has 64 MiB for all of them on a machine
 of 1 GiB or more, and one program 56 MiB at most (`docs/filesystem-service.md:700-702`, `console/src/shell.rs:64`)
 **[R]**. Eight programs with windows of 800 by 600 need about 8 × (2 + 1.8 + 1.8) = 45 MiB: it fits, just. Larger
-windows do not (D9).
+windows do not (D9). Since then the shell's memory grows with the computer, to half of what is free, and `--mem` may ask
+for most of it (`docs/filesystem-service.md`, "The shell's memory").
 
 ### 3.3 Which effects fit without a graphics driver
 
@@ -1080,8 +1081,8 @@ pane back. A window that changes size lays its text out again. When a text progr
 | Domains | root, console, shell, disk driver, files, `desk`, `term` and 8 programs: 15 | 16 | Yes, one free: no ninth helper beside a program that starts one |
 | Threads (the shares) | root 3, console 3, driver 3, files 4, `desk` 3, `term` 2, shell 36, and 4 kept for a restart: 58 | 64 | Yes |
 | `term`'s capability places | about 15 of its own and 5 a window: 55, and a few while a window opens | 62 | **Yes, closely.** A ninth window, or one more capability a window, would not |
-| The shell's memory: text programs | 2 MiB each: 16 MiB | **16 MiB**, which all programs started without `--mem` share, whatever the shell has | **No: seven fit.** The eighth starts with `run --mem 2M`, on a machine where the shell has 64 MiB (512 MiB free at the start); the boot shows both. This is the shell's rule from before; PR #358 changes these numbers |
-| The shell's memory: drawn windows | 2 MiB and a picture of the screen each | 64 MiB | 1280x800: eight. 1920x1080: six. 2560x1600: three. **3840x2400: one** |
+| The shell's memory: text programs | 2 MiB each: 16 MiB | **16 MiB**, which all programs started without `--mem` share, whatever the shell has | **No: seven fit.** The eighth starts with `run --mem 2M`, on a machine with 512 MiB free at the start or more; the boot shows both |
+| The shell's memory: drawn windows | 2 MiB and a picture of the screen each: 6 MiB at 1280x800, 10 at 1920x1080, 18 at 2560x1600, 37 at 3840x2400 | Half of the free memory (`filesystem-service.md`, "The shell's memory"), less what else it holds | Eight at 3840x2400 take about 300 MiB: all eight fit from about 750 MiB free (a machine of 1 GiB). At 512 MiB free (64 MiB): 1280x800 eight, 1920x1080 six, 2560x1600 three, 3840x2400 one |
 | `term`'s memory | its windows' pictures, together at most a screen's, and 4 MiB | root's | Yes |
 
 **When something is not well.** With `desk` hung, `term` waits up to two seconds for each window it draws, and all
@@ -1089,7 +1090,7 @@ text windows wait with it; the text console and the shell are not held. With `te
 keep their places until the next start: the shell cannot tell a `term` that ended from one that is slow. The word
 `copied` in the line goes only at the next chord after the text's ten minutes are over.
 
-What does not fit is the eighth program without `--mem`, and drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
+What does not fit is the eighth program without `--mem`, and, near 512 MiB free, drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
 shown in a tile. Giving it the tile's size, and more when the tile grows, is the cure; it is not built.
 
 ## 10. Questions for the owner

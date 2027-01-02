@@ -14,7 +14,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use core::fmt::Write;
 
-use console::shell::{At, Failure as Refusal, FreeNow, Launch};
+use console::shell::{At, Failure as Refusal, Launch};
 use console::volume::name as volume_name;
 use nacre_linker::list::{Hash, hash, hex, printable, unhex};
 use nacre_linker::translations::{COPY_MOST, hint};
@@ -28,6 +28,11 @@ use user::mapping::Spot;
 const _: () = assert!(nacre_start::OUTPUT_HEADER == storage::HEADER);
 use super::volumes::{self, Place};
 use super::{COMPONENT_LEAST, INPUT_MOST, Job, Jobs, LOOK_NS, Name, OUTPUT_AT, RunError, SETTLE_NS, Start, TOOL, ended, reclaim};
+
+/// The most the translator is given, in MiB, where the shell has it free. Measured (`translate`'s own peak of heap): 24 MiB for 782 KiB of
+/// input, 27 for 910 KiB, 49 for 1.6 MiB, 79 for 2.7 MiB of many small functions, 65 for the 3.5 MiB of jaq; and about 10 MiB more of --mem
+/// than the peak. 192 covers the 4 MiB an input may be.
+const TRANSLATOR_MOST: usize = 192;
 
 /// What the image says of the runner and the translator: the SHA-256 of each, in digits, or nothing where this build was made without
 /// them (a `.wasm` is then refused in words).
@@ -269,7 +274,7 @@ impl Jobs {
         }
         // A memory the shell cannot give is said before the file is translated, not after: the run would end in this.
         if !super::room_for(0, *pages) {
-            return Err(self.cannot(format_args!("no room to start it with that memory{}", FreeNow(super::free_pages() / 256))));
+            return Err(self.cannot(format_args!("no room to start it with that memory{}", super::free_now())));
         }
         let name = hint(At::typed(launch.program).path.rsplit('/').next().unwrap_or("?"));
         Ok(Plain { wasm: hash(image), name, bytes: image.len(), memory, component })
@@ -481,80 +486,75 @@ impl Jobs {
             plain.bytes.div_ceil(1024)
         ))?;
         let began = clock();
-        // 24 MiB for a small file, else 48 MiB, and 48 MiB once more if the first said the memory was not enough (exit 3).
-        let mut mebibytes: usize = if plain.bytes < 256 << 10 { 24 } else { 48 };
-        let (code, output) = loop {
-            let Some(output) = self.translation_output() else {
-                let _ = delete(tool.memory);
-                return Err(self.cannot(format_args!("{name}: no room for the translator's output (4 MiB, from the shell's own memory)")));
-            };
-            let pages = mebibytes << 8;
-            let files = [("input", plain.memory)];
-            let arguments: [&[u8]; 1] = [b"translate"];
-            let label = format!("{name} (translating)");
-            let started = self.take_on(&Start {
-                name: Name::new(&label),
-                image,
-                index: abi::boot::MAX_IMAGES + place,
-                pages,
-                arguments: Some(&arguments),
-                place,
-                said: None,
-                files: &files,
-                libraries: &[],
-                library_paths: &[],
-                needing: None,
-                folders: None,
-                on_stick: None,
-                asked: pages,
-                component: false,
-                output: Some(output),
-                console: false,
-                window: false,
-            });
-            let number = match started {
-                Ok(number) => number,
-                Err(error) => {
-                    let _ = delete(output);
-                    let _ = delete(tool.memory);
-                    return Err(match error {
-                        RunError::NoRoom => self.cannot(format_args!(
-                            "{name}: no memory for the translator now ({mebibytes} MiB beside the shell's own): end a program (`list`) or wait for one to end"
-                        )),
-                        _ => self.cannot(format_args!("{name}: the translator could not be started")),
-                    });
-                }
-            };
-            let Some(job) = self.find(number) else {
-                let _ = delete(output);
-                let _ = delete(tool.memory);
-                return Err(self.cannot(format_args!("{name}: the translator ended at its start")));
-            };
-            let waited = self.wait_for(&job);
-            let code = Self::exit_code(&job, place);
-            self.finish_job(job, place);
-            match waited {
-                Waited::Ended => {}
-                Waited::Interrupted => {
-                    let _ = delete(output);
-                    let _ = delete(tool.memory);
-                    self.wr_say(format_args!("{name}: translation stopped; nothing was kept"))?;
-                    return Err(Refusal::Reported);
-                }
-                Waited::GaveUp => {
-                    let _ = delete(output);
-                    let _ = delete(tool.memory);
-                    return Err(self.cannot(format_args!("{name}: gave up after 10 minutes; nothing was kept")));
-                }
-            }
-            // The translator's domain is gone: its output is the shell's alone.
-            if code == Some(3) && mebibytes < 48 {
-                let _ = delete(output);
-                mebibytes = 48;
-                continue;
-            }
-            break (code, output);
+        let Some(output) = self.translation_output() else {
+            let _ = delete(tool.memory);
+            return Err(self.cannot(format_args!("{name}: no room for the translator's output (4 MiB, from the shell's own memory)")));
         };
+        // What the shell has free, less 2 MiB for itself, and TRANSLATOR_MOST at the most; never less than 24 MiB for a small file and 48 for
+        // another, which is what a shell of 64 MiB gives. The budget is taken whole while it runs: where under 194 MiB are free, only 2 are
+        // left for anything else paid from the shell, which waits for the translator.
+        let floor: usize = if plain.bytes < 256 << 10 { 24 } else { 48 };
+        let mebibytes = (super::free_pages() >> 8).saturating_sub(2).min(TRANSLATOR_MOST).max(floor);
+        let pages = mebibytes << 8;
+        let files = [("input", plain.memory)];
+        let arguments: [&[u8]; 1] = [b"translate"];
+        let label = format!("{name} (translating)");
+        let started = self.take_on(&Start {
+            name: Name::new(&label),
+            image,
+            index: abi::boot::MAX_IMAGES + place,
+            pages,
+            arguments: Some(&arguments),
+            place,
+            said: None,
+            files: &files,
+            libraries: &[],
+            library_paths: &[],
+            needing: None,
+            folders: None,
+            on_stick: None,
+            asked: pages,
+            component: false,
+            output: Some(output),
+            console: false,
+            window: false,
+        });
+        let number = match started {
+            Ok(number) => number,
+            Err(error) => {
+                let _ = delete(output);
+                let _ = delete(tool.memory);
+                return Err(match error {
+                    RunError::NoRoom => self.cannot(format_args!(
+                        "{name}: no memory for the translator now ({mebibytes} MiB beside the shell's own): end a program (`list`) or wait for one to end"
+                    )),
+                    _ => self.cannot(format_args!("{name}: the translator could not be started")),
+                });
+            }
+        };
+        let Some(job) = self.find(number) else {
+            let _ = delete(output);
+            let _ = delete(tool.memory);
+            return Err(self.cannot(format_args!("{name}: the translator ended at its start")));
+        };
+        let waited = self.wait_for(&job);
+        let code = Self::exit_code(&job, place);
+        self.finish_job(job, place);
+        match waited {
+            Waited::Ended => {}
+            Waited::Interrupted => {
+                let _ = delete(output);
+                let _ = delete(tool.memory);
+                self.wr_say(format_args!("{name}: translation stopped; nothing was kept"))?;
+                return Err(Refusal::Reported);
+            }
+            Waited::GaveUp => {
+                let _ = delete(output);
+                let _ = delete(tool.memory);
+                return Err(self.cannot(format_args!("{name}: gave up after 10 minutes; nothing was kept")));
+            }
+        }
+        // The translator's domain is gone: its output is the shell's alone.
         let _ = delete(tool.memory);
         let secs = (clock().saturating_sub(began) / 1_000_000_000) as u32;
         // Read through a capability of its own, read only, so that the mapping goes with it.
@@ -592,7 +592,7 @@ impl Jobs {
         if code != Some(0) {
             let text = cleaned(bytes);
             return Err(match code {
-                Some(3) => self.cannot(format_args!("{name}: too big to translate with the memory this shell has (48 MiB needed beside its own): {text}")),
+                Some(3) => self.cannot(format_args!("{name}: too big to translate with the memory this shell has (it was given what is free, {TRANSLATOR_MOST} MiB at the most; the larger the file, the more it needs): {text}")),
                 Some(2) if !text.is_empty() => self.cannot(format_args!("{name}: cannot be translated: {text}")),
                 Some(2) => self.cannot(format_args!("{name}: cannot be translated (the translator gave no reason)")),
                 Some(other) => self.cannot(format_args!("{name}: the translator ended with code {other}: nothing was kept")),
