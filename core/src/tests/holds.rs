@@ -285,6 +285,20 @@ fn a_revoke_of_a_long_branch() {
     assert!(taking.links <= branch + 5 * marks + 200, "{} links", taking.links);
 }
 
+/// New numbers for a context forget the record of those before, which is in one
+/// of the 4 places of the domain that pays, and not in any other's.
+#[test]
+fn new_numbers_for_a_context() {
+    let (mut rig, p) = one();
+    let context = made(&mut rig, p, B, kind::CONTEXT, 0);
+    let mut set = |budget| {
+        let args = [context, 0, 0, budget, 10 * MS, 0, 0, 0];
+        longest(|| assert_eq!(rig.call8(p, call::CONTEXT_SET, args), Outcome::Reply(OK)))
+    };
+    set(MS);
+    row("new numbers for a context: links", set(2 * MS).links, 4);
+}
+
 /// The contexts a domain paid for are looked for in every table when it ends.
 #[test]
 fn the_end_of_a_domain_that_pays_for_a_context() {

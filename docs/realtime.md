@@ -305,6 +305,7 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | | run queue entries | T x T / 2 + 2T | 2 016 |
 | Destroying a notification or an endpoint every thread waits at | threads woken | T - 1 | 63 |
 | | run queue entries | T x T / 2 | 1 953, 1 957 |
+| New numbers for a context (`CONTEXT_SET`; before, every domain's places: 4D, 64) | links, the records of waiting numbers read | 4, whatever D | 4 |
 | A new ceiling for a domain with every thread, each on a context and runnable, no loans | threads | 10T + 8 | 641 |
 | | run queue entries | 3T x T | 11 781 |
 | A message that moves four notifications away, nobody waiting on them | threads | 4T + 32 | 264 |
