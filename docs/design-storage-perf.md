@@ -646,7 +646,8 @@ What changed, against section 4.2:
   own data path (`transfer`, `open_client`) serves the ESP only. A `HANDOFF`
   the driver refuses (a write range outside the gate's window, say) makes the
   first start refuse the partition, as a partition with no pool does.
-- **Driver sessions, at most four** (`nacre_blk::MAX_SESSIONS`). A session is
+- **Driver sessions, at most eight** (`nacre_blk::MAX_SESSIONS`; four until the file
+  service got one for each part of its volume, `docs/design-strands.md` 7.1). A session is
   one client badge's: `OPEN` by a badge that holds one replaces it, by another
   badge takes a free place, and with none free is `FULL` and nobody's session
   is touched (`open_place`). Only the opener's badge uses its session
@@ -728,8 +729,11 @@ There is no AHCI driver. **PIN** (`nacre_blk::op::PIN`, `PINNED_BADGE`) is the w
 and nothing else: the supervisor binds the badge to `start..start + blocks` (and to reading, or to writing where the
 driver and the build allow it: it only narrows) before the client opens, an `OPEN` by that badge with no pin is
 refused, and neither a re-`OPEN`, a `DERIVE`, a presented range nor an info call gets past it. The pin is refused
-while the badge holds a session, ends with the session's `RELEASE`, and with the driver. The driver holds two pins
-(`PINS_MAX`: an instance whose release is retried and its successor); a full table refuses a new pin and drops none.
+while the badge holds a session, ends with the session's `RELEASE`, and with the driver. The driver holds eight pins
+(`PINS_MAX`: an instance whose release is retried and its successor, each with four parts of a volume at most); a full
+table refuses a new pin and drops none. Each part has a badge of its own (`part_badge`), its own pin and its own session;
+two parts of one client never have a block in common, and no session is ever widened. To the record of failed flushes
+(`Unflushed`) they are one client, which is told once and forgotten when its last part is released.
 
 **Since the internal pool's PIN.** Every driver that serves with `blockserve` refuses, by default, the `OPEN` of the
 badges that are a file service's and have no pin: `PINNED_BADGE` (a stick's Pearl partition), `FIRST_FILES_BADGE` (the
@@ -747,7 +751,7 @@ the one after it and block 0 are refused.
 ## 9. S3 as built
 
 What changed, against section 4.3. The protocol is built once, on the S2
-path (driver sessions, up to four, one per client badge).
+path (driver sessions, one per client badge).
 
 - **The calls.** `READV` (12) and `WRITEV` (13), words `[count, 0, 0, 0]`
   (`WRITEV` word 2 non-zero asks for `FUA` and is `UNSUPPORTED`, as for `WRITE`;
