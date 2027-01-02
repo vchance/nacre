@@ -81,6 +81,29 @@ pub const fn client_badge(instance: u32) -> u64 {
     CLIENT_BADGE | (instance as u64) << 32
 }
 
+/// The most parts a volume has, and so the most sessions one instance of the
+/// file service holds (`nacre_fs`'s `PARTS_MOST`; `files` asserts they agree).
+pub const PARTS_MOST: u32 = 4;
+/// Where a badge says which part its session is for.
+const PART_SHIFT: u32 = 8;
+const PART_BITS: u64 = 0xff << PART_SHIFT;
+
+/// The badge of the session for part `part` of the volume that the file service
+/// with the badge `client` serves: each part has a session of its own, bound to
+/// its own blocks, so that none is ever widened (`docs/design-strands.md` 7.1).
+/// Part 0's is `client` itself.
+pub const fn part_badge(client: u64, part: u32) -> u64 {
+    assert!(part < PARTS_MOST && client & 0xffff_ffff == CLIENT_BADGE);
+    client | (part as u64) << PART_SHIFT
+}
+
+/// Whose session it is: the [`client_badge`] of which `badge` is a part's, or
+/// the badge itself. What a client is to be told of a failed flush is told once,
+/// on whichever of its sessions it asks first.
+pub const fn client_of(badge: u64) -> u64 {
+    if (badge & 0xffff_ffff) & !PART_BITS == CLIENT_BADGE { badge & !PART_BITS } else { badge }
+}
+
 /// The badge of the file service's first start, which has the driver's data
 /// path from `store`'s handoff (`docs/design-storage-perf.md` S2): not
 /// [`CLIENT_BADGE`], which `store` and the range client hold, and not any
@@ -113,9 +136,11 @@ pub const fn uses_session(label: u32) -> bool {
 
 /// The most sessions a driver holds at once: one per client badge, each with
 /// a buffer window of its own (`docs/design-storage-perf.md` 4.2). The file
-/// service, the storage manager and the range client are three; the fourth is
-/// a successor that opens before the root task has released its predecessor.
-pub const MAX_SESSIONS: usize = 4;
+/// service has one for each part of its volume ([`PARTS_MOST`]), and a successor
+/// as many before the root task has released its predecessor. In the first
+/// start there is no successor: the file service's, the storage manager's and
+/// the range client's two are seven at most.
+pub const MAX_SESSIONS: usize = 2 * PARTS_MOST as usize;
 
 /// The distance between two sessions' windows, in the driver's memory and in
 /// the device's DMA space: the most a buffer may be (2 MiB, `MAX_TRANSFER`), so
@@ -194,6 +219,11 @@ impl Sessions {
         Some(place)
     }
 
+    /// Whether `client` holds a session for any part ([`client_of`]).
+    pub fn has_client(&self, client: u64) -> bool {
+        self.owners.iter().flatten().any(|&badge| client_of(badge) == client)
+    }
+
     /// How many sessions are open.
     pub fn count(&self) -> usize {
         self.owners.iter().flatten().count()
@@ -241,6 +271,10 @@ pub const fn whole_badge(n: u32) -> u64 {
 /// that is not listed here (`store`'s, the range client's, the writer's, [`whole_badge`]) opens the whole disk, and
 /// nothing a caller leaves out can make one of these do so.
 pub const fn needs_pin(badge: u64) -> bool {
+    // Any part's, whoever the client is: nothing else has a part.
+    if client_of(badge) != badge {
+        return true;
+    }
     if badge == PINNED_BADGE || badge == FIRST_FILES_BADGE {
         return true;
     }
@@ -267,15 +301,15 @@ pub struct Pin {
 }
 
 /// The driver's bindings: a fixed number, [`PINS_MAX`]. A stick has one file service at a time; the internal pool's driver
-/// has one instance and, for the time its predecessor's release is retried, a second. A binding ends with its badge's
-/// `RELEASE`; a full table refuses a new one (`FULL`) and drops none.
+/// has one instance and, for the time its predecessor's release is retried, a second, each with a binding for every part of its
+/// volume. A binding ends with its badge's `RELEASE`; a full table refuses a new one (`FULL`) and drops none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Pins {
     held: [Option<Pin>; PINS_MAX],
 }
 
 /// How many bindings a driver holds.
-pub const PINS_MAX: usize = 2;
+pub const PINS_MAX: usize = 2 * PARTS_MOST as usize;
 
 impl Pins {
     pub const fn new() -> Self {
@@ -289,9 +323,11 @@ impl Pins {
 
     /// [`op::PIN`]: `Err` is the answer's label and nothing changed. The badge must be one that takes a pin; the range must be
     /// inside the disk (`disk_blocks`, no overflow, not empty); `write` needs a disk that is written
-    /// (`disk_writes`); and a badge that holds a session is refused, so that a live session is never widened.
+    /// (`disk_writes`); a badge that holds a session is refused, so that a live session is never widened; and so is a range with
+    /// a block that another part of the same client is bound to.
     pub fn pin(&mut self, sessions: &Sessions, badge: u64, start: u64, blocks: u64, write: bool, disk_blocks: u64, disk_writes: bool) -> Result<(), u32> {
-        if !needs_pin(badge) || blocks == 0 {
+        let part = (badge & PART_BITS) >> PART_SHIFT;
+        if !needs_pin(badge) || client_of(badge) != badge && part >= u64::from(PARTS_MOST) || blocks == 0 {
             return Err(answer::INVALID);
         }
         match start.checked_add(blocks) {
@@ -302,6 +338,12 @@ impl Pins {
             return Err(answer::READ_ONLY);
         }
         if sessions.place_of(badge).is_some() {
+            return Err(answer::INVALID);
+        }
+        let meets = |pin: &Pin| {
+            pin.badge != badge && client_of(pin.badge) == client_of(badge) && start < pin.start + pin.blocks && pin.start < start + blocks
+        };
+        if self.held.iter().flatten().any(meets) {
             return Err(answer::INVALID);
         }
         let pin = Pin { badge, start, blocks, write };
@@ -322,6 +364,11 @@ impl Pins {
                 *held = None;
             }
         }
+    }
+
+    /// Whether a part of `client` is bound ([`client_of`]).
+    pub fn has_client(&self, client: u64) -> bool {
+        self.held.iter().flatten().any(|pin| client_of(pin.badge) == client)
     }
 
     /// Whether a presented range (its first block and blocks) lies inside what `badge` is bound to; a badge with no
@@ -934,7 +981,7 @@ mod badge_tests {
     }
 
     #[test]
-    fn at_most_four_sessions_and_a_fifth_badge_is_full() {
+    fn there_are_so_many_sessions_and_the_next_badge_is_full() {
         let mut owners = [None; MAX_SESSIONS];
         for n in 0..MAX_SESSIONS {
             let badge = client_badge(n as u32 + 1);
@@ -942,8 +989,8 @@ mod badge_tests {
             assert_eq!(place, n);
             owners[place] = Some(badge);
         }
-        // Every place is taken: a fifth badge gets none, and nobody's goes.
-        assert_eq!(open_place(&owners, client_badge(9)), None);
+        // Every place is taken: one badge more gets none, and nobody's goes.
+        assert_eq!(open_place(&owners, client_badge(MAX_SESSIONS as u32 + 1)), None);
         // The owners still open again.
         for n in 0..MAX_SESSIONS {
             assert_eq!(open_place(&owners, client_badge(n as u32 + 1)), Some(n));
@@ -1003,7 +1050,64 @@ mod badge_tests {
         assert_eq!(pins.get(PINNED_BADGE), Some(Pin { badge: PINNED_BADGE, start: 100, blocks: 50, write: false }));
         // The last block of the disk is inside.
         assert_eq!(pins.pin(&none, PINNED_BADGE, disk - 1, 1, false, disk, false), Ok(()));
-        assert_eq!(PINS_MAX, 2);
+    }
+
+    /// Each part of a volume has a session and a binding of its own, and nothing
+    /// reaches from one to another or to the whole disk.
+    #[test]
+    fn a_part_is_bound_by_itself_and_never_opens_the_whole_disk() {
+        let none = Sessions::new();
+        let mut pins = Pins::new();
+        let disk = 1 << 20;
+        for client in [FIRST_FILES_BADGE, client_badge(1), client_badge(9)] {
+            let mut seen = [0; PARTS_MOST as usize];
+            for part in 0..PARTS_MOST {
+                let badge = part_badge(client, part);
+                assert!(needs_pin(badge) && client_of(badge) == client && !seen.contains(&badge));
+                assert!(badge != SHUTDOWN_BADGE && badge != RANGE_BADGE && !range_allowed(badge) && !supervisor_only(badge));
+                seen[part as usize] = badge;
+            }
+        }
+        // Also of one that opens the whole disk otherwise, and with a part too many.
+        assert!(needs_pin(part_badge(CLIENT_BADGE, 1)) && needs_pin(CLIENT_BADGE | 9 << 8));
+        assert_eq!(pins.pin(&none, client_badge(1) | 4 << 8, 0, 10, false, disk, true), Err(answer::INVALID));
+        for other in [SHUTDOWN_BADGE, RANGE_BADGE, PINNED_BADGE, WRITER_BADGE, CLIENT_BADGE, PROBE_BADGE, whole_badge(3)] {
+            assert_eq!(client_of(other), other);
+        }
+
+        let part = |n| part_badge(client_badge(1), n);
+        assert_eq!(pins.pin(&none, part(0), 100, 50, true, disk, true), Ok(()));
+        // Two parts never have a block in common; neighbours may touch.
+        for (start, blocks) in [(100, 50), (149, 1), (99, 2), (0, disk), (120, 5)] {
+            assert_eq!(pins.pin(&none, part(1), start, blocks, true, disk, true), Err(answer::INVALID), "{start} {blocks}");
+        }
+        assert_eq!(pins.pin(&none, part(1), 150, 50, true, disk, true), Ok(()));
+        // The successor's parts are the same blocks.
+        assert_eq!(pins.pin(&none, part_badge(client_badge(2), 0), 100, 50, true, disk, true), Ok(()));
+        assert!(!pins.allows_presented(part(0), 150, 1) && pins.allows_presented(part(1), 150, 1));
+        assert_eq!(pins.get(part(2)), None);
+    }
+
+    /// An instance and its successor, each with every part, find places.
+    #[test]
+    fn two_instances_with_every_part_fit_and_a_client_ends_with_its_last_part() {
+        let (mut sessions, mut pins) = (Sessions::new(), Pins::new());
+        let badges = [1, 2].map(client_badge).into_iter().flat_map(|client| (0..PARTS_MOST).map(move |part| part_badge(client, part)));
+        for badge in badges {
+            let start = u64::from(badge as u32 >> 8) * 100;
+            assert_eq!(pins.pin(&sessions, badge, start, 100, true, 1 << 20, true), Ok(()));
+            let place = sessions.place_for_open(badge).unwrap();
+            sessions.assign(place, badge);
+        }
+        assert_eq!(pins.pin(&sessions, client_badge(3), 0, 1, true, 1 << 20, true), Err(answer::FULL));
+        for part in (0..PARTS_MOST).rev() {
+            assert!(sessions.has_client(client_badge(1)) && pins.has_client(client_badge(1)), "{part}");
+            let badge = part_badge(client_badge(1), part);
+            assert!(sessions.release(badge).is_some());
+            pins.clear(badge);
+        }
+        assert!(!sessions.has_client(client_badge(1)) && !pins.has_client(client_badge(1)));
+        assert!(sessions.has_client(client_badge(2)) && sessions.count() == PARTS_MOST as usize);
     }
 
     #[test]
@@ -1084,12 +1188,14 @@ mod badge_tests {
             assert_eq!(pins.pin(&sessions, badge, 100, 50, false, 1 << 20, true), Ok(()), "{instance}");
             pins.clear(badge);
         }
-        // Without the release two failures fill it, and every later pin is refused.
-        assert_eq!(pins.pin(&sessions, client_badge(51), 100, 50, false, 1 << 20, true), Ok(()));
-        assert_eq!(pins.pin(&sessions, client_badge(52), 100, 50, false, 1 << 20, true), Ok(()));
-        assert_eq!(pins.pin(&sessions, client_badge(53), 100, 50, false, 1 << 20, true), Err(answer::FULL));
+        // Without the release failures fill it, and every later pin is refused.
+        let most = PINS_MAX as u32;
+        for instance in 51..51 + most {
+            assert_eq!(pins.pin(&sessions, client_badge(instance), 100, 50, false, 1 << 20, true), Ok(()));
+        }
+        assert_eq!(pins.pin(&sessions, client_badge(51 + most), 100, 50, false, 1 << 20, true), Err(answer::FULL));
         pins.clear(client_badge(51));
-        assert_eq!(pins.pin(&sessions, client_badge(53), 100, 50, false, 1 << 20, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(51 + most), 100, 50, false, 1 << 20, true), Ok(()));
     }
 
     #[test]
@@ -1107,15 +1213,17 @@ mod badge_tests {
             pins.clear(badge);
             assert_eq!(pins.get(badge), None);
         }
-        // Two at once (an instance whose release is retried and its successor); a third is refused, and nothing is dropped.
-        assert_eq!(pins.pin(&sessions, client_badge(11), 100, 50, false, disk, true), Ok(()));
-        assert_eq!(pins.pin(&sessions, client_badge(12), 100, 50, false, disk, true), Ok(()));
-        assert_eq!(pins.pin(&sessions, client_badge(13), 100, 50, false, disk, true), Err(answer::FULL));
-        assert!(pins.get(client_badge(11)).is_some() && pins.get(client_badge(12)).is_some());
-        assert_eq!(pins.get(client_badge(13)), None);
+        // As many at once as there are places; one more is refused, and nothing is dropped.
+        let next = 11 + PINS_MAX as u32;
+        for instance in 11..next {
+            assert_eq!(pins.pin(&sessions, client_badge(instance), 100, 50, false, disk, true), Ok(()));
+        }
+        assert_eq!(pins.pin(&sessions, client_badge(next), 100, 50, false, disk, true), Err(answer::FULL));
+        assert!((11..next).all(|instance| pins.get(client_badge(instance)).is_some()));
+        assert_eq!(pins.get(client_badge(next)), None);
         // When the old one is taken back, the next fits.
         pins.clear(client_badge(11));
-        assert_eq!(pins.pin(&sessions, client_badge(13), 100, 50, false, disk, true), Ok(()));
+        assert_eq!(pins.pin(&sessions, client_badge(next), 100, 50, false, disk, true), Ok(()));
         assert!(pins.get(client_badge(12)).is_some());
     }
 
@@ -1271,17 +1379,18 @@ mod table_tests {
 
     fn step() -> impl Strategy<Value = Step> {
         prop_oneof![
-            (0u8..7).prop_map(Step::Open),
-            (0u8..7).prop_map(Step::Release),
-            (0u8..7, 0u8..7).prop_map(|(a, b)| Step::ReleaseBy(a, b)),
-            (0u8..7).prop_map(Step::Read),
+            // More badges than places.
+            3 => (0u8..12).prop_map(Step::Open),
+            1 => (0u8..12).prop_map(Step::Release),
+            1 => (0u8..12, 0u8..12).prop_map(|(a, b)| Step::ReleaseBy(a, b)),
+            1 => (0u8..12).prop_map(Step::Read),
         ]
     }
 
     proptest! {
-        /// Over any sequence of opens, releases and calls: at most four places;
-        /// a badge's calls go to its own place's window and range and nobody
-        /// else's; a fifth badge is full and nothing moves; a release names one
+        /// Over any sequence of opens, releases and calls: no more places than
+        /// there are; a badge's calls go to its own place's window and range and
+        /// nobody else's; one badge more is full and nothing moves; a release names one
         /// badge and ends that one; a client cannot release.
         #[test]
         fn no_badge_reaches_another_session(steps in proptest::collection::vec(step(), 0..200)) {
@@ -1398,10 +1507,10 @@ mod table_tests {
         assert_eq!(table.release(badge(2)), None);
         assert_eq!(table.release(badge(77)), None);
         assert_eq!(table.count(), MAX_SESSIONS - 1);
-        for n in [0u8, 1, 3] {
+        for n in (0..MAX_SESSIONS as u8).filter(|&n| n != 2) {
             assert!(table.place_of(badge(n)).is_some());
         }
         // A shutdown ends the loop and no session's place is given to another.
-        assert_eq!(table.place_for_open(badge(9)), Some(2));
+        assert_eq!(table.place_for_open(badge(99)), Some(2));
     }
 }
