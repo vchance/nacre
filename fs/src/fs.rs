@@ -2589,6 +2589,6 @@ mod reclaim_tests {
                 most = most.max(copy.drops_refused);
             }
         }
-        assert!(commits > 100 && most > 0, "{commits} commits, and none was refused: nothing was tried");
+        assert!(commits > 100 && most >= REFUSALS as u64, "{commits} commits, {most} refused: the limit was not reached");
     }
 }

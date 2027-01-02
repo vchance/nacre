@@ -44,8 +44,9 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
         fs.commit(txn, Durability::Durable).unwrap();
     }
     let mut failed = Vec::new();
-    // The cases lie where between 60 and 100 small files fill the rest.
-    for files in 0..=100 {
+    let (mut made, mut refused) = (0, 0);
+    // The cases lie where the last of the small files fill the rest.
+    for files in 0..=400 {
         let sizes: &[usize] = if common::short() { &[120] } else { &[20, 120] };
         for &more in sizes.iter().filter(|_| files >= 60) {
             let mut fs = again(&fs);
@@ -55,11 +56,16 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
             }
             let mut at = fs.stat(None, &file).unwrap().size;
             let mut how = String::new();
+            let before = fs.info().sequence;
             for blocks in [1, more] {
                 let mut txn = fs.begin();
                 let done = fs
                     .write(&mut txn, &file, at, &pattern(at, blocks * BLOCK))
                     .and_then(|()| fs.commit(txn, Durability::Atomic));
+                // Neither asked for a checkpoint: making room made it, and with
+                // it the version of the first append.
+                made += u64::from(blocks == more && fs.info().sequence > before);
+                refused += u64::from(done == Err(Error::NoSpace));
                 how += &format!(" {:?}", done.as_ref().map(|_| ()));
                 at += (blocks * BLOCK) as u64;
             }
@@ -75,6 +81,8 @@ fn an_append_never_fails_the_pool_when_making_room_ends_a_version() {
         }
     }
     assert!(failed.is_empty(), "{} cases, among them {:#?}", failed.len(), &failed[..failed.len().min(4)]);
+    println!("room was made {made} times, {refused} refused");
+    assert!(made > 0, "room was never made: the case was not met");
 }
 
 /// The oldest commit may be one that cannot be given up for want of room while
@@ -135,10 +143,15 @@ fn a_commit_is_given_up_only_where_there_is_room() {
     }
     let checkpointed = fs.checkpoint();
     fs.unpin("all").unwrap();
+    let (mut dropped, mut no_room) = (0, 0);
     for commit in fs.commits().unwrap().iter().map(|c| c.sequence).collect::<Vec<_>>() {
         let done = fs.drop_commit(commit);
+        dropped += u64::from(done.is_ok());
+        no_room += u64::from(done == Err(Error::NoSpace));
         assert!(!fs.info().failed, "dropping {commit}: {done:?} ({} names, {checkpointed:?})", names.len());
     }
+    println!("{dropped} dropped, {no_room} without room, {} names", names.len());
+    assert!(no_room > 0, "every drop had room: the case was not met");
 }
 
 /// A pool as an older writer filled it, from its blocks that are not zero.

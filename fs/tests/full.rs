@@ -161,6 +161,7 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
         }
     }
     println!("{refused} removals refused");
+    assert!(refused > 0, "no removal was refused: the case was not met");
 }
 
 /// A file of one 4 KiB chunk that holds 4 KiB.
@@ -439,7 +440,7 @@ fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
             let done = fs.truncate(&mut txn, &file, new).and_then(|()| fs.commit(txn, Durability::Durable));
             assert!(matches!(done, Ok(_) | Err(Error::NoSpace)) && !fs.info().failed, "{blocks}, {chunks}: {new}: {done:?}");
         }
-        // With the other files gone there is room for the copy.
+        // With the other files gone there is room for all of it.
         for name in &names {
             remove(&mut fs, name).unwrap_or_else(|e| panic!("{blocks}, {chunks}: {name}: {e:?}"));
         }
