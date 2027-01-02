@@ -115,8 +115,13 @@ fn need(space: &Space, index: usize, slab: &Slab, title: usize) -> usize {
     let own = if let Listing::There(names) = &slab.listing { lines(names.list()) } else { 1 };
     let (panes, most) =
         space.panes(slab.id).fold((0, own), |(n, most), run| (n + 1, most.max(lines(run.list(index)))));
+    need_empty(panes) + title + most * font::HEIGHT
+}
+
+/// The same for a slab with `panes` and no words.
+fn need_empty(panes: usize) -> usize {
     let tabs = if panes == 0 { 0 } else { TAB };
-    tabs + 2 * panes * step(panes) + 2 * EDGE + title + most * font::HEIGHT
+    tabs + 2 * panes * step(panes) + 2 * EDGE
 }
 
 /// Shares `all` among `rows`, each of which has what it needs in it: one that
@@ -385,7 +390,7 @@ impl Pen<'_, '_> {
             }
         });
         let bright = 250 - 90 * (of - 1 - rank) as u32 / of as u32;
-        self.pearl(r, self.dot, bright);
+        self.pearl(r, if rank + 1 == of { 2 * self.dot } else { self.dot }, bright);
     }
 
     fn columns(&self, wide: usize, size: usize) -> usize {
@@ -573,11 +578,13 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     }
 
     let inner = stack.words();
-    // The title in large letters, where it fits whole and leaves room for
-    // three names.
+    // The title in large letters, where it fits whole and pushes no name out of
+    // the slab, or leaves eight of them.
     let mut title = Line::new();
     slab.path.write(&mut title, usize::MAX);
-    let large = title.len <= pen.columns(inner.width, 2) && inner.height >= TITLE.0 * dot + 3 * pen.high();
+    let most = (need(space, index, slab, 0) - need_empty(count)) / font::HEIGHT;
+    let large = title.len <= pen.columns(inner.width, 2)
+        && inner.height >= TITLE.0 * dot + most.clamp(1, 8) * pen.high();
     let (size, under) = if large { (2, TITLE.0 * dot) } else { (1, TITLE.1 * dot) };
     if !large {
         title = Line::new();
@@ -590,7 +597,7 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     let words = match (chosen, &slab.listing) {
         (Some((_, run)), _) => return pen.list(rest, run.list(index), false),
         (None, Listing::Waiting) => "reading",
-        (None, Listing::Silent) => "no answer from the file system",
+        (None, Listing::Silent) => "no answer",
         (None, Listing::Refused) => "cannot be read",
         (None, Listing::There(names)) if names.is_empty() => "empty",
         (None, Listing::There(names)) => return pen.list(rest, names.list(), true),

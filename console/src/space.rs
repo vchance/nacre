@@ -402,6 +402,10 @@ pub struct Space {
     run_count: usize,
     programs: [Option<Program>; PROGRAMS],
     program_count: usize,
+    /// The run and the program named last were past the limit: what is said of
+    /// them next is not of the one that was kept last.
+    run_refused: bool,
+    program_refused: bool,
 }
 
 impl Default for Space {
@@ -453,7 +457,15 @@ impl Space {
             run_count: 0,
             programs: [None; PROGRAMS],
             program_count: 0,
+            run_refused: false,
+            program_refused: false,
         }
+    }
+
+    /// The run named last, if it was kept.
+    fn last_run(&mut self) -> Option<&mut Run> {
+        let last = self.run_count.checked_sub(1).filter(|_| !self.run_refused)?;
+        self.runs[last].as_mut()
     }
 
     /// A folder, as the slab `id`, which is always the same for one path. One
@@ -493,8 +505,10 @@ impl Space {
     }
 
     /// A run that has ended, the oldest first; `others` if something else may
-    /// have written there too. False if there are [`RUNS`] already.
+    /// have written there too. False if there are [`RUNS`] already: what is then
+    /// said of it is dropped.
     pub fn run(&mut self, number: u32, program: &[u8], others: bool) -> bool {
+        self.run_refused = self.run_count == RUNS;
         let Some(run) = self.runs.get_mut(self.run_count) else {
             return false;
         };
@@ -519,7 +533,7 @@ impl Space {
         let Some(index) = self.index_of(slab) else {
             return;
         };
-        let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) else {
+        let Some(run) = self.last_run() else {
             return;
         };
         run.total[index] = run.total[index].saturating_add(1);
@@ -532,13 +546,15 @@ impl Space {
 
     /// The run added last made changes that were not looked at.
     pub fn run_unfinished(&mut self) {
-        if let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) {
+        if let Some(run) = self.last_run() {
             run.unfinished = true;
         }
     }
 
-    /// A running program. False if there are [`PROGRAMS`] already.
+    /// A running program. False if there are [`PROGRAMS`] already: what is then
+    /// said of it is dropped.
     pub fn program(&mut self, number: u32, name: &[u8]) -> bool {
+        self.program_refused = self.program_count == PROGRAMS;
         let Some(program) = self.programs.get_mut(self.program_count) else {
             return false;
         };
@@ -560,7 +576,8 @@ impl Space {
     /// what is in no slab has none, and is counted too.
     pub fn holds(&mut self, path: &str, how: How, slab: u64) {
         let index = self.index_of(slab);
-        let Some(program) = self.program_count.checked_sub(1).and_then(|last| self.programs[last].as_mut()) else {
+        let last = self.program_count.checked_sub(1).filter(|_| !self.program_refused);
+        let Some(program) = last.and_then(|last| self.programs[last].as_mut()) else {
             return;
         };
         match index {
@@ -680,13 +697,17 @@ impl Space {
                 };
                 let _ = write!(out, "folder ");
                 slab.path.write(out, NAME);
-                match self.panes(id).count() {
-                    0 if self.runs.iter().flatten().any(|run| run.unfinished) => {
-                        write!(out, ": no change is known; of some runs not all changes are")
-                    }
+                let runs = self.panes(id).count();
+                // A run whose changes are not all known may have changed this
+                // folder too.
+                let all = self.runs.iter().flatten().filter(|run| run.unfinished).count()
+                    == self.panes(id).filter(|run| run.unfinished).count();
+                let least = if all { "" } else { "at least " };
+                match runs {
+                    0 if !all => write!(out, ": no change is known; of some runs not all changes are"),
                     0 => write!(out, ": no remembered run changed it"),
-                    1 => write!(out, ": one remembered run changed it"),
-                    runs => write!(out, ": {runs} remembered runs changed it"),
+                    1 => write!(out, ": {least}one remembered run changed it"),
+                    runs => write!(out, ": {least}{runs} remembered runs changed it"),
                 }
             }
             Some(At::Pane { run, .. }) => {

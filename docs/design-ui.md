@@ -825,7 +825,8 @@ the shell's file calls (1.3), supervision of the console (2.7, for the lock).
 - **Reduced motion is the default, not a setting.** Flat mode is what the laptop draws. Where a pane moves, a setting
   makes it a cut. Nothing blinks; a running program is marked by a still sign and a word.
 - **Contrast.** Text on its ground is at least 7 to 1 for body text and 4.5 to 1 for large text, checked by a host
-  test over the drawing library's colour table. Glass panes carry text only on their opaque patches, never on glass.
+  test. In the space the words are on the glass itself (9e): its tint is dark enough that no stack of panes is too
+  light, and the test measures the drawn pixels, with up to eight panes.
   A second colour table, black and white with one accent, is a setting. The console's line is the console's colours.
 - **Colour is never the only sign.** Read and change differ in the thread's width and in a word; a peeled pane is
   dashed and says so; "refused" is a word.
@@ -1143,15 +1144,15 @@ has the keys. A hang of `desk` does not stop the pointer, and a press then still
 ## 9e. Stage 6: the space, to look at
 
 Approved by the owner in the emulator. It shows and changes nothing; acting in it is stage 7, which is not approved. It is built in four
-parts. **Built so far: the first**, `console/src/space.rs` (pure, host-tested): what is known of folders, runs and programs, where each lies,
-how the arrows go, and the drawing. Nothing on the screen has changed yet. `console/examples/space-picture.rs` draws it with made-up folders,
+parts. **Built so far: the first two**, `console/src/space.rs` (pure, host-tested): what is known of folders, runs and programs, where each
+lies, how the arrows go, and the drawing. Nothing on the screen has changed yet. `console/examples/space-picture.rs` draws it with made-up folders,
 for a person to look at.
 
 | Part | What |
 |---|---|
 | 1 | The model, the layout, the arrows, the names, the drawing. Host tests only |
-| 2 | The contrast test, the looks, and drawing only what changed |
-| 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads. The first boot, in the daily run |
+| 2 | The looks (`console/src/space/look.rs`) and the contrast test |
+| 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads; drawing only what changed, if the measured time asks for it. The first boot, in the daily run |
 | 4 | Lift; the mouse in the space; the boots with a hung file service and with a long `undo` |
 
 **Changed from the design, and why** (decided before the building; parts 2 to 4 are still to be built):
@@ -1166,12 +1167,18 @@ for a person to look at.
 | A slab is a folder that was handed over since the start (R4) | Those first, then the pool's top folders: **12 at most**, and how many more there are | The space would be empty at first |
 | The shell gets a second thread (section 9) | Two: one draws and takes keys and never asks the file service; one reads files, with a deadline of 5 s of its own | A file service that hangs must not hang the space |
 
+**Looks.** Dark slabs; panes of blue glass, the lower ones dimmer, each with a soft shadow and an edge of mother of pearl, whose colour depends
+on the place alone and never moves. A slab is as high as its names need, and where not all fit the full ones share the rest. The threads of what
+the person is at are bright and the others faint; a thick one may change, a thin one only reads. The yellow frame, three dots thick, is used for
+nothing else. A whole redraw of the laptop's 1920x854 blends about 0.63 million pixels in the example; the time is not measured yet.
+
 **Names.** What is between quotes is a name, and what is not is Nacre's. A quote, a backslash and every byte that is not printable ASCII is
 escaped, as in the console's line; where a name is cut, the dots that say so are outside the quotes.
 
 **Limits.** 12 slabs, 8 panes, 8 programs, 32 names of a folder and 32 changes of a run, 8 things a program holds: whatever the volume is. The
 rest is counted and said, for a run's changes folder by folder, and where the counting stopped early it says "at least". A run has a pane on every
-slab it is known to have changed, and the pane shows what it did in that folder alone. What a run changed is kept from the look the shell already
+slab it is known to have changed, and the pane shows what it did in that folder alone. A run that changed only folders that are not shown has no
+pane; the command `changes` lists it. What a run changed is kept from the look the shell already
 takes when it ends, so panes cost no request.
 
 **Memory.** The picture comes out of the shell's budget, which also pays for the programs it starts
