@@ -8,7 +8,8 @@ use proptest::prelude::*;
 
 use super::harness::{Outcome, Rig, failed};
 use crate::cap::{self, Kind, rights};
-use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, NONE, call, status};
+use crate::mm::PAGE;
+use crate::scheduler::{BUDGET_SLOT, MAX_DOMAINS, NONE, UNMAP_PAGES, call, status};
 use crate::timer::NEVER;
 
 const B: u64 = BUDGET_SLOT as u64;
@@ -513,4 +514,69 @@ fn a_queued_capability_revoked_is_not_mistaken_for_what_takes_its_slot() {
     );
     assert_eq!(rig.woken(p[0]), Some([status::GONE, 0, 0]));
     rig.check();
+}
+
+/// A program that revokes memory of `UNMAP_PAGES` pages, as much as one hold
+/// unmaps, and another that was given it and mapped it twice: the rig, the
+/// two, the revoker's capability and the other's.
+fn lent_memory() -> (Rig, usize, usize, u64, u64) {
+    let mut rig = Rig::large(8192);
+    let budgets = [rig.budget(1000), rig.budget(1000)];
+    let (p, x) = (rig.spawn(&[], budgets[0]), rig.spawn(&[], budgets[1]));
+    let memory = rig.ok(p, call::ALLOCATE, [B, UNMAP_PAGES as u64, 0, 0])[1];
+    let lent = rig.scheduler.give(rig.domain(p), memory, rig.domain(x), rights::ALL);
+    for k in 0..2 {
+        rig.ok(x, call::MAP, [lent, window(k), 0, 0]);
+    }
+    rig.paused = true;
+    (rig, p, x, memory, lent)
+}
+
+/// The `k`th place for a mapping of it.
+fn window(k: u64) -> u64 {
+    AT + k * (UNMAP_PAGES * PAGE) as u64
+}
+
+/// The steps of `p`'s `REVOKE` of `memory`, with what `between` does in each
+/// gap, up to a hundred.
+fn revoke_against(rig: &mut Rig, p: usize, memory: u64, mut between: impl FnMut(&mut Rig, u64)) {
+    let mut outcome = rig.call(p, call::REVOKE, [memory, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 100, "the REVOKE does not end");
+        between(rig, steps);
+        outcome = rig.step(p);
+        steps += 1;
+    }
+    assert!(matches!(outcome, Outcome::Reply([status::OK, ..])), "{outcome:?}");
+    rig.check();
+}
+
+/// Who was given memory maps it again, one call for each step of the `REVOKE`:
+/// a step unmaps as many pages as the call maps.
+#[test]
+fn a_holder_cannot_keep_a_revoke_going_by_mapping_again() {
+    let (mut rig, p, x, memory, lent) = lent_memory();
+    revoke_against(&mut rig, p, memory, |rig, step| {
+        let again = rig.call(x, call::MAP, [lent, window(2 + step), 0, 0]);
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE | status::NO_CAPABILITY, ..])), "{again:?}");
+    });
+}
+
+/// The same with a new capability for each new mapping: two calls a step, as
+/// two other cores make.
+#[test]
+fn a_holder_cannot_keep_a_revoke_going_by_deriving_and_mapping() {
+    let (mut rig, p, x, memory, lent) = lent_memory();
+    let mut newest = lent;
+    revoke_against(&mut rig, p, memory, |rig, step| {
+        for source in [newest, lent] {
+            let made = rig.call(x, call::DERIVE, [source, rights::ALL, 0, 0]);
+            if let Outcome::Reply([status::OK, slot, _]) = made {
+                newest = slot;
+                break;
+            }
+        }
+        rig.call(x, call::MAP, [newest, window(2 + step), 0, 0]);
+    });
 }
