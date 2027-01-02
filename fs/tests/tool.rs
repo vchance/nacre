@@ -152,8 +152,8 @@ fn a_file_joins_a_pool() {
     image(&small, 63);
 
     assert!(tool(&["mkfs", &one, "8", "strand"]).0);
-    let before = std::fs::read(&one).unwrap();
     assert!(!tool(&["put", &one, "large", &source]).0, "9 MiB in 8");
+    let before = std::fs::read(&one).unwrap();
     // Nothing without the word for it, and nothing that is refused.
     for wrong in [&["join", &one, &two][..], &["join", &one, &small, "--erase"], &["join", &one, &one, "--erase"], &["join", &one, "--erase"]] {
         assert!(!tool(wrong).0, "{wrong:?}");

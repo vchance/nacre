@@ -259,7 +259,10 @@ impl<D: Probe> World<D> {
         let pinned: BTreeSet<u64> = self.model.pins.values().copied().collect();
         let newest = self.model.commits.keys().next_back().copied();
         for gone in self.model.commits.keys().copied().filter(|s| !kept.contains(s)).collect::<Vec<_>>() {
-            prop_assert!(!pinned.contains(&gone) && Some(gone) != newest, "commit {} was dropped", gone);
+            // The one that was the head may go once a checkpoint made for room
+            // holds what it held, and more: that one is looked at below.
+            let followed = kept.last().is_some_and(|&last| last > gone);
+            prop_assert!(!pinned.contains(&gone) && (Some(gone) != newest || followed), "commit {} was dropped", gone);
             prop_assert!(!self.model.holds_never_purge(gone), "commit {} held a never-purge version and was dropped", gone);
             self.model.commits.remove(&gone);
         }
