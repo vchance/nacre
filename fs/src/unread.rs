@@ -281,16 +281,19 @@ impl<D: BlockDevice> Fs<D> {
             };
             // The blocks of a file without history are the newest commit's alone:
             // what an older one says of them may be another file's by now.
-            if !now && self.keeps_no_history(&tree, object)? {
+            let plain = self.keeps_no_history(&tree, object)?;
+            if !now && plain {
                 continue;
             }
             let named_in = if now { self.vol.head } else { commit };
             let again = naming.last.is_some_and(|(at, last, _)| (at, last) == (commit, object));
-            let known = naming.found.iter_mut().find(|found| found.object == object && found.lost.commit == commit);
+            // Such a file is the newest's too, whichever commit it was found in.
+            let first = if plain { self.vol.head } else { commit };
+            let known = naming.found.iter_mut().find(|found| found.object == object && found.lost.commit == first);
             match known {
                 Some(found) => (found.lost.now, found.named_in) = (found.lost.now || now, if now { named_in } else { found.named_in }),
                 None if again && !now => {}
-                None => naming.found.push(Found { lost: Lost { commit, now, path: None }, object, named_in, seek: object }),
+                None => naming.found.push(Found { lost: Lost { commit: first, now, path: None }, object, named_in, seek: object }),
             }
             naming.last = Some((commit, object, now));
         }
