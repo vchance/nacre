@@ -945,6 +945,11 @@ impl Shared {
     }
 }
 
+// The roles of this program are functions of their own (`inline(never)`): put
+// into `main`, their locals are all on its frame, whichever role runs, and a
+// client, which has 16 KiB of stack, paid for the pools the service moves by value.
+
+#[inline(never)]
 fn serve(instance: u32) -> Error {
     let device = match ram_device() {
         Ok(device) => device,
@@ -977,6 +982,7 @@ fn parts_of(others: usize, open: fn(usize) -> Result<DiskDevice, Error>) -> Resu
     (0..=others).map(open).collect()
 }
 
+#[inline(never)]
 fn serve_disk(instance: u32, others: usize) -> Error {
     let devices = match parts_of(others, DiskDevice::open_first) {
         Ok(devices) => devices,
@@ -994,6 +1000,7 @@ fn serve_disk(instance: u32, others: usize) -> Error {
     }
 }
 
+#[inline(never)]
 fn serve_disk_range(instance: u32, others: usize) -> Error {
     let mut devices = match parts_of(others, DiskDevice::open_range) {
         Ok(devices) => devices,
@@ -1029,6 +1036,7 @@ fn serve_disk_range(instance: u32, others: usize) -> Error {
 /// The service on a stick's Pearl partition: the range the root task made is read only and covers that partition
 /// alone, and the pool is opened on it and never formatted. Its opening is as long as the pool is large, and beats.
 #[allow(unused_mut)]
+#[inline(never)]
 fn serve_stick(instance: u32) -> Error {
     let mut device = match DiskDevice::open_on(0, RANGE) {
         Ok(device) => device,
@@ -2069,6 +2077,7 @@ fn say_stack() {
 
 /// Counts the boots of this pool in `/boots`, so that one boot can see what an
 /// earlier one wrote (`docs/design-files-on-disk.md` section 3).
+#[inline(never)]
 fn note(argument: usize) -> Result<(), &'static str> {
     let Some(mut session) = served()? else { return Ok(()) };
     let (file, boots) = match session.lookup(proto::ROOT_HANDLE, 0, "boots") {
@@ -2345,6 +2354,7 @@ impl Churn {
         self.landed = None;
         self.kept = [None; KEPT];
         self.kept_next = 0;
+        say_stack();
         Ok(())
     }
 }
@@ -2425,6 +2435,7 @@ impl Churn {
         self.landed = None;
         self.kept = [None; KEPT];
         self.kept_next = 0;
+        say_stack();
         Ok(())
     }
 }
@@ -2433,6 +2444,7 @@ impl Churn {
 /// ends the service, after a pause it draws, when this program signals, and
 /// starts another. Each round is a durable commit and a non-durable one, so
 /// that a kill finds requests of both kinds in flight.
+#[inline(never)]
 fn restart_churn(argument: usize) -> Result<(), &'static str> {
     use nacre_supervise::kills;
     let kills_wanted = ((argument >> 8) & 0xff) as u32;
@@ -2536,6 +2548,7 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
 /// put on a new one, its calls wait and are answered, its session and its
 /// handle stay good, and `/churn` is whole and never goes back. It is ended by
 /// the root task when the writer is done.
+#[inline(never)]
 fn reader() -> Result<(), &'static str> {
     let mut session = served()?.ok_or("no session")?;
     let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
@@ -2596,6 +2609,7 @@ fn reader() -> Result<(), &'static str> {
 /// A session capability kept across a restart (`restart-test=stale`): it must
 /// answer `GONE` or be answered `NO_SESSION`, never what a session of the new
 /// instance would, and a session opened after the restart goes on.
+#[inline(never)]
 fn stale_session(argument: usize) -> Result<(), &'static str> {
     let mut old = served()?.ok_or("no session")?;
     let stale = old.endpoint();
@@ -2668,6 +2682,7 @@ const BENCH_MARKER: &str = "bench-marker";
 /// until it commits: a transaction of this many bytes at most.
 const BENCH_TXN: u64 = 512 << 10;
 
+#[inline(never)]
 fn bench() -> Result<(), &'static str> {
     use nacre_files::bench::{COMMITS, IDLE_COMMITS, PHASE_BYTES, SIZES, kib_per_second, pattern, spread};
     if served()?.is_none() {
@@ -2797,6 +2812,7 @@ fn bench() -> Result<(), &'static str> {
 }
 
 /// The pool, opened a second time, still has what the bench left.
+#[inline(never)]
 fn bench_reopen() -> Result<(), &'static str> {
     let Some(mut session) = served()? else { return Ok(()) };
     let file = session.lookup(proto::ROOT_HANDLE, 0, BENCH_MARKER).map_err(|_| "the marker is not there")?;
@@ -2814,6 +2830,7 @@ fn read_churn_k(record: &[u8; 40]) -> u64 {
     u64::from_le_bytes([record[0], record[1], record[2], record[3], record[4], record[5], record[6], record[7]])
 }
 
+#[inline(never)]
 fn reread() -> Result<(), &'static str> {
     let Some(mut session) = served()? else { return Ok(()) };
     let file = session.lookup(proto::ROOT_HANDLE, 0, "boots").map_err(|_| "the boot counter is not on the partition")?;
@@ -2925,6 +2942,7 @@ fn demand_version(session: &mut Session, version: u64) -> Result<(), Refused> {
     Ok(())
 }
 
+#[inline(never)]
 fn test() -> Result<(), Refused> {
     let grant = wiring::SERVICE;
     // Before any session is taken back. A token that is not there is refused
@@ -3210,6 +3228,7 @@ fn test() -> Result<(), Refused> {
 /// another, says so, and returns. Returning ends the domain between
 /// requests: nothing here calls `CLOSE`. Dropping the sessions deletes only
 /// this program's capabilities.
+#[inline(never)]
 fn between() -> Result<(), Refused> {
     let mut sessions = [const { None }; SESSIONS];
     for place in &mut sessions {
@@ -3228,6 +3247,7 @@ fn between() -> Result<(), Refused> {
 /// Small files as fast as they can be made through a grant with a cap, until the
 /// service says that the cap is used up. The library waits whenever it is told to
 /// ask again. The other client stores something then, and this one tidies up.
+#[inline(never)]
 fn greedy() -> Result<(), Refused> {
     slots::reserve(wiring::OTHER);
     let mut session = Session::open(wiring::SERVICE)?;
@@ -3262,6 +3282,7 @@ fn greedy() -> Result<(), Refused> {
 
 /// Opens a session, commits one file, leaves a transaction open with
 /// another, says so, and then writes without end: the root task ends it.
+#[inline(never)]
 fn victim() -> Refused {
     let run = || -> Result<core::convert::Infallible, Refused> {
         let mut session = Session::open(wiring::SERVICE)?;
