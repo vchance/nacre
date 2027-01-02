@@ -20,6 +20,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Panics unless `search`, which was just read, decides as the old search
     /// does, for every question `deliver` and `settle` can put to it.
     pub(super) fn check_search(&self, search: &Search, asked: Option<Slot>) {
+        let _aside = crate::tally::Aside::new();
         SWEEPS.set(SWEEPS.get() + 1);
         let good = self.old_hopeful();
         assert_eq!(search.hopeful(), good, "the hopeful threads");
@@ -47,6 +48,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// `settle` would have cancelled: which one goes first is part of the
     /// decision.
     pub(super) fn check_lost(&self, lost: Option<usize>) {
+        let _aside = crate::tally::Aside::new();
         assert_eq!(lost, self.old_lost(), "the thread to cancel");
     }
 

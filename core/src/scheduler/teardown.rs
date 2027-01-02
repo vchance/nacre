@@ -370,7 +370,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // One that is ending is freed a step at a time, once no core holds a
         // thread that ran its program.
         let mut waiting = false;
-        for d in 0..MAX_DOMAINS {
+        for d in every_domain() {
             if own == Some(d) || !doomed_domain(self.g, d) {
                 continue;
             }
@@ -397,7 +397,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // Then threads paid for, in domains that stay; and the other threads of
         // the worker's domain, if it is to go.
         let own_doomed = own.is_some_and(|d| doomed_domain(self.g, d));
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             if Some(t) == worker {
                 continue;
             }
@@ -424,7 +424,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // their next step finds nothing, and they are answered `GONE`. One
         // whose core is zeroing more frames cannot go until that core has
         // taken the lock again, which it does after at most one chunk.
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let paid = s
                 .making(t)
                 .allocation
@@ -461,7 +461,7 @@ impl<H: Host> Locked<'_, '_, H> {
             None => {}
         }
         // Nothing can go until a domain or a thread has.
-        waiting |= (0..MAX_DOMAINS).any(|d| own != Some(d) && doomed_domain(self.g, d));
+        waiting |= every_domain().any(|d| own != Some(d) && doomed_domain(self.g, d));
         if waiting {
             return Step::Wait;
         }
@@ -511,14 +511,14 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Whether a domain, thread or device still runs on `budget`.
     fn held_up(&self, budget: ObjectId) -> bool {
-        self.g.domains.iter().flatten().any(|d| d.budget == budget)
+        every_domain().any(|d| self.g.domains[d].as_ref().is_some_and(|d| d.budget == budget))
             || self
                 .g
                 .device_objects
                 .iter()
                 .any(|d| d.is_some_and(|(_, owner)| owner == budget))
-            || (0..MAX_THREADS).any(|t| self.s.thread(t).budget == Some(budget))
-            || (0..MAX_THREADS).any(|t| {
+            || every_thread().any(|t| self.s.thread(t).budget == Some(budget))
+            || every_thread().any(|t| {
                 let making = self.s.making(t);
                 making.allocation.as_ref().is_some_and(|a| a.budget == budget)
             })
@@ -579,7 +579,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 Some(Reclaimed::Endpoint)
             }
             &Object::Notification(slot) => {
-                for t in 0..MAX_THREADS {
+                for t in every_thread() {
                     let waits = s
                         .threads
                         .wait(t)
@@ -647,7 +647,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     "a destroyed budget did not get its pages back"
                 );
                 // Every `DESTROY` of it, and of nothing else, is done.
-                for t in 0..MAX_THREADS {
+                for t in every_thread() {
                     let work = s.thread(t).work;
                     match work {
                         Some(Work::Destroy(budget)) if budget == id => {
@@ -682,7 +682,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// Makes every capability to `id` dead, and lets go of what it held.
     fn make_dead(&mut self, id: ObjectId) {
-        for d in 0..MAX_DOMAINS {
+        for d in every_domain() {
             let mut ports = false;
             for slot in 0..cap::SLOTS {
                 // One that is being deleted too: it holds a reference.
@@ -720,7 +720,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let s = self.s;
         self.g.closed[usize::from(slot)].store(true, Relaxed);
         s.endpoint(slot).close();
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let Some(wait) = s.threads.wait(t) else {
                 continue;
             };

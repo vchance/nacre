@@ -36,6 +36,7 @@ impl<const N: usize, const W: usize> Slots<N, W> {
     /// words.
     pub fn take_from(&self, start: usize) -> Option<usize> {
         for i in 0..W {
+            crate::tally::links(1);
             let at = (start + i) % W;
             let word = &self.0[at];
             let mut taken = word.load(Relaxed);

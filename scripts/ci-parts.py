@@ -32,7 +32,8 @@ HOST = {
 }
 # Run after the crates of the part.
 HOST_MORE = {
-    "core": [],
+    # What a hold looks at, with tables of another size (docs/realtime.md 7): the same formulas must fit.
+    "core": ["cargo test -p nacre-core --lib --features domains-64 tests::holds"],
     # The file system and its service must also build without std.
     "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
     "files": ["cargo build -p nacre-files --lib"],

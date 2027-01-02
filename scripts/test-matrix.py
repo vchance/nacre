@@ -3984,6 +3984,9 @@ def self_test():
     nvme_trace_self_test()
     time_servers_self_test()
     """Checks of this script's own checks, with no machine. Raises."""
+    said = ["slots: net: at most domains 1/1, threads 2/3, endpoints 2\nslots: budget 48: at most domains 0/1, threads 0/4, endpoints 9\n",
+            "slots: net: at most domains 0/1, threads 1/3, endpoints 4\n"]
+    assert slots_table(said) == ["net          domains 1/1, threads 2/3, endpoints 4"], slots_table(said)
     # The parts of the daily run are together every machine, once.
     for size in (0, 1, 5, 6, 7, 240):
         for count in (1, 6, 8):
@@ -24141,6 +24144,19 @@ def run_caught(machine, attempt, timeout):
                     problems=[f"the machine's script crashed (a fault of the test, not what Nacre said): {last}"])
 
 
+def slots_table(texts):
+    """What the kernels with `slots-report` said of each program (`slots: NAME: at most domains 1/1, threads 2/4, ..., endpoints 3, ...`),
+    the most over all of `texts`: a line a program. A budget with no program on it is left out."""
+    most = {}
+    for text in texts:
+        for name, counts in re.findall(r"slots: (\S+): at most ([^\r\n]*)", text):
+            row = most.setdefault(name, {})
+            for what, used, share in re.findall(r"(\w+) (\d+)(/\d+)?", counts):
+                if int(used) >= row.get(what, (0, ""))[0]:
+                    row[what] = (int(used), share)
+    return [f"{name:<12} " + ", ".join(f"{what} {used}{share}" for what, (used, share) in row.items()) for name, row in sorted(most.items())]
+
+
 def verdict_of(r):
     """The verdict of one result, and whether it is a regression."""
     supported = r["machine"]["supported"]
@@ -24202,6 +24218,10 @@ def run_all(chosen, args):
     for r in results:
         regressions += verdict_of(r)[1]
         print("\n".join(result_lines(r)))
+    used = slots_table(log_text(r["log"]) for r in results)
+    if used:
+        print("\nUsed of the kernel's tables and pools, at most, by each program's budget (`slots-report` kernels):")
+        print("\n".join(used))
     print(f"\n{len(results) - regressions} of {len(results)} as expected; logs in {OUT}")
     return 1 if regressions else 0
 
