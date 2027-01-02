@@ -21,7 +21,7 @@ use user::{
 /// at once, and a prompt must not wait on them.
 const PATIENCE: u64 = 500_000_000;
 
-const STACK: Spot = user::spot!(0x8002_0000, STACK_PAGES * 4096);
+const STACK: Spot = user::spot!(0x8003_0000, STACK_PAGES * 4096);
 const STACK_PAGES: usize = 4;
 /// Where this module maps (`mapping::apart`).
 pub const SPOTS: &[Spot] = &[STACK];
