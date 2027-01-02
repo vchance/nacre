@@ -8002,7 +8002,14 @@ def desk_mouse_session(screen):
 
     # Twice, a while apart: one look could fall between the screen program's frame and the console's copy of it.
     for _ in range(2):
-        seen = screen.wait(agrees, "a picture whose windows are where the console has them", 5)
+        try:
+            seen = screen.wait(agrees, "a picture whose windows are where the console has them", 5)
+        except OSError:
+            stem = os.path.join(OUT, screen.seen["name"])
+            save_png(screen.shot(), stem + "-seen.png")
+            for name, pixels in (("before", before), ("after", after)):
+                save_png(b"P6\n%d %d\n255\n" % (width, len(pixels) // (width * 3)) + pixels, f"{stem}-{name}.png")
+            raise
         print(f"{screen.seen['name']}: under two callers that do not stop, the order is as {seen} the drag", flush=True)
         time.sleep(1)
     # And once they stop the swap is made.
