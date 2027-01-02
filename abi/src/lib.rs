@@ -334,7 +334,11 @@ pub mod call {
     /// `rights::DESTROY`. `NOT_PERMITTED` without it, and for a budget that was
     /// not split from another (the root budget); `GONE` if it is destroyed
     /// already. From the start nothing more can be charged to it or to a budget
-    /// split from it, and calls that would add to it answer `GONE`.
+    /// split from it, and calls that would add to it answer `GONE`; so do
+    /// calls that would add to something it paid for, or to a device one of
+    /// its domains claimed: a mapping or a DMA window of it, a device attached
+    /// to a DMA space, memory or an endpoint given to a region, an endpoint
+    /// set as a fault handler.
     ///
     /// The caller does the work, in steps it can be preempted between, and the
     /// call returns when it is all done. If the caller ends half way, the

@@ -184,6 +184,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if self.g.closed[usize::from(parent.slot)].load(Relaxed) {
             return Err(status::GONE);
         }
+        self.refuse_doomed(parent.object)?;
         let child = self.derived(d, endpoint, rights::SEND, 0)?;
         let mut sources = [None; 2];
         for (i, slot) in slots.into_iter().enumerate() {
@@ -193,6 +194,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let cap = self.capability(d, slot, rights::READ, |o| {
                 matches!(o, Object::Memory { .. })
             })?;
+            self.refuse_doomed(cap.object)?;
             sources[i] = Some(Source {
                 object: cap.object,
                 rights: cap.rights,
