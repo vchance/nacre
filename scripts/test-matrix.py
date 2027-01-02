@@ -7959,7 +7959,8 @@ def desk_laptop_session(screen, size):
     def text(number, data):
         with open(f"{stem}-text{number}", "wb") as f:
             f.write(data)
-        return f"{number}:/panes:@{stem}-text{number}:0"
+        # A program from a file is named by the file, without its folders.
+        return f"{number}:panes:@{stem}-text{number}:0"
 
     def heard(data, line):
         return data + line + b"\r\nheard [" + line + b"]\r\n"
