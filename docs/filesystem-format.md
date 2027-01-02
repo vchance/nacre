@@ -1,7 +1,8 @@
 # The file system's on-disk format, version 3
 
-Status: accepted by the owner, and **built for volumes of one part** (stage S1 of
-`docs/design-strands.md`). The text of version 1 is
+Status: accepted by the owner, and **built for volumes of one to four parts, and
+for joining** (stages S1 and S2 of `docs/design-strands.md`; the file service still
+takes one part). The text of version 1 is
 `git show 2002ee88:docs/filesystem-format.md`.
 
 It is the one format of every volume and takes the place of versions 1 and 2.
@@ -23,10 +24,10 @@ migration until the owner declares a version stable.
 
 The trees, the versions, the dead list and the marks are version 1's.
 
-**What is built when.** S1 writes and opens volumes of one part with no moved
-blocks, and refuses others as *not served*, never as damage. S2 adds several
-parts and joining, S3 the moved table and separating, S7 `accept`. The bytes are
-fixed here for all of them.
+**What is built when.** S1 writes and opens volumes of one part, S2 those of
+several, and joins. A volume with moved blocks, or with a part that is not in use,
+is refused as *not served*, never as damage, until S3 adds the moved table and
+separating. S7 adds `accept`. The bytes are fixed here for all of them.
 
 **Words.** The code calls a whole volume a **pool**, and so does this document;
 on the screen and in the design it is a volume, or a strand. A **part** is one
@@ -604,6 +605,7 @@ in at least one slot. `h` is the highest sequence number that has a complete rec
 A record that only some of its places hold is no error. A power cut leaves that, and
 so does a take-over or damage to one copy. The checker notes it where neither ring
 has the newest record in its own slot, and the checkpoints that follow write over it.
+It also notes a record `h + 1` that is not complete, until the take-over has erased it.
 
 A pool **reads** at a record if the pool tree's root node reads and verifies, and
 its volume, commit, free, waiting and moved tables load. "Read-only" shows the
@@ -1373,6 +1375,11 @@ side: it can be zeroed by hand and joined.)
 
 A block with the label's magic and a wrong hash, with both rings zero, is a cut in
 step 3. It is taken, from step 1.
+
+Any other partition is refused if a label block, or a slot of the two rings, begins
+with a magic of this format, if it has a label of another pool or another version, or
+if one of these 130 blocks does not read. The writer looks at nothing else on it:
+that the rest is given up is a person's word, asked for before.
 
 ### 14.2 Separating
 

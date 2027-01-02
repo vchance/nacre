@@ -44,8 +44,11 @@ compile_error!("full-desk is a kernel of its own: no writer of a drive or a stic
 // the one test build of its own.
 #[cfg(all(feature = "full-save", any(feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
 compile_error!("full-save saves files to a stick: not with a build that writes a drive, another that writes a stick, or a test kernel");
-// `full-pearl` can write inside a Pearl pool: no other writer, no test's trust or fault.
-#[cfg(all(feature = "full-pearl", any(feature = "full-save", feature = "full-nvme-write", feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
+// The everyday kernel holds the two writers, and nothing that a test needs.
+#[cfg(all(feature = "full-everyday", any(feature = "full-nvme-crash", feature = "full-nvme-mute-test", feature = "full-pearl-crash", feature = "full-desk", feature = "slots-report", feature = "log-wrap-test", feature = "fixed-layout", feature = "qemu-port-bars-test")))]
+compile_error!("full-everyday writes a drive and Pearl sticks: never with a test kernel's feature");
+// `full-pearl` can write inside a Pearl pool: no other writer (but in `full-everyday`, where both are meant), no test's trust or fault.
+#[cfg(all(feature = "full-pearl", any(feature = "full-save", all(feature = "full-nvme-write", not(feature = "full-everyday")), feature = "full-crash", feature = "full-tls-test", feature = "usb-save", feature = "usb-write", feature = "usb-write-test", feature = "usb-report-test", feature = "fault-test", feature = "stack-test", feature = "memory-test", feature = "pan-test", feature = "ap-panic-test", feature = "ap-stack-test")))]
 compile_error!("full-pearl writes inside a Pearl pool: not with a build that writes a drive or saves to a stick, or a test kernel");
 #[cfg(all(feature = "usb-report", any(feature = "usb-write", feature = "usb-restart-test")))]
 compile_error!("usb-report only reads: not with usb-write, nor with usb-restart-test");
@@ -136,10 +139,11 @@ mod programs {
     /// marker entry that tells the root task to run it and nothing else.
     #[cfg(all(feature = "nvme-report", not(any(feature = "shell", feature = "scale", feature = "net", feature = "net-service"))))]
     pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("report", b"1")];
-    /// The NVMe zeroing stick: the driver, and a marker entry that tells the
-    /// root task to run it in its zero mode and nothing else.
+    /// The NVMe zeroing stick: the driver, the console it asks a person at
+    /// before it writes, and a marker entry that tells the root task to run it
+    /// in its zero mode and nothing else.
     #[cfg(all(feature = "nvme-zero", not(any(feature = "shell", feature = "scale", feature = "nvme-report", feature = "net", feature = "net-service"))))]
-    pub const IMAGES: [(&str, &[u8]); 2] = [("nvme", program!("nvme")), ("zero", b"1")];
+    pub const IMAGES: [(&str, &[u8]); 3] = [("nvme", program!("nvme")), ("console", program!("console")), ("zero", b"1")];
     /// The message-interrupt test: one small program that takes an interrupt
     /// from a card by MSI-X (the default) and by MSI (`abi::message::MSI`).
     #[cfg(all(feature = "message-test", not(any(feature = "shell", feature = "scale", feature = "net", feature = "net-service"))))]

@@ -81,7 +81,7 @@ pub const TREE_VOLUME: u8 = 2;
 /// The first eight bytes of a label block. The NVMe zeroing stick refuses a
 /// window that starts with them at either end (`docs/design-nvme.md` section 15).
 pub const LABEL_MAGIC: [u8; 8] = *b"PearlLB\0";
-const ROOT_MAGIC: [u8; 8] = *b"PearlRT\0";
+pub(crate) const ROOT_MAGIC: [u8; 8] = *b"PearlRT\0";
 const NODE_MAGIC: [u8; 4] = *b"NCRN";
 /// Where the hash of a label or a root record is: over all before it, to the
 /// end of the block.

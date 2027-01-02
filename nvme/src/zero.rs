@@ -7,7 +7,8 @@
 //! It never starts when the window already holds a Pearl pool: a label at
 //! either end of it ([`holds_label`]) refuses it, so a formatted pool is not
 //! wiped by the wrong stick. Zeroing again an already zero window is harmless,
-//! so no flag is kept.
+//! so no flag is kept. Nor does it start by booting alone: a person types the
+//! line that [`Consent`] names.
 
 use crate::controller::{Controller, Error as DriveError, Hw};
 use crate::gate::Gate;
@@ -53,6 +54,49 @@ impl From<DriveError> for Error {
 /// first eight bytes).
 pub fn holds_label(block: &[u8], magic: &[u8; 8]) -> bool {
     block.get(..8).is_some_and(|start| start == magic)
+}
+
+/// What the label of a volume from before format version 3 starts with. Nothing
+/// reads such a volume any more: it is known here only so that the person who
+/// is asked can be told what the window holds.
+pub const EARLIER_MAGIC: [u8; 8] = *b"NacreFS\0";
+
+/// A number of bytes as the question shows it: GiB or MiB with one decimal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size(pub u64);
+
+impl core::fmt::Display for Size {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (unit, name) = if self.0 >= 1 << 30 { (1u128 << 30, "GiB") } else { (1u128 << 20, "MiB") };
+        let tenths = (u128::from(self.0) * 10 + unit / 2) / unit;
+        write!(f, "{}.{} {name}", tenths / 10, tenths % 10)
+    }
+}
+
+/// The line that lets the window be erased: its size as shown, and `ERASE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Consent(pub Size);
+
+impl core::fmt::Display for Consent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ERASE", self.0)
+    }
+}
+
+impl Consent {
+    /// Whether `typed`, a line without its end, is exactly this one: no blank
+    /// more, no letter in another case.
+    pub fn given(&self, typed: &[u8]) -> bool {
+        struct Rest<'a>(&'a [u8]);
+        impl core::fmt::Write for Rest<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0 = self.0.strip_prefix(s.as_bytes()).ok_or(core::fmt::Error)?;
+                Ok(())
+            }
+        }
+        let mut rest = Rest(typed);
+        core::fmt::Write::write_fmt(&mut rest, format_args!("{self}")).is_ok() && rest.0.is_empty()
+    }
 }
 
 /// The chunks of a window: `(lba, blocks)`, each at most `chunk` blocks, in
@@ -291,6 +335,48 @@ mod tests {
             Err(Error::Drive(DriveError::Status(0x281)))
         );
         assert_eq!(c.hw().io, [(1, 100, 64)]);
+    }
+
+    #[test]
+    fn a_size_is_shown_with_one_decimal() {
+        use alloc::string::ToString;
+        // The laptop's partition, the tests' window, and what rounds.
+        for (bytes, shown) in [
+            (41_943_040 * 512, "20.0 GiB"),
+            (65_536 * 512, "32.0 MiB"),
+            (1 << 30, "1.0 GiB"),
+            ((1 << 30) - 1, "1024.0 MiB"),
+            (21_474_836_480 + 64 * 1_048_576, "20.1 GiB"),
+            (0, "0.0 MiB"),
+            (u64::MAX, "17179869184.0 GiB"),
+        ] {
+            assert_eq!(Size(bytes).to_string(), shown);
+        }
+    }
+
+    #[test]
+    fn only_the_whole_line_is_consent() {
+        let asked = Consent(Size(20 << 30));
+        assert!(asked.given(b"20.0 GiB ERASE"));
+        for typed in [
+            &b""[..],
+            b"ERASE",
+            b"yes",
+            b"20.0 GiB",
+            b"20.0 GiB ERAS",
+            b"20.0 GiB erase",
+            b"20.0 gib ERASE",
+            b"20 GiB ERASE",
+            b"20.1 GiB ERASE",
+            b"120.0 GiB ERASE",
+            b"20.0 GiB ERASE ",
+            b" 20.0 GiB ERASE",
+            b"20.0 GiB ERASEE",
+            b"20.0 GiB ERASE\n",
+            b"\xff\xfe",
+        ] {
+            assert!(!asked.given(typed), "{typed:?}");
+        }
     }
 
     #[test]

@@ -24,6 +24,32 @@ both. Call numbers are never reused.
   gives `SET`, with no bound, and leaves the zone.
 - The metrics bucket of number 70 is `TIME_SET`'s.
 
+**Correction, 2027-01-02** (no new version; read as a correction: no status
+changes its meaning, and the rule was there, which one call did not keep). A thread that waits on an object is woken with `GONE` when its
+domain loses the capability it waits with. `DELETE` and `REVOKE` did that; a
+message that *moved* the capability away (`MOVE`) did not. The thread waited on,
+could take a signal or a message that was the new holder's, and when the new
+holder deleted the capability the kernel stopped on an assertion. Now a move
+does as they do, when the message is delivered:
+
+- `WAIT` and `RECEIVE` end with `GONE`, unless the domain keeps another
+  capability to the object with that right. (For `WAIT`, `DELETE` and `REVOKE`
+  asked only for another capability: a thread could wait on with one that only
+  signals. They ask for the right now, too.)
+- a `SEND` or `CALL` still queued through the moved capability when the call is
+  done ends with `GONE`;
+- a `REPLY_RECEIVE` whose answer moves away the last capability to receive from
+  its endpoint delivers the answer, takes no message, and answers `GONE`;
+- a thread that receives with a reply object that is moved away goes on: whoever
+  holds the reply object answers.
+
+**Correction, 2027-01-02** (no new version; read as a correction: no status
+changes its meaning): `RECEIVE` and `REPLY_RECEIVE` on an
+endpoint that a step of a `DESTROY` has closed, and later steps have yet to
+take away, answer `GONE`, as `SEND` and `CALL` do. Before, the thread waited until the `DESTROY` was finished: for
+ever, if the thread doing it had ended and nobody called it again. A
+`REPLY_RECEIVE` refused so has not answered its caller; `REPLY` does.
+
 ## 6.0 (2026-12-31): printing needs a capability
 
 **Approved by the owner 2026-12-31:** "Printing through the kernel needs a

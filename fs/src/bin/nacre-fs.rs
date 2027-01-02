@@ -32,11 +32,18 @@ const USAGE: &str = "usage: nacre-fs <command> <image> [arguments]
                                say which older root does and, with the flag,
                                give up the newer ones so that the pool opens
                                for writing again. The image must not be in use
+  join <image> <new> --erase   make the file <new> a part of the pool, which then
+                               has its space too. All that <new> holds is lost,
+                               and from then on the pool needs both
+  parts <image>                the parts of the pool
   mkstick <target> --boot-file F [flags]   make a stick: a GPT, a boot partition
                                and a Pearl partition. A disk is named and listed
                                first and erased only after a typed line; one
                                with an EFI partition is refused. `mkstick --help`
                                lists the flags
+
+Of a pool of several parts <image> is one, and each other follows, anywhere after
+it, as `--with <image>`.
 
 The format is experimental: a pool made today may not open tomorrow.";
 
@@ -44,7 +51,49 @@ fn fail<T>(what: impl std::fmt::Display) -> Result<T, String> {
     Err(what.to_string())
 }
 
-fn open(image: &str) -> Result<Fs<FileDevice>, String> {
+/// Opens a pool whose parts are in the files `image` and `with`.
+fn open_parts(image: &str, with: &[String], options: OpenOptions) -> Result<Fs<FileDevice>, String> {
+    let mut devices = Vec::new();
+    for name in core::iter::once(image).chain(with.iter().map(String::as_str)) {
+        devices.push(FileDevice::open(Path::new(name), options.read_only).map_err(|e| format!("{name}: {e}"))?);
+    }
+    Fs::open_parts(devices, options).map_err(|e| refused(image, e))
+}
+
+/// Why a pool did not open, in words where the error alone does not help.
+fn refused(image: &str, error: Error) -> String {
+    match error {
+        Error::MissingPart(id) => format!("{image}: the pool has a part that is not here, {}: give it with `--with`", hex(&id)),
+        error => format!("{image}: {error}"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 16 bytes that differ each time: nothing here is secret.
+fn identifier(of: &str) -> [u8; 16] {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let seed = [&nanos.to_le_bytes()[..], of.as_bytes(), &std::process::id().to_le_bytes()].concat();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&nacre_fs::blake3::hash(&seed)[..16]);
+    out
+}
+
+fn print_parts(fs: &Fs<FileDevice>) {
+    for part in fs.parts() {
+        println!("part {}: {} blocks for data, {:?}", hex(&part.id), part.blocks, part.state);
+    }
+    for id in fs.aside() {
+        println!("{}: has a label of this pool and is no part of it", hex(&id));
+    }
+}
+
+fn open_read(image: &str, with: &[String]) -> Result<Fs<FileDevice>, String> {
+    if !with.is_empty() {
+        return open_parts(image, with, OpenOptions { read_only: true, ..OpenOptions::default() });
+    }
     // A copy of a whole stick (`dd`): its Pearl partition is the pool.
     if let Ok(file) = std::fs::File::open(image)
         && let Some((first, bytes)) = nacre_fs::stick::pearl_partition(&file)
@@ -70,7 +119,7 @@ fn open_searching(image: &str, mut device: FileDevice, options: OpenOptions) -> 
     if search {
         eprintln!("{image}: no label at its start or end; looking for the second copy of a smaller pool's, which can take long");
     }
-    let fs = Fs::open(device, OpenOptions { search_for_label: true, ..options }).map_err(|e| format!("{image}: {e}"))?;
+    let fs = Fs::open(device, OpenOptions { search_for_label: true, ..options }).map_err(|e| refused(image, e))?;
     if search {
         let found = fs.info().blocks;
         eprintln!("{image}: label found in block {}: a pool of {found} blocks on a device of {blocks}", found - 1);
@@ -95,7 +144,15 @@ fn warn_older_root(fs: &Fs<FileDevice>) -> bool {
             info.sequence
         );
     }
-    info.rolled_back_from.is_some() || info.unsure.is_some()
+    if let Some(id) = info.missing_part {
+        println!(
+            "WARNING: the newest root needs a part that is not here, {}; this is root {}, from before that part joined. \
+             The pool opens read-only.",
+            hex(&id),
+            info.sequence
+        );
+    }
+    info.rolled_back_from.is_some() || info.unsure.is_some() || info.missing_part.is_some()
 }
 
 /// The root now, or at `@commit` if the arguments have one.
@@ -294,8 +351,21 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         }
         return nacre_fs::stick::command(image, rest);
     }
+    // The pool's other parts, and what is left.
+    let (mut with, mut others) = (Vec::new(), Vec::new());
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        if word == "--with" {
+            with.push(words.next().ok_or(USAGE)?.clone());
+        } else {
+            others.push(word.clone());
+        }
+    }
+    let rest = &others[..];
+    let open = |image: &str| open_read(image, &with);
     let plain: Vec<&String> = rest.iter().filter(|a| !a.starts_with('@') && !a.starts_with("--")).collect();
-    if let Some(flag) = rest.iter().find(|a| a.starts_with("--") && !(command == "rollback" && *a == "--allow-rollback")) {
+    let known = |flag: &str| matches!((command.as_str(), flag), ("rollback", "--allow-rollback") | ("join", "--erase"));
+    if let Some(flag) = rest.iter().find(|a| a.starts_with("--") && !known(a)) {
         return fail(format!("{flag}: not a flag of {command}\n\n{USAGE}"));
     }
     match command.as_str() {
@@ -308,20 +378,11 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 return fail(format!("{image}: exists; mkfs does not write over anything"));
             }
             let device = FileDevice::create(Path::new(image), megabytes * 256).map_err(|e| format!("{image}: {e}"))?;
-            // The identifier: nothing here is secret, it only has to differ
-            // from pool to pool.
-            let stamp = now();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let seed = [&nanos.to_le_bytes()[..], image.as_bytes(), &std::process::id().to_le_bytes()].concat();
-            let mut pool = [0u8; 16];
-            pool.copy_from_slice(&nacre_fs::blake3::hash(&seed)[..16]);
             let options = FormatOptions {
-                pool,
+                pool: identifier(image),
                 name: plain.get(1).map_or_else(|| "nacre".to_string(), |s| s.to_string()),
                 retention: Retention::DEFAULT,
-                stamp,
+                stamp: now(),
             };
             let fs = Fs::format(device, options).map_err(|e| format!("{image}: {e}"))?;
             let info = fs.info();
@@ -333,8 +394,10 @@ fn run(arguments: &[String]) -> Result<bool, String> {
             warn_older_root(&fs);
             let info = fs.info();
             let usage = fs.usage().map_err(|e| e.to_string())?;
-            let hex: String = info.pool.iter().map(|b| format!("{b:02x}")).collect();
-            println!("pool {hex}{}", if info.experimental { " (EXPERIMENTAL format)" } else { "" });
+            println!("pool {}{}", hex(&info.pool), if info.experimental { " (EXPERIMENTAL format)" } else { "" });
+            if fs.parts().len() > 1 || !fs.aside().is_empty() {
+                print_parts(&fs);
+            }
             println!("root {} of boot {}; {} blocks of 4096 bytes, {} for data", info.sequence, info.epoch, info.blocks, info.data_blocks);
             println!(
                 "free {} blocks, {} waiting to be reused, {} kept in reserve; the head holds {}, history {} ({} of it pinned)",
@@ -356,9 +419,43 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         "boots" => {
             let mut fs = open(image)?;
             for commit in fs.commits().map_err(|e| e.to_string())? {
-                let boot: String = commit.stamp.boot.iter().map(|b| format!("{b:02x}")).collect();
-                println!("commit {} boot {boot} note {}", commit.sequence, commit.note.escape_debug());
+                println!("commit {} boot {} note {}", commit.sequence, hex(&commit.stamp.boot), commit.note.escape_debug());
             }
+            Ok(true)
+        }
+        "parts" => {
+            let fs = open(image)?;
+            warn_older_root(&fs);
+            print_parts(&fs);
+            Ok(true)
+        }
+        "join" => {
+            let [new] = plain[..] else { return fail(USAGE) };
+            // A file given twice would be a part of itself.
+            let real = |name: &str| std::fs::canonicalize(name).map_err(|e| format!("{name}: {e}"));
+            let joins = real(new)?;
+            for name in core::iter::once(image).chain(&with) {
+                if real(name)? == joins {
+                    return fail(format!("{new}: is a part of the pool"));
+                }
+            }
+            let device = FileDevice::open(Path::new(new), false).map_err(|e| format!("{new}: {e}"))?;
+            if !rest.iter().any(|a| a == "--erase") {
+                return fail(format!("{new}: what it holds would be lost. Nothing was changed. Say so with --erase"));
+            }
+            let mut fs = open_parts(image, &with, OpenOptions::default())?;
+            let report = fs.check().map_err(|e| e.to_string())?;
+            if !report.ok() {
+                return fail(format!("{image}: the pool does not pass `check`; nothing was written"));
+            }
+            fs.set_time(now());
+            fs.join(device, identifier(new)).map_err(|e| match e {
+                Error::NotJoined(why) => format!("{new}: {why}. Nothing was changed"),
+                e => format!("{new}: {e}"),
+            })?;
+            let info = fs.info();
+            println!("{new}: a part of the pool, which has {} blocks for data now. It opens only with all its parts", info.data_blocks);
+            print_parts(&fs);
             Ok(true)
         }
         "check" => {
@@ -413,8 +510,13 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 );
                 return Ok(false);
             }
-            let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
-            let fs = open_searching(image, device, OpenOptions { allow_rollback: true, ..OpenOptions::default() })?;
+            let options = OpenOptions { allow_rollback: true, ..OpenOptions::default() };
+            let fs = if with.is_empty() {
+                let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
+                open_searching(image, device, options)?
+            } else {
+                open_parts(image, &with, options)?
+            };
             let now = fs.info();
             if now.read_only {
                 return fail(format!("{image}: the pool opens read-only; nothing was changed"));
@@ -437,10 +539,9 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         "put" => {
             let [path, source] = plain[..] else { return fail(USAGE) };
             let bytes = std::fs::read(source.as_str()).map_err(|e| format!("{source}: {e}"))?;
-            let device = FileDevice::open(Path::new(image), false).map_err(|e| format!("{image}: {e}"))?;
             // The same calls a program's writes come to in the file service:
             // one transaction, durable when the commit returns.
-            let mut fs = Fs::open(device, OpenOptions::default()).map_err(|e| format!("{image}: {e}"))?;
+            let mut fs = open_parts(image, &with, OpenOptions::default())?;
             // Nothing is added to a pool with something wrong in it.
             let report = fs.check().map_err(|e| e.to_string())?;
             if !report.errors.is_empty() {

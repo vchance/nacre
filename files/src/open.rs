@@ -50,7 +50,8 @@ impl core::fmt::Display for Refusal {
             Self::NotBlank => f.write_str("it holds data and no Nacre label"),
             Self::Unread(error) => write!(f, "it could not be read: {error:?}"),
             Self::Pool(Error::Version(version)) => write!(f, "the pool on it is of format version {version}, which this service does not serve"),
-            Self::Pool(Error::Parts) => f.write_str("the pool on it has, or had, more parts than this partition, which this service does not serve yet"),
+            Self::Pool(Error::MissingPart(_)) => f.write_str("the pool on it has more parts than this partition, which this service does not serve yet"),
+            Self::Pool(Error::Parts) => f.write_str("a part left the pool on it, or is leaving, which this service does not serve yet"),
             Self::Pool(error) => write!(f, "the pool on it does not open: {error:?}"),
         }
     }

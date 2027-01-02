@@ -975,6 +975,11 @@ pub struct Global<H: Host> {
     /// before it answers: it empties this before the release it means, and
     /// looks after.
     queued: Option<Owed>,
+    /// What a message of this hold moved out of a domain that its threads may
+    /// wait on, and the domain (`transfer`): looked at once no object is
+    /// locked (`wake_moved`), and empty between holds. One call delivers at
+    /// most an answer and a message.
+    moved: [Option<(usize, Capability)>; 2 * CAPS],
 }
 
 /// No place: the end of a ring.
@@ -1049,11 +1054,11 @@ impl<H: Host> Global<H> {
             return;
         }
         let slot = usize::from(capability.slot);
+        let before = self.receivers[slot].fetch_add(1, Relaxed);
         assert!(
-            !self.closed[slot].load(Relaxed),
+            before > 0 || !self.closed[slot].load(Relaxed),
             "an endpoint without receivers cannot open again"
         );
-        self.receivers[slot].fetch_add(1, Relaxed);
     }
 }
 
@@ -1197,6 +1202,7 @@ macro_rules! scheduler_body {
                 map_step: MAP_PAGES,
                 tree_fan: PageTree::<H>::FAN_LOG,
                 queued: None,
+                moved: [None; 2 * CAPS],
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -2409,7 +2415,9 @@ impl<H: Host> Scheduler<H> {
             // What an answer to a fault, or the loss of a capability, asks
             // for, now that no object is locked. It may end the caller.
             if let Held::Slow(lock) = &mut held {
-                lock.view().settle();
+                let mut locked = lock.view();
+                locked.wake_moved();
+                locked.settle();
                 if !self.thread(i).is(id) {
                     return Flow::Ended;
                 }
@@ -2519,6 +2527,7 @@ impl<H: Host> Scheduler<H> {
             // An answer to a fault is for the general path to read, as is
             // everything about a loan.
             if queue.has_senders()
+                || queue.is_closed()
                 || queue.is_donating()
                 || self.any_loan(i, caller)
                 || self.has_taken(i)
@@ -2707,6 +2716,12 @@ impl<H: Host> Scheduler<H> {
         if state.state() != ReplyState::Idle || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
         }
+        // Closed while this capability can be used: its `DESTROY` is between
+        // two steps, and may stay there if the thread doing it has ended.
+        // Nothing can be sent here any more.
+        if queue.is_closed() {
+            return Err(status::GONE);
+        }
         self.receive_on(
             held,
             who,
@@ -2860,6 +2875,10 @@ impl<H: Host> Scheduler<H> {
         if matches!(state.state(), ReplyState::Armed(_)) || self.without_home(who.thread, &queue) {
             return Err(status::INVALID);
         }
+        // As for `receive`, and before the answer is given: `REPLY` gives it.
+        if queue.is_closed() {
+            return Err(status::GONE);
+        }
         let answer = parcel(held.table(who.domain), true, [info, slots, w0, w1, w2, w3], None, None)?;
         // Not once the answer is given: see `receive_on`.
         if !held.is_slow() && queue.senders_carry(&self.threads) {
@@ -2870,6 +2889,14 @@ impl<H: Host> Scheduler<H> {
         } else {
             info::REPLY_LOST
         };
+        // The answer may have moved away what it was to receive with: then who
+        // sends here sends to the new holder, and none of it is taken.
+        if answer.info & info::MOVE != 0 {
+            let mut left = held.table(who.domain).iter();
+            if !left.any(|(_, c)| c.object == endpoint.object && c.rights & rights::RECEIVE != 0) {
+                return Err(status::GONE);
+            }
+        }
         self.receive_on(
             held,
             who,
@@ -3029,6 +3056,7 @@ impl<H: Host> Scheduler<H> {
             locked.g.pending.iter().all(Option::is_none),
             "a fault was left unsettled"
         );
+        assert!(locked.g.moved.iter().all(Option::is_none), "a move was left unlooked at");
         for i in 0..MAX_THREADS {
             let (alive, thread_state, armed, flags, fault, dying) = {
                 let thread = self.thread(i);
@@ -3068,6 +3096,23 @@ impl<H: Host> Scheduler<H> {
                     matches!(thread_state, State::Sending(_) | State::Calling(_)),
                     "a faulted thread waits for its handler, not {thread_state:?}"
                 );
+            }
+            // And its domain holds what lets it wait, being deleted or not: a
+            // thread whose domain has lost that, in whatever way, is told.
+            if let Some(wait) = self.threads.wait(i).filter(|_| !fault && !dying) {
+                let d = self.thread(i).domain;
+                let held = |wanted: &dyn Fn(&Capability) -> bool| locked.tables[d].iter_all().any(|(_, c)| wanted(&c));
+                let may = match (wait.on, thread_state) {
+                    (Queued::Senders, _) => held(&|c| c.id == self.threads.parcel(i).via),
+                    (Queued::Receivers, State::Receiving(object)) => {
+                        held(&|c| c.object == object && c.rights & rights::RECEIVE != 0)
+                    }
+                    (Queued::Waiters, State::Waiting(object)) => {
+                        held(&|c| c.object == object && c.rights & rights::WAIT != 0)
+                    }
+                    _ => true,
+                };
+                assert!(may, "thread {i} waits for what domain {d} has no capability to: {wait:?}");
             }
             match thread_state {
                 State::Receiving(_) => {
@@ -4869,6 +4914,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 // counted, and the endpoint never sees a moment with none.
                 self.tables[from].remove(transfer.slot as usize);
                 self.note_ports(from, source.kind);
+                // The sender's domain may have a thread that waits on it. Not
+                // woken here: the objects of this message are locked.
+                if from != to && matches!(source.kind, Kind::Endpoint | Kind::Notification) {
+                    let free = self.g.moved.iter_mut().find(|entry| entry.is_none());
+                    *free.expect("two messages a call") = Some((from, source));
+                }
                 source
             } else {
                 // A dead one arrives dead: there is nothing to hold.
@@ -4896,6 +4947,18 @@ impl<H: Host> Locked<'_, '_, H> {
             landed[k] = Some(slot as u64);
         }
         pack_slots(landed)
+    }
+
+    /// Ends the waits of threads whose domain has just moved away what they
+    /// wait on, as a `DELETE` of it would (`wake_unheld`). In the hold of the
+    /// move, which has every table, so that no thread of the domain begins
+    /// such a wait meanwhile; the caller does not (`reply_receive`).
+    fn wake_moved(&mut self) {
+        for entry in 0..self.g.moved.len() {
+            if let Some((from, capability)) = self.g.moved[entry].take() {
+                self.wake_unheld(from, &capability);
+            }
+        }
     }
 
     /// `MAP`: `MAP_INTO` of the caller's own domain, with the read right and,
@@ -5142,8 +5205,12 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint.
     ///
-    /// An endpoint that is closed has no capability with `RECEIVE`, and
-    /// cannot get one: the only ways to make a capability are `CREATE` (a new
+    /// A `DESTROY` closes an endpoint in its first step and may take more to
+    /// come to its capabilities: those that receive can be copied until then,
+    /// and the copies are made dead with them. The endpoint stays closed.
+    ///
+    /// Otherwise an endpoint that is closed has no capability with `RECEIVE`,
+    /// and cannot get one: the only ways to make a capability are `CREATE` (a new
     /// object, never closed), `DERIVE` and transfer (a child has at most its
     /// parent's rights, and every ancestor of a capability with `RECEIVE` has
     /// it too, so some capability with it must exist), and boot code, which

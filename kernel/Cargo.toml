@@ -88,6 +88,10 @@ full-pearl = ["full"]
 # Test only: `full-pearl` whose USB programs end when a key asks (`x86-full-pearl-crash`: `xhci` ended under a write, and between an eject and the pull). Never a kernel a stick is
 # made from, and not with any other test kernel.
 full-pearl-crash = ["full-pearl", "slots-report"]
+# The everyday kernel (docs/design-laptop-write.md 7): `full-nvme-write` and `full-pearl` in one, the only build with two writers. Each is the
+# one it is alone: the NVMe driver of the gate fixed at build time, which formats nothing, and `usbdisk` of `pearl-writes`. Without this feature
+# the two refuse each other. Never with another writer or a test kernel. Its stick is made by `scripts/laptop-stick.py --everyday`.
+full-everyday = ["full-nvme-write", "full-pearl"]
 # Test only (docs/design-tls.md 10; matrix lines `x86-full-shell-tls*`, `x86-full-tls-crash`): `full` whose `tls`
 # program trusts the test authority of `tls/program/test-root.der` and nothing else, says so when it starts, and
 # faults when asked for `crash.test`. `build.rs` looks for its marker text in every kernel: only this one has it.
@@ -232,9 +236,10 @@ net-restart-test = ["net-dhcp"]
 nvme-report = []
 
 # The zeroing stick (docs/design-nvme.md section 15): the `nvme` driver in its
-# zero mode and no other program. Built with the same NACRE_NVME_* window as
-# `nvme-write`; it zeroes that window once, checks it reads back as zero and
-# shuts the drive down cleanly. A kernel of its own, never with `nvme-write`,
+# zero mode, the console and no other program. Built with the same NACRE_NVME_* window as
+# `nvme-write`; when a person has typed the line it asks for, it zeroes that window once, checks
+# it reads back as zero, makes an empty volume in it and shuts the drive down cleanly. A kernel
+# of its own, never with `nvme-write`,
 # `block` or `nvme-report`: it must not be the stick that serves.
 nvme-zero = []
 

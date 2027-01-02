@@ -370,6 +370,9 @@ Written against `5f52db60` (`master`, after PS2c); revised after a93f's first re
 
 **Stops for the owner:** none found that needs the kernel's interface, the disk format or a higher kernel table. The right (a, 1) is narrower than the approved writer's badge and is reported, not asked.
 
+**Since 2027-01-02 `pearl-writes` is in a second build, `full-everyday`**, beside the NVMe driver that writes inside its gate. Nothing of (a) and (b) is different
+there; why the two writers were apart, and what an image of both must hold, is `docs/design-laptop-write.md` 7.
+
 ### 7.2 The writer of a stick (PS4 (c), the check before the first write)
 
 **What it is for.** Three cases, and the check is made before a change to a Pearl stick is sent to its file service.
