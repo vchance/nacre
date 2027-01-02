@@ -1290,7 +1290,7 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
         // The screen program's endpoint, made here so that the console can be
         // given the capability to tell it the tiles' order.
         let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-        let order = derive(endpoint, SEND, console::window::ORDER_BADGE).map_err(|_| "no capability")?;
+        let order = derive(endpoint, SEND, ::console::window::ORDER_BADGE).map_err(|_| "no capability")?;
         capabilities[count] = give(order, console::DESK_ORDER, SEND, 0);
         count += 1;
         desktop = Some((frames, keys, endpoint));
