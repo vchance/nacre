@@ -16,7 +16,7 @@ use core::fmt::Write;
 
 mod look;
 
-pub use look::{Places, Stack, draw};
+pub use look::{FAINTEST, Places, Stack, draw};
 
 /// The most slabs.
 pub const SLABS: usize = 12;

@@ -262,7 +262,10 @@ const WORDS: u32 = 0xf0_f8f6;
 /// The patch under a program's words.
 const PATCH: u32 = 0x0c_2028;
 const THREAD: u32 = 0xcf_bcff;
-const THREAD_FAINT: u32 = 0x45_5876;
+const THREAD_FAINT: u32 = 0x64_759f;
+/// A faint thread and the lightest ground it is drawn on: it still has to be
+/// seen, as it says who may change a folder.
+pub const FAINTEST: (u32, u32) = (THREAD_FAINT, GROUND.0);
 /// The frame round what the person is at, and nothing else.
 const FOCUS: u32 = 0xff_c040;
 /// Mother of pearl: what the edges of the glass go through, and round again.

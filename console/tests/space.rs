@@ -4,7 +4,7 @@
 
 use console::draw::{Canvas, Rect};
 use console::space::{
-    Arrow, At, Did, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
+    Arrow, At, Did, FAINTEST, How, Label, Line, Listing, Names, PROGRAMS, Places, ROWS, RUNS, SLABS, Space, child, draw, enlarged,
     text_scale,
 };
 use font::Layout;
@@ -251,6 +251,7 @@ fn contrast(a: u32, b: u32) -> f64 {
 #[test]
 fn words_on_glass_can_be_read_whatever_lies_under_it() {
     assert!((contrast(0xff_ffff, 0) - 21.0).abs() < 0.001);
+    assert!(contrast(FAINTEST.0, FAINTEST.1) >= 3.0, "{}", contrast(FAINTEST.0, FAINTEST.1));
     // What words are written in: the lightest there is in a slab's words.
     const WORDS: u32 = 0xf0_f8f6;
     for (width, height, dot) in [(1280, 768, 1), (1920, 854, 2)] {
