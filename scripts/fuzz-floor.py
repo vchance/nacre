@@ -3,7 +3,9 @@
 
     fuzz-floor.py TARGET LOG SECONDS   the runs libFuzzer reports are at least the
                                        target's floor, scaled to the seconds it ran,
-                                       and its coverage is at least its floor
+                                       and its coverage is at least its floor;
+                                       `syscall` has done all it can do, each
+                                       thing at least once with success
     fuzz-floor.py --whole              every target of fuzz/Cargo.toml and of the
                                        nightly's matrix has a floor, and the other way
 
@@ -79,11 +81,42 @@ def check(target, log, seconds):
             problems.append(f"{target}: coverage {coverage}, below its floor of {table[target][1]} (fuzz/floors.txt): "
                             "stopped at a first check, or its seeds no longer fit")
         print(f"{target}: {runs} runs in {took} s (floor {runs_floor}), coverage {coverage} (floor {table[target][1]})")
+    if target in TELLS_ACTIONS:
+        problems += [f"{target}: {problem}" for problem in undone(text)]
     return problems
+
+
+# The targets that print `actions: ...` whenever what they have not done changes.
+TELLS_ACTIONS = {"syscall"}
+
+
+def undone(text):
+    """What the last `actions:` line of a log says was never done, or never with success."""
+    lines = re.findall(r"actions: \d+ of \d+ done; never done: (.+?); never with success: (.+)", text)
+    if not lines:
+        return ["it printed no 'actions:' line (fuzz/fuzz_targets/syscall/actions.rs)"]
+    never, failed = (names.strip() for names in lines[-1])
+    problems = []
+    if never != "none":
+        problems.append(f"never did {never}: no input reaches it, so it is not tested")
+    if failed != "none":
+        problems.append(f"never did with success {failed}: its arguments are never right, so only its refusals are tested")
+    return problems
+
+
+def self_test():
+    line = "actions: {} of 3 done; never done: {}; never with success: {}\n"
+    last = line.format(3, "none", "none")
+    assert undone(line.format(2, "Fault", "Call(4)") + "#7 NEW\n" + last) == []
+    assert len(undone(last + line.format(2, "Call(1) Fault", "none"))) == 1
+    assert "Call(4) Access" in undone(line.format(3, "none", "Call(4) Access"))[0]
+    assert len(undone(line.format(2, "Fault", "Call(4)"))) == 2
+    assert len(undone("Done 5 runs in 3 second(s)")) == 1
 
 
 def main(argv):
     if argv[1:] == ["--whole"]:
+        self_test()
         problems = whole()
     elif len(argv) == 4:
         problems = check(argv[1], argv[2], int(argv[3]))
