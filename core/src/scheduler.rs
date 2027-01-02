@@ -2889,6 +2889,14 @@ impl<H: Host> Scheduler<H> {
         } else {
             info::REPLY_LOST
         };
+        // The answer may have moved away what it was to receive with: then who
+        // sends here sends to the new holder, and none of it is taken.
+        if answer.info & info::MOVE != 0 {
+            let mut left = held.table(who.domain).iter();
+            if !left.any(|(_, c)| c.object == endpoint.object && c.rights & rights::RECEIVE != 0) {
+                return Err(status::GONE);
+            }
+        }
         self.receive_on(
             held,
             who,
@@ -3099,7 +3107,9 @@ impl<H: Host> Scheduler<H> {
                     (Queued::Receivers, State::Receiving(object)) => {
                         held(&|c| c.object == object && c.rights & rights::RECEIVE != 0)
                     }
-                    (Queued::Waiters, State::Waiting(object)) => held(&|c| c.object == object),
+                    (Queued::Waiters, State::Waiting(object)) => {
+                        held(&|c| c.object == object && c.rights & rights::WAIT != 0)
+                    }
                     _ => true,
                 };
                 assert!(may, "thread {i} waits for what domain {d} has no capability to: {wait:?}");
@@ -4940,9 +4950,9 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     /// Ends the waits of threads whose domain has just moved away what they
-    /// wait on, as a `DELETE` of it would (`wake_unheld`), the caller's among
-    /// them if its own answer did. In the hold of the move, which has every
-    /// table, so that no thread of the domain begins such a wait meanwhile.
+    /// wait on, as a `DELETE` of it would (`wake_unheld`). In the hold of the
+    /// move, which has every table, so that no thread of the domain begins
+    /// such a wait meanwhile; the caller does not (`reply_receive`).
     fn wake_moved(&mut self) {
         for entry in 0..self.g.moved.len() {
             if let Some((from, capability)) = self.g.moved[entry].take() {

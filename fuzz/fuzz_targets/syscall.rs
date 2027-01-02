@@ -242,12 +242,7 @@ impl Driver {
             After::Stop => {
                 // A thread that ended, or was stopped while it ran, is ended by
                 // the park its core makes after it has left the tables.
-                // One that began to wait for what the same call gave away was
-                // woken already, and runs on.
-                if let Some(run) = self.scheduler.park(self.scheduler.id(p)) {
-                    assert!(run.context.result.is_some_and(|result| result[0] == status::GONE));
-                    self.woken(run);
-                }
+                assert!(self.scheduler.park(self.scheduler.id(p)).is_none());
             }
         }
         if let (Some(slot), Some(result)) = (split_into, answer) {

@@ -33,10 +33,13 @@ holder deleted the capability the kernel stopped on an assertion. Now a move
 does as they do, when the message is delivered:
 
 - `WAIT` and `RECEIVE` end with `GONE`, unless the domain keeps another
-  capability to the object (for `RECEIVE`, one with that right);
-- a `SEND` or `CALL` still queued through the moved capability ends with `GONE`;
-- a `REPLY_RECEIVE` whose answer moves away the endpoint it receives from
-  answers `GONE`; the answer is delivered;
+  capability to the object with that right. (For `WAIT`, `DELETE` and `REVOKE`
+  asked only for another capability: a thread could wait on with one that only
+  signals. They ask for the right now, too.)
+- a `SEND` or `CALL` still queued through the moved capability when the call is
+  done ends with `GONE`;
+- a `REPLY_RECEIVE` whose answer moves away the last capability to receive from
+  its endpoint delivers the answer, takes no message, and answers `GONE`;
 - a thread that receives with a reply object that is moved away goes on: whoever
   holds the reply object answers.
 

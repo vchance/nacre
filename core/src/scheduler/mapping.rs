@@ -1021,20 +1021,23 @@ impl<H: Host> Locked<'_, '_, H> {
                 continue;
             };
             let holds = self.tables[d].holds(capability.object);
+            // A receiver or a waiter needs a capability with that right, not
+            // just one to the same object: it must not outlive the last.
+            let may = |right: Rights| {
+                let mut left = self.tables[d].iter();
+                left.any(|(_, c)| c.object == capability.object && c.rights & right != 0)
+            };
             let waits_here = match (wait.on, capability.kind) {
                 (Queued::Senders, Kind::Endpoint) => {
                     wait.slot == capability.slot
                         && (!holds || self.s.threads.parcel(t).via == capability.id)
                 }
-                // A receiver needs a capability that lets it receive, not just
-                // one to the same endpoint: it must not outlive the last.
                 (Queued::Receivers, Kind::Endpoint) => {
-                    wait.slot == capability.slot
-                        && !self.tables[d]
-                            .iter()
-                            .any(|(_, c)| c.object == capability.object && c.rights & rights::RECEIVE != 0)
+                    wait.slot == capability.slot && !may(rights::RECEIVE)
                 }
-                (Queued::Waiters, Kind::Notification) => !holds && wait.slot == capability.slot,
+                (Queued::Waiters, Kind::Notification) => {
+                    wait.slot == capability.slot && !may(rights::WAIT)
+                }
                 _ => false,
             };
             if waits_here {
