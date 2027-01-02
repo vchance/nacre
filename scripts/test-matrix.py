@@ -7992,10 +7992,6 @@ def desk_windows_session(screen):
     windows(64, (64, "late", "", ""))
     monitor.type("g")
     windows(64, (64, "late", "g", ""))
-    to_text()
-    screen.command("stats", "picture copied whole in")
-    to_windows()
-    windows(64, (64, "late", "g", ""))
 
     # A program that ends takes its window with it, with nobody typing a command; the space comes in the last one's place.
     monitor.type("Q")

@@ -127,6 +127,9 @@ struct Folders {
     paths: Vec<String>,
     found: Vec<Found>,
     unfinished: bool,
+    /// The programs that ran then: one that ends by itself is heard of here,
+    /// for the shell looks only at its next command.
+    running: Vec<u32>,
 }
 
 struct Shared {
@@ -138,8 +141,15 @@ struct Shared {
 static SHARED: Mutex<Shared> = Mutex::new(Shared {
     runs: VecDeque::new(),
     programs: Vec::new(),
-    folders: Folders { paths: Vec::new(), found: Vec::new(), unfinished: false },
+    folders: Folders { paths: Vec::new(), found: Vec::new(), unfinished: false, running: Vec::new() },
 });
+
+impl Shared {
+    /// The programs that have not ended.
+    fn running(&self) -> impl Iterator<Item = &Program> {
+        self.programs.iter().filter(|program| !super::ended(program.domain))
+    }
+}
 
 /// The drawing thread's alone; some tens of KiB, so not on its stack.
 static SPACE: Mutex<Space> = Mutex::new(Space::new());
@@ -277,13 +287,14 @@ fn is_silent(error: &FileError) -> bool {
 /// pool and its folders. Each once.
 fn look(before: impl Fn(Folders)) -> Folders {
     let lock = LOCK.load(SeqCst);
-    let (held, handed) = SHARED.with(lock, |shared| {
-        let here = shared.programs.iter().flat_map(|program| &program.holds).filter(|held| held.here);
+    let (running, held, handed) = SHARED.with(lock, |shared| {
+        let running: Vec<u32> = shared.running().map(|program| program.number).collect();
+        let here = shared.running().flat_map(|program| &program.holds).filter(|held| held.here);
         let held: Vec<String> = here.map(|held| held.path.clone()).take(LOOKED).collect();
         let handed: Vec<String> = shared.runs.iter().rev().flat_map(|run| &run.folders).cloned().collect();
-        (held, handed)
+        (running, held, handed)
     });
-    let mut folders = Folders::default();
+    let mut folders = Folders { running, ..Folders::default() };
     let once = |paths: &mut Vec<String>, path: &str| {
         if !paths.iter().any(|one| one == path) {
             paths.push(String::from(path));
@@ -556,7 +567,7 @@ fn build(space: &mut Space, shared: &Shared, numbers: &mut Numbers) {
             }
         });
     }
-    for program in shared.programs.iter().filter(|program| !super::ended(program.domain)) {
+    for program in shared.running() {
         space.program(program.number, program.name.as_bytes());
         for Held { path, how, here } in &program.holds {
             if !here {
