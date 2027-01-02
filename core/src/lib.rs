@@ -31,6 +31,7 @@ pub mod shootdown;
 pub mod slots;
 pub mod space;
 pub mod sync;
+pub mod tally;
 pub mod timer;
 pub mod tree;
 pub mod wallclock;

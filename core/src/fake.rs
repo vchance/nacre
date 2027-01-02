@@ -112,6 +112,8 @@ pub fn host(physical: usize) -> usize {
 fn take_entry(thread: ThreadId) -> Option<Run<FakeContext>> {
     HOST.with(|host| {
         let mut host = host.borrow_mut();
+        // `queue::RunQueues::remove_where` passes every entry of a queue.
+        crate::tally::links(host.runs.len());
         let at = host.runs.iter().position(|run| run.id() == thread)?;
         Some(host.runs.remove(at))
     })
@@ -747,6 +749,11 @@ impl Host for Fake {
         HOST.with(|host| {
             let mut host = host.borrow_mut();
             host.enqueued.push((run.thread, core, rank.level()));
+            // What a core's own queue does (`queue::RunQueues::insert`), all
+            // on one core: a look at each entry for an old one of the thread,
+            // and, unless it goes to the back, a move of each.
+            let passed = if rank > crate::queue::Rank::BEST_EFFORT { 2 } else { 1 };
+            crate::tally::links(passed * host.runs.len());
             host.runs.push(run);
         });
     }

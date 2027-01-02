@@ -252,6 +252,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Keeps `context.kept` for `id`, or forgets what was kept.
     fn keep(&mut self, id: ObjectId, context: &Context) {
         for entry in &mut self.g.kept {
+            tally::links(1);
             if entry.is_some_and(|(of, _)| of == id) {
                 *entry = None;
             }
@@ -475,7 +476,7 @@ impl<H: Host> Locked<'_, '_, H> {
 
     /// A notification is being destroyed: no context signals it any more.
     pub(super) fn forget_overruns(&mut self, notification: ObjectId) {
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let signalled = {
                 let mut bound = self.s.overrun(t);
                 if !bound.is_some_and(|b| b.object == notification) {
@@ -725,8 +726,10 @@ impl<H: Host> Locked<'_, '_, H> {
     ///
     /// The search for those contexts looks at every capability table once.
     pub(super) fn return_share(&mut self, d: usize, domain: &DomainState<H>) {
-        for other in self.g.domains.iter_mut().flatten() {
-            if other.giver == Some(d) {
+        for e in every_domain() {
+            if let Some(other) = self.g.domains[e].as_mut()
+                && other.giver == Some(d)
+            {
                 other.giver = domain.giver;
             }
         }
@@ -744,7 +747,7 @@ impl<H: Host> Locked<'_, '_, H> {
         }
         let dead = self.paying(d);
         let heir = self.paying(giver);
-        for table in 0..self.tables.len() {
+        for table in every_domain() {
             for slot in 0..crate::cap::SLOTS {
                 // One being deleted still names its context.
                 let Some(capability) = self.tables[table].peek(slot) else {

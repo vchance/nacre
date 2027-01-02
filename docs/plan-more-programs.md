@@ -86,6 +86,7 @@ each thread number. That also finds a thread's old entry without a search. A seq
 | Port ranges (x86), port masks | `x86_64/devices.rs:42`, `scheduler.rs:919` | Arrays of 64 | In the domain's page |
 | Domain number in 8 bits | `records.rs:91`, `object.rs:259`, `:216` | Fits to 254 | Wider |
 | Records of waiting CPU numbers, 4 a domain | `priority.rs:115-123` | Array | In the domain's page |
+| Found by K0's counters: what is unmapped, looked for at every domain in every hold; the records of waiting numbers, all of them read by each `CONTEXT_SET`; a free pager place, looked for from the first | `scheduler.rs` `flush_shootdowns`; `priority.rs` `keep`; `regions.rs` `new_attachment` | A mark of the domains that have any; the payer's 4 places; a bitmap (K1, K5) | same |
 | **By thread** | | | |
 | `u64` masks: `faulted`, `working`, `budgeted`, `throttled`, `overrun_pending`, `awaited_by`, `involved`, `retimed`, `took`, `homed` | `scheduler.rs:1088-1120`, `:656`; `donation.rs:155-170` | A flag in the record for "is this one"; a list where the kernel asks "which ones" (K6) | same |
 | Thread numbers of 8 bits, 255 = nobody | `donation.rs:84`, `:143-162` | Fit 255 threads, 0 to 254 | The record's place |
@@ -133,6 +134,7 @@ Boot checks: `object.rs:197-207` ties the numbers to `abi::limits`, and the root
 | A domain's end: threads looked at | 64, four times | 255, four times | A flag and one interrupt to each core that runs it; then its own threads, 16 a hold |
 | Destroying an endpoint: threads woken in one hold | 64 | 255 | 16 |
 | A new ceiling: threads times chain | 64 x 64 | 255 x 64 | 1 x 64 |
+| A domain's end: turns over threads, for the other threads of each thread that goes (found by K0) | 3 x 64 x 64 | 3 x 255 x 255 | Its own threads' lists, 16 threads a hold |
 | A server receives again (message path): threads looked at | 64 | 255 | The calls it took |
 | Putting a thread in a run queue or timer queue | 64 | 255 | about 2 log2 of 255: 16 |
 | Threads due back, interrupts off | 64 | 255 | 16, then interrupts are let in |
@@ -210,8 +212,7 @@ Shares stay in group D. Without them a program with much memory could still fill
 ### 4.1 Domains and threads
 
 By the shares in `root.rs:240-290` *(code)*, which are what has to fit. Threads include the 4 kept for one restart. Real use is
-probably lower. The test kernels already print it (`slots:` lines, feature `slots-report`, `object.rs:1735-1775`), but no note has the
-numbers and the logs of the last six daily runs do not show them; K0 writes them down.
+lower: K0 measured one thread for each driver, reader and file service (docs/design-program-limits.md 10).
 
 | Case | Domains | Threads | `xhci` sessions |
 |---|---|---|---|
@@ -252,8 +253,8 @@ Budgets, MiB *(code: `root.rs:1142-1159`, `:1658`, `:1896`, `:2887`; a 1920x1080
 ### 4.3 Two sticks with 64 threads
 
 After K5 there are domains enough, but the shares come to 71 threads. Keyboard, readers and drivers have shares of 4 and
-probably use 1 to 3 *(guess)*. K0 measures it. If seven can be taken back, two sticks come with group B. If not, two sticks come with
-group C. Two Pearl sticks are the tighter case, because a file service needs its 4.
+use 1 (K0, measured). With shares of 2 the sum is 59, and 63 for two Pearl sticks, whose file services keep 4. So **two sticks come
+with group B**.
 
 ### 4.4 Which limit comes next
 

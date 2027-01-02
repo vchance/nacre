@@ -172,6 +172,7 @@ impl Table {
 
     /// The capability in `slot`, for use: `Deleting` if it is being deleted.
     pub fn get(&self, slot: u64) -> Result<Capability, Error> {
+        crate::tally::places(1);
         let slot = usize::try_from(slot).map_err(|_| Error::NoCapability)?;
         let capability = self
             .slots
@@ -187,6 +188,7 @@ impl Table {
 
     /// What is in `slot`, being deleted or not: for the calls that delete.
     pub fn peek(&self, slot: usize) -> Option<Capability> {
+        crate::tally::places(1);
         self.slots.get(slot).copied().flatten()
     }
 
@@ -262,6 +264,7 @@ impl Table {
     pub fn iter_all(&self) -> impl Iterator<Item = (usize, Capability)> + '_ {
         self.slots
             .iter()
+            .inspect(|_| crate::tally::places(1))
             .enumerate()
             .filter_map(|(slot, c)| Some((slot, (*c)?)))
     }
