@@ -7941,8 +7941,9 @@ def run_desk_laptop(machine, name, log, timeout, size):
 def desk_laptop_session(screen, size):
     monitor = screen.monitor
     screen.start()
-    if (screen.seen["width"], screen.seen["height"]) != size:
-        raise OSError(f"the screen is {screen.seen['width']}x{screen.seen['height']}, not {size[0]}x{size[1]}")
+    # `stats` says the console's part: the screen less the kernel's lines at its foot, at most 200 pixels.
+    if screen.seen["width"] != size[0] or not size[1] - 200 < screen.seen["height"] < size[1]:
+        raise OSError(f"the console's part is {screen.seen['width']}x{screen.seen['height']}, on a screen that was to be {size[0]}x{size[1]}")
     screen.said(FULL_NVME_SAYS_READ_ONLY, 0)
     screen.said("files: on the NVMe drive, read-only", 0)
     screen.command("files", "old.txt")
@@ -23337,7 +23338,7 @@ def main():
         desk_text_machine(),
         desk_laptop_machine("", 1280, 800),
         desk_laptop_machine("-1080", 1920, 1080),
-        desk_laptop_machine("-4k", 3840, 2400),
+        desk_laptop_machine("-1600", 2560, 1600),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),
