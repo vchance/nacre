@@ -8349,7 +8349,7 @@ def desk_usb_ask_machine(suffix, devices, options="", note=""):
         command[command.index("-machine") + 1] += "," + options
     session = desk_usb_ask_session if not options else desk_usb_nokbd_session
     return dict(machine, command=command, name="x86-full-desk-usb-" + suffix, note=note,
-                runner=functools.partial(run_desk_laptop, size=(1280, 800), usb=True, options=b"", session=session))
+                runner=functools.partial(run_desk_laptop, size=(1280, 800), usb=True, options=None, session=session))
 
 
 def desk_usb_ask_session(screen, size, usb):

@@ -1,5 +1,5 @@
 //! A keyboard or mouse on a port the boot options do not name
-//! (`docs/design-usb.md` 5.3): the root task does what `nacre_usb::ask` says of
+//! (`docs/design-usb.md` 5.2): the root task does what `nacre_usb::ask` says of
 //! the list, through `xhci` (which port is the keyboard's, and the mouse's) and
 //! the console (which says whether a keyboard is there, and puts the question
 //! and takes the answer from a keyboard that is in use).

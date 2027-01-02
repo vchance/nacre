@@ -1,5 +1,5 @@
 //! The console's part of the question about a keyboard or mouse on a port that
-//! is not named (`docs/design-usb.md` 5.3): the one question there is at a
+//! is not named (`docs/design-usb.md` 5.2): the one question there is at a
 //! time, the line typed at it, and whether the built-in keyboard is there. The
 //! program around it prints and feeds it; only keys of the screen's keyboards
 //! are fed, never the serial port's.

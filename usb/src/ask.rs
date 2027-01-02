@@ -1,5 +1,5 @@
 //! Whether a keyboard or a mouse on a port the boot options do not name is
-//! used (`docs/design-usb.md` 5.3, the owner's decision of 2027-01-02): without
+//! used (`docs/design-usb.md` 5.2, the owner's decision of 2027-01-02): without
 //! a question where no other of its kind is in use, after a typed `yes` from a
 //! keyboard that is in use otherwise. Nothing here does anything: the root
 //! task asks [`Rule::step`] what is to be done with the list it has.
