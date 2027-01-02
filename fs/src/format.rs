@@ -516,6 +516,13 @@ pub struct PartEntry {
     pub state: PartState,
 }
 
+impl PartEntry {
+    /// The part's addresses.
+    pub fn addresses(&self) -> core::ops::Range<u64> {
+        self.first..self.first + self.blocks
+    }
+}
+
 /// The table of parts: one to [`PARTS_MOST`], in the order of their first
 /// addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -528,6 +535,12 @@ impl core::ops::Deref for PartTable {
     type Target = [PartEntry];
     fn deref(&self) -> &[PartEntry] {
         &self.entries[..self.count]
+    }
+}
+
+impl core::ops::DerefMut for PartTable {
+    fn deref_mut(&mut self) -> &mut [PartEntry] {
+        &mut self.entries[..self.count]
     }
 }
 

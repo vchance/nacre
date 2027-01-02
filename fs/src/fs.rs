@@ -16,8 +16,9 @@ use crate::format::{
     PartEntry, PartState, PartTable, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TimeSaid, TREE_POOL, TREE_VOLUME, UNIT, VERSION, VOLUME_MARKED,
     VolumeRecord, item, key, key_numbers, object_key, table,
 };
+use crate::moved::Moved;
 use crate::rings::{self, Record, Slot, Verdict, Why};
-
+use crate::separate::Leaving;
 use crate::store::{Bytes, PartHere, Spot, Store, Written, ringed};
 use crate::tree::Tree;
 
@@ -418,10 +419,14 @@ pub struct Fs<D: BlockDevice> {
     /// Of the part that the opening was given first. What it says of the pool
     /// all say.
     pub(crate) label: Label,
-    /// The pool's parts, and the first address of the next to join, as every
-    /// root says them.
-    parts: PartTable,
+    /// The first address of the next part to join.
     next_first: u64,
+    /// The partition of the part that is out, until it is cleared, and then
+    /// until it is asked for ([`Fs::take_separated`]).
+    pub(crate) out: Option<PartHere<D>>,
+    pub(crate) separated: Option<D>,
+    /// How far the part that is leaving has been moved (`separate.rs`).
+    pub(crate) leaving: Box<Leaving>,
     /// The last durable checkpoint.
     pub(crate) seq: u64,
     epoch: u64,
@@ -507,6 +512,8 @@ struct Needs {
     short_blocks: u64,
     /// Node places kept back for the pool tree while a checkpoint is made.
     pool_runs: u64,
+    /// Blocks kept back for what a part that is leaving still holds.
+    kept_back: u64,
 }
 
 /// How many commits there is no room to give up are passed over before making
@@ -601,13 +608,19 @@ fn missing(records: &[RootRecord], here: &[rings::PartId]) -> rings::PartId {
     named.find(|id| !here.contains(id)).unwrap_or_default()
 }
 
-/// The parts that `record` names, in its order and with the addresses it gives
-/// them, and the others. All that it names are here (`rings::Look::candidates`).
-#[allow(clippy::type_complexity)]
-fn arrange<D>(all: Vec<PartHere<D>>, record: &RootRecord) -> Result<(Vec<PartHere<D>>, Vec<PartHere<D>>), Error> {
-    if record.moved != 0 || record.moved_entries != 0 || record.parts.iter().any(|part| part.state != PartState::InUse) {
-        return Err(Error::Parts);
-    }
+/// The partitions of an opening, as a root has them.
+struct Arranged<D> {
+    /// The parts that it names, in its order and with the addresses it gives
+    /// them.
+    parts: Vec<PartHere<D>>,
+    /// The one that is out, if it is here.
+    out: Option<PartHere<D>>,
+    /// Those that it does not know.
+    aside: Vec<PartHere<D>>,
+}
+
+/// All that `record` names are here (`rings::Look::candidates`).
+fn arrange<D>(all: Vec<PartHere<D>>, record: &RootRecord) -> Result<Arranged<D>, Error> {
     let entry = |part: &PartHere<D>| record.parts.iter().find(|entry| entry.id == part.label.part);
     let (mut parts, aside): (Vec<_>, Vec<_>) = all.into_iter().partition(|part| entry(part).is_some());
     for part in &mut parts {
@@ -618,15 +631,17 @@ fn arrange<D>(all: Vec<PartHere<D>>, record: &RootRecord) -> Result<(Vec<PartHer
         }
     }
     parts.sort_by_key(|part| part.geo.first);
-    if parts.len() != record.parts.len() {
+    let is_out = |part: &PartHere<D>| entry(part).is_some_and(|entry| entry.state == PartState::Out);
+    let out = parts.iter().position(is_out).map(|at| parts.remove(at));
+    if parts.len() != record.named().len() {
         return Err(Error::Corrupt("the parts that the root names"));
     }
-    Ok((parts, aside))
+    Ok(Arranged { parts, out, aside })
 }
 
 /// Undoes [`arrange`]: all parts in the order the opening was given them.
-fn gather<D>(parts: Vec<PartHere<D>>, aside: Vec<PartHere<D>>) -> Vec<PartHere<D>> {
-    let mut all: Vec<_> = parts.into_iter().chain(aside).collect();
+fn gather<D>(from: Arranged<D>) -> Vec<PartHere<D>> {
+    let mut all: Vec<_> = from.parts.into_iter().chain(from.out).chain(from.aside).collect();
     all.sort_by_key(|part| part.seat);
     all
 }
@@ -663,6 +678,10 @@ pub(crate) const UNWRITTEN_RUNS: usize = 8192;
 
 /// Runs kept back for the pool tree's own nodes while a checkpoint is made.
 const POOL_RUNS: u64 = 8;
+
+/// The most changed items of the moved table whose nodes a checkpoint holds
+/// until it can join them: each can be in a node of its own.
+const MOVED_JOINED: usize = 16;
 
 fn blocks_of(bytes: usize) -> u64 {
     (bytes as u64).div_ceil(BLOCK as u64)
@@ -706,7 +725,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         dev.flush().map_err(Error::Device)?;
 
-        let mut st = Store::new(alloc::vec![PartHere { dev, label, geo, seat: 0 }]);
+        let mut st = Store::new(alloc::vec![PartHere { dev, label, geo, seat: 0 }], PartTable::one(label.part, &geo));
         st.space.release(geo.first, geo.data_blocks())?;
         let pool = Tree::empty(&mut st, TREE_POOL)?;
         let tree = Tree::empty(&mut st, TREE_VOLUME)?;
@@ -715,8 +734,10 @@ impl<D: BlockDevice> Fs<D> {
             aside: Vec::new(),
             smallest_part: UNIT,
             label,
-            parts: PartTable::one(label.part, &geo),
             next_first: geo.next_first(),
+            out: None,
+            separated: None,
+            leaving: Box::default(),
             seq: 0,
             epoch: 0,
             epoch_counted: false,
@@ -913,8 +934,9 @@ impl<D: BlockDevice> Fs<D> {
         let mut first_error = None;
         for at in candidates {
             let record = &found.records()[at];
-            let (parts, mut aside) = arrange(all, record)?;
-            let mut st = Store::new(parts);
+            let Arranged { parts, mut out, mut aside } = arrange(all, record)?;
+            let mut st = Store::new(parts, record.parts);
+            st.moved = Moved::of(record.tree, record.moved, record.moved_entries);
             st.verify = verify;
             if let Some(limit) = options.cache_limit {
                 st.cache_limit = limit;
@@ -928,12 +950,12 @@ impl<D: BlockDevice> Fs<D> {
                         if !options.allow_rollback {
                             return Err(Error::OlderRoot { newest, readable: record.sequence });
                         }
-                        let mut every = gather(core::mem::take(&mut st.parts), aside);
+                        let mut every = gather(Arranged { parts: core::mem::take(&mut st.parts), out, aside });
                         rings::roll_back(&mut ringed(&mut every), &found, at, &record.encode()).map_err(Error::Device)?;
                         // The rings are as at any opening now, or this is one
                         // that is not to be written.
                         let now = rings::look(&mut ringed(&mut every), &mut decode);
-                        (st.parts, aside) = arrange(every, record)?;
+                        Arranged { parts: st.parts, out, aside } = arrange(every, record)?;
                         match now.verdict() {
                             Verdict::Opens(at) if now.records()[at] == *record => spare = now.spare(at),
                             Verdict::ReadOnly(why) => return Err(Error::Unsure(why)),
@@ -946,8 +968,10 @@ impl<D: BlockDevice> Fs<D> {
                         aside,
                         smallest_part: UNIT,
                         label,
-                        parts: record.parts,
                         next_first: record.next_first,
+                        out,
+                        separated: None,
+                        leaving: Box::new(Leaving::found(record.sequence)),
                         seq: record.sequence,
                         epoch: record.epoch,
                         epoch_counted: false,
@@ -991,7 +1015,7 @@ impl<D: BlockDevice> Fs<D> {
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    all = gather(st.parts, aside);
+                    all = gather(Arranged { parts: st.parts, out, aside });
                 }
             }
         }
@@ -1082,6 +1106,12 @@ impl<D: BlockDevice> Fs<D> {
         if st.space.free_blocks != record.free || st.space.waiting_blocks != record.waiting {
             return Err(Error::Corrupt("free space does not add up"));
         }
+        let held: u64 = record.parts.iter().map(|part| part.held).sum();
+        if held > record.moved || record.moved_entries > record.moved || (record.moved == 0) != (record.moved_entries == 0) {
+            return Err(Error::Corrupt("the moved blocks do not add up"));
+        }
+        let closed = record.parts.iter().find(|part| matches!(part.state, PartState::Leaving | PartState::Emptied));
+        st.space.close(closed.map(PartEntry::addresses));
         Ok(Loaded {
             pool,
             vol,
@@ -1098,9 +1128,10 @@ impl<D: BlockDevice> Fs<D> {
         self.st.parts.swap_remove(0).dev
     }
 
-    /// All its devices, the parts' in their order and then those aside.
+    /// All its devices, the parts' in their order, one that is out and not
+    /// cleared yet, and then those aside.
     pub fn into_devices(self) -> Vec<D> {
-        self.st.parts.into_iter().chain(self.aside).map(|part| part.dev).collect()
+        self.st.parts.into_iter().chain(self.out).chain(self.aside).map(|part| part.dev).collect()
     }
 
     /// The device of the first part.
@@ -1121,7 +1152,16 @@ impl<D: BlockDevice> Fs<D> {
 
     /// What the root says of each part.
     pub fn parts(&self) -> &[PartEntry] {
-        &self.parts
+        &self.st.table
+    }
+
+    /// For a test: where the run that a pointer names lies, each piece as the
+    /// part's number, its block there, and how many.
+    #[doc(hidden)]
+    pub fn places(&mut self, address: u64, blocks: u64) -> Result<Vec<(usize, u64, u64)>, Error> {
+        let pieces = if self.st.may_be_moved(address) { self.st.resolve(address, blocks)? } else { alloc::vec![(address, blocks)] };
+        let place = |&(at, blocks): &(u64, u64)| self.st.place(at, blocks).map(|(part, block)| (part, block, blocks));
+        pieces.iter().map(place).collect::<Option<_>>().ok_or(Error::Corrupt("pointer outside the data area"))
     }
 
     /// The identifiers of the partitions that [`Fs::open_parts`] was given and
@@ -1155,7 +1195,7 @@ impl<D: BlockDevice> Fs<D> {
         self.run_change(|fs| {
             fs.st.space.grow(part.geo.addresses())?;
             fs.next_first = part.geo.next_first();
-            fs.parts = table;
+            fs.st.table = table;
             fs.st.parts.push(part);
             fs.pool_dirty = true;
             fs.checkpoint_now()
@@ -1215,14 +1255,17 @@ impl<D: BlockDevice> Fs<D> {
             Some(upto) if self.doubt.is_some() && !self.read_only => self.st.space.due_next(upto),
             _ => 0,
         };
+        // A part that is leaving is counted as gone, and what it still holds as
+        // moved already.
+        let in_use = |part: &&PartEntry| part.state == PartState::InUse;
         PoolInfo {
             pool: self.label.pool,
             sequence: self.seq,
             epoch: self.epoch,
-            blocks: self.st.parts.iter().map(|part| part.geo.blocks).sum(),
-            data_blocks: self.st.data_blocks(),
-            free_blocks: self.st.space.free_blocks + due,
-            waiting_blocks: self.st.space.waiting_blocks - due,
+            blocks: self.parts().iter().filter(in_use).map(|part| part.blocks + format::OVERHEAD).sum(),
+            data_blocks: self.parts().iter().filter(in_use).map(|part| part.blocks).sum(),
+            free_blocks: (self.st.space.open_free() + due).saturating_sub(self.to_move()),
+            waiting_blocks: self.st.space.open_waiting() - due,
             reserve_blocks: self.reserve(),
             read_only: self.read_only,
             rolled_back_from: self.rolled_back_from,
@@ -1313,8 +1356,11 @@ impl<D: BlockDevice> Fs<D> {
         self.seq + 1
     }
 
+    /// The blocks kept back so that what takes away can always be done (format
+    /// note, 8.1).
     pub(crate) fn reserve(&self) -> u64 {
-        (self.st.data_blocks() / 64).max(64)
+        let moved = self.st.moved.entries.saturating_mul(3).div_ceil(64);
+        (self.st.data_blocks() / 64).max(64).saturating_add(moved)
     }
 
     pub(crate) fn writable(&self) -> Result<(), Error> {
@@ -1728,6 +1774,7 @@ impl<D: BlockDevice> Fs<D> {
             biggest,
             short_blocks: data - long_blocks + nodes * NODE_BLOCKS,
             pool_runs: POOL_RUNS,
+            kept_back: self.room_for_move(),
         }
     }
 
@@ -1757,8 +1804,16 @@ impl<D: BlockDevice> Fs<D> {
         }
         // What the dead list grows by.
         nodes += (bytes / (NODE / 2)) as u64;
+        // Chunks that no kept version has are freed at once, each perhaps with
+        // an item of the moved table.
+        if self.st.moved.entries != 0 {
+            let chunks = txn.changes().filter(|(k, over)| matches!(over, Change::Gone) && k.get(8) == Some(&item::CHUNK)).count();
+            nodes += (chunks as u64).min(self.moved_leaves()?);
+        }
         needs.blocks = nodes * NODE_BLOCKS;
         needs.short_blocks = needs.blocks;
+        // It may use what the move of a part waits for.
+        needs.kept_back = 0;
         needs.pool_runs = self.pool_runs()?;
         Ok(needs)
     }
@@ -1793,8 +1848,9 @@ impl<D: BlockDevice> Fs<D> {
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
         // The dirty chunks' short blocks are no more than all their blocks.
-        let short_blocks = needs.short_blocks + self.dirty_blocks + needs.pool_runs * NODE_BLOCKS;
-        space.free_blocks >= needs.blocks + self.dirty_blocks + extra
+        let pool_runs = needs.pool_runs + self.st.moved.nodes();
+        let short_blocks = needs.short_blocks + self.dirty_blocks + pool_runs * NODE_BLOCKS;
+        space.open_free() >= needs.blocks + self.dirty_blocks + extra + needs.kept_back
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
             // What is kept back must be where nodes fit, or it is of no use
             // to the removal it is kept for.
@@ -2092,7 +2148,7 @@ impl<D: BlockDevice> Fs<D> {
                 // Blocks no older commit holds go straight to the waiting
                 // runs, and a change that removes them shrinks the tree: the
                 // look at what changed nodes hold does not see them.
-                if self.st.space.deferred_runs() > UNWRITTEN_RUNS {
+                if self.st.space.deferred_runs() > UNWRITTEN_RUNS || self.st.moved.changes() > UNWRITTEN_RUNS {
                     self.checkpoint()?;
                 }
                 if self.changed_keys >= CHANGED_LOOK {
@@ -2140,7 +2196,27 @@ impl<D: BlockDevice> Fs<D> {
             }
             self.vol.dead_blocks += count;
         } else {
-            self.st.space.defer(k, pointer.address, count)?;
+            self.give_back(k, pointer.address, count)?;
+        }
+        Ok(())
+    }
+
+    /// The blocks that `count` addresses from `address` on name are used no
+    /// longer, as of checkpoint `k` (format note, 5.4): what was moved leaves
+    /// its new place, and the address itself can be given out again once the
+    /// roots from before the move are old enough, if its part still can.
+    pub(crate) fn give_back(&mut self, k: u64, address: u64, count: u64) -> Result<(), Error> {
+        if !self.st.may_be_moved(address) {
+            return self.st.space.defer(k, address, count);
+        }
+        for (at, blocks, place) in self.st.split(address, count)? {
+            if let Some(place) = place {
+                self.st.unset_moved(at, blocks)?;
+                self.st.space.defer(k, place, blocks)?;
+            }
+            if self.st.part_of(at).is_some_and(|part| matches!(part.state, PartState::InUse | PartState::Leaving)) {
+                self.st.space.defer(k, at, blocks)?;
+            }
         }
         Ok(())
     }
@@ -2329,7 +2405,23 @@ impl<D: BlockDevice> Fs<D> {
         self.st.held_peak
     }
 
-    fn checkpoint_now(&mut self) -> Result<u64, Error> {
+    /// Puts what changed of the moved table into the pool's tree. `early`: the
+    /// number of the checkpoint, where nodes may be written early.
+    fn write_moved(&mut self, changed: &mut Vec<(u64, Option<Vec<u8>>)>, early: Option<u64>) -> Result<(), Error> {
+        for (at, value) in core::mem::take(changed) {
+            let at = key(table::MOVED, &[at], &[]);
+            match value {
+                Some(value) => self.pool.put(&mut self.st, &at, value)?,
+                None => self.pool.delete(&mut self.st, &at)?,
+            };
+            if let Some(k) = early {
+                self.write_early(k)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint_now(&mut self) -> Result<u64, Error> {
         let k = self.next();
         if self.vol_dirty {
             self.write_chunks()?;
@@ -2353,12 +2445,20 @@ impl<D: BlockDevice> Fs<D> {
         }
         self.pool
             .put(&mut self.st, &key(table::VOLUME, &[VOLUME], &[]), self.vol.encode())?;
+        // The moved table says nothing of the pool tree's own nodes, so it is
+        // written once. Where little of it changed the nodes it leaves small
+        // are joined; where much did, they are written early like the others.
+        let mut moved = self.st.moved.changed();
+        if moved.len() <= MOVED_JOINED {
+            self.write_moved(&mut moved, None)?;
+        }
 
         // The free and waiting tables describe the pool tree's own nodes
         // too, so writing them is repeated until nothing changes.
         self.pool.frozen = true;
         self.st.writing = Some(k);
         self.st.held = self.pool.dirty_nodes() as usize;
+        self.write_moved(&mut moved, Some(k))?;
         let mut rounds = 0;
         loop {
             for pointer in core::mem::take(&mut self.pool.freed) {
@@ -2409,13 +2509,16 @@ impl<D: BlockDevice> Fs<D> {
             tree: root,
             free: self.st.space.free_blocks,
             waiting: self.st.space.waiting_blocks,
-            moved: 0,
-            moved_entries: 0,
+            moved: self.st.moved.blocks,
+            moved_entries: self.st.moved.entries,
             next_first: self.next_first,
             stamp: self.stamp,
-            parts: self.parts,
+            parts: self.st.table,
         };
         self.write_root(&record)?;
+        self.st.moved.settled(root);
+        self.leaving.pieces = 0;
+        self.leaving.blocks = 0;
 
         // Durable.
         self.made = k;
@@ -2433,16 +2536,36 @@ impl<D: BlockDevice> Fs<D> {
     /// Giving a commit up deletes the items `doomed` of the pool's tree. A
     /// change that runs out of places fails the pool: `NoSpace`, with nothing
     /// changed, where the nodes that stay written have none.
-    pub(crate) fn room_to_drop(&mut self, mut doomed: Vec<(Vec<u8>, Vec<u8>)>) -> Result<(), Error> {
+    /// `items` is how many runs it frees, each perhaps with an item of the moved
+    /// table.
+    pub(crate) fn room_to_drop(&mut self, mut doomed: Vec<(Vec<u8>, Vec<u8>)>, items: u64) -> Result<(), Error> {
+        let moved = if self.st.moved.entries == 0 { 0 } else { items.min(self.moved_leaves()?) + self.st.moved.nodes() };
         // Where there is room for the whole tree, nothing has to be read.
-        let all = self.pool.nodes(&mut self.st)?;
+        let all = self.pool.nodes(&mut self.st)? + self.st.moved.nodes();
         if self.st.space.slots(NODE_BLOCKS, all) {
             return Ok(());
         }
         doomed.sort();
         // One node on the way out, and its neighbour, beside what stays.
-        let nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1;
+        let nodes = self.pool.kept(&mut self.st, &doomed)? + self.pool.height() + 1 + moved;
         if self.st.space.slots(NODE_BLOCKS, nodes) { Ok(()) } else { Err(Error::NoSpace) }
+    }
+
+    /// The leaves of the pool's tree that have the moved table.
+    pub(crate) fn moved_leaves(&mut self) -> Result<u64, Error> {
+        self.pool.leaves(&mut self.st, &[table::MOVED], &[table::MOVED + 1])
+    }
+
+    /// Those that have the free runs and the waiting ones.
+    pub(crate) fn space_leaves(&mut self) -> Result<u64, Error> {
+        self.pool.leaves(&mut self.st, &[table::FREE], &[table::WAITING + 1])
+    }
+
+    /// Whether there are places for what the next checkpoint writes, and for
+    /// `more` nodes of the pool's tree beside that.
+    pub(crate) fn room_for_checkpoint(&mut self, more: u64) -> Result<bool, Error> {
+        let pool_runs = self.pool_runs()? + more;
+        Ok(self.enough(&Needs { blocks: 0, long: 0, biggest: NODE_BLOCKS, short_blocks: 0, pool_runs, kept_back: 0 }, 0))
     }
 
     /// The node places a checkpoint may need for the pool's own tree. With no

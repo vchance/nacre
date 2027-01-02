@@ -208,6 +208,119 @@ impl Tree {
         find(&self.root, st, self.kind, key)
     }
 
+    /// The last item whose key is not above `key`, if it is not below `low`.
+    #[allow(clippy::type_complexity)]
+    pub fn last_up_to<D: BlockDevice>(&self, st: &mut Store<D>, key: &[u8], low: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
+        fn find<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, key: &[u8], low: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>, Error> {
+            let held: Arc<Node>;
+            let node: &Node = match link {
+                Link::Mem(node) => node,
+                Link::Disk(pointer) => {
+                    held = st.load(pointer, kind)?;
+                    &held
+                }
+            };
+            match &node.body {
+                Body::Leaf(items) => {
+                    let after = items.partition_point(|i| i.0.as_slice() <= key);
+                    Ok(after.checked_sub(1).map(|i| items[i].clone()).filter(|i| i.0.as_slice() >= low))
+                }
+                Body::Inner(children) if children.is_empty() => Ok(None),
+                Body::Inner(children) => {
+                    // The child for the key may hold none that is not above it:
+                    // a leaf may be empty.
+                    for (first, child) in children[..=child_index(children, key)].iter().rev() {
+                        let found = find(child, st, kind, key, low)?;
+                        if found.is_some() || first.as_slice() <= low {
+                            return Ok(found);
+                        }
+                    }
+                    Ok(None)
+                }
+            }
+        }
+        find(&self.root, st, self.kind, key, low)
+    }
+
+    /// Copies up to `most` nodes that lie at `places`, and those above them, to
+    /// new places, as a change of them would. Whether any was there.
+    pub fn move_off<D: BlockDevice>(&mut self, st: &mut Store<D>, places: &core::ops::Range<u64>, most: u64) -> Result<bool, Error> {
+        fn any<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, places: &core::ops::Range<u64>) -> Result<bool, Error> {
+            let under = |st: &mut Store<D>, node: &Node| {
+                let Body::Inner(children) = &node.body else { return Ok(false) };
+                for (_, child) in children {
+                    if any(child, st, kind, places)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
+            match link {
+                Link::Mem(node) => under(st, node),
+                Link::Disk(pointer) if places.contains(&pointer.address) => Ok(true),
+                Link::Disk(pointer) if pointer.level == 0 => Ok(false),
+                Link::Disk(pointer) => {
+                    let node = st.load(pointer, kind)?;
+                    under(st, &node)
+                }
+            }
+        }
+        fn off<D: BlockDevice>(
+            link: &mut Link,
+            st: &mut Store<D>,
+            kind: u8,
+            freed: &mut Vec<Pointer>,
+            places: &core::ops::Range<u64>,
+            left: &mut u64,
+        ) -> Result<(), Error> {
+            if *left == 0 || !any(link, st, kind, places)? {
+                return Ok(());
+            }
+            if matches!(link, Link::Disk(_)) {
+                *left -= 1;
+            }
+            let node = Tree::thaw(link, st, kind, freed)?;
+            if let Body::Inner(children) = &mut node.body {
+                for (_, child) in children {
+                    off(child, st, kind, freed, places, left)?;
+                }
+            }
+            Ok(())
+        }
+        let mut left = most;
+        off(&mut self.root, st, self.kind, &mut self.freed, places, &mut left)?;
+        Ok(left != most)
+    }
+
+    /// How many leaves may hold a key of `[low, high)`. Reads interior nodes
+    /// only.
+    pub fn leaves<D: BlockDevice>(&self, st: &mut Store<D>, low: &[u8], high: &[u8]) -> Result<u64, Error> {
+        fn count<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, low: &[u8], high: &[u8]) -> Result<u64, Error> {
+            let held: Arc<Node>;
+            let node: &Node = match link {
+                Link::Mem(node) => node,
+                Link::Disk(pointer) if pointer.level == 0 => return Ok(1),
+                Link::Disk(pointer) => {
+                    held = st.load(pointer, kind)?;
+                    &held
+                }
+            };
+            let Body::Inner(children) = &node.body else { return Ok(1) };
+            let mut total = 0;
+            if !children.is_empty() {
+                let start = child_index(children, low);
+                for (i, (first, child)) in children.iter().enumerate().skip(start) {
+                    if i > start && first.as_slice() >= high {
+                        break;
+                    }
+                    total += count(child, st, kind, low, high)?;
+                }
+            }
+            Ok(total)
+        }
+        count(&self.root, st, self.kind, low, high)
+    }
+
     /// Calls `visit` with every item whose key is in `[low, high)`, in order,
     /// until it answers false. No `high` means to the end.
     pub fn scan<D: BlockDevice>(
@@ -922,7 +1035,7 @@ mod tests {
 
     fn store(blocks: u64) -> Store<MemDevice> {
         let geo = Geometry::new(blocks).unwrap();
-        let mut st = Store::new(alloc::vec![crate::store::one_part(MemDevice::new(blocks), geo)]);
+        let mut st = crate::store::store_of(alloc::vec![crate::store::one_part(MemDevice::new(blocks), geo)]);
         st.space.release(geo.first, geo.data_blocks()).unwrap();
         st
     }
