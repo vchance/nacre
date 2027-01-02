@@ -748,6 +748,63 @@ fn a_move_without_room_waits_for_it() {
     assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty());
 }
 
+/// While a part leaves, programs write over single chunks of a large file, each
+/// in another leaf, and take files away, which may use the room that the move
+/// waits for. Nobody waits for durability. Neither the move nor a checkpoint
+/// runs out of blocks, however little is free.
+#[test]
+fn chunks_in_many_leaves_and_removals_beside_a_move() {
+    let (mut steps, mut refused) = (0, 0);
+    for spare in if common::short() { vec![60, 200] } else { (20..420).step_by(40).collect() } {
+        let mut fs = fresh(4096);
+        let root = fs.root();
+        let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, "long", 12)).unwrap();
+        for at in (0..2400).step_by(50) {
+            with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(at, 50 * BLOCK))).unwrap();
+        }
+        for n in 0..40 {
+            put(&mut fs, &format!("s{n}"), &pattern(n, 3 * BLOCK)).unwrap();
+        }
+        // As large as what moves to it needs, and `spare` blocks.
+        let id = fs.parts()[0].id;
+        join(&mut fs, MemDevice::new(3400 + spare), 2);
+        match fs.separate(&id) {
+            Ok(()) => {}
+            Err(Error::RoomMissing(_)) => continue,
+            Err(error) => panic!("{spare}: {error:?}"),
+        }
+        let mut next = 0;
+        for n in 0..40 {
+            let context = format!("{spare} to spare, round {n}, {:?}, {:?}", fs.separation(), fs.info());
+            for _ in 0..12 {
+                let at = next % 24 * 100;
+                next += 1;
+                match with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(next, BLOCK))) {
+                    Ok(()) => {}
+                    Err(Error::NoSpace) => refused += 1,
+                    Err(error) => panic!("{context}: a write: {error:?}"),
+                }
+            }
+            match with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))) {
+                Ok(()) | Err(Error::NoSpace) => {}
+                Err(error) => panic!("{context}: a removal: {error:?}"),
+            }
+            let moving = fs.move_some(Slice { blocks: 64, pieces: 8 }).unwrap_or_else(|e| panic!("{context}: the move: {e:?}"));
+            assert!(moving != Moving::NoRoom || !fs.unsaved(), "{context}");
+            common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            steps += 1;
+        }
+        fs.checkpoint().unwrap();
+        let before = all(&mut fs);
+        sound(&mut fs).unwrap();
+        if fs.separation().is_some() && run(&mut fs, Slice::default()).0 == Moving::NoRoom {
+            continue;
+        }
+        assert!(all(&mut fs) == before, "{spare}");
+    }
+    assert!(steps >= 40, "{steps} steps, {refused} refused");
+}
+
 /// Of one chunk a block has decayed in the original and another in the copy. The
 /// good one of each is kept.
 #[test]
