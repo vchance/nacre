@@ -588,7 +588,7 @@ pub fn serve(
 
 /// As [`serve`], for a driver with no DMA space: session `n`'s buffer is mapped
 /// in this program alone, at `at + n * 2 * STRIDE`. The program keeps
-/// `MAX_SESSIONS * 2 * STRIDE` bytes (16 MiB) from `at` for this and maps
+/// `MAX_SESSIONS * 2 * STRIDE` bytes (32 MiB) from `at` for this and maps
 /// nothing else there.
 ///
 /// A client whose capability is for device memory is not told apart from one
@@ -730,10 +730,16 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             }
             // Between two requests: the driver serves one at a time, so none
             // of the dead client's is in flight when this runs.
-            unflushed.release(incoming.message.words[0]);
-            pins.clear(incoming.message.words[0]);
-            if let Some(place) = table.release(incoming.message.words[0]) {
+            let released = incoming.message.words[0];
+            pins.clear(released);
+            if let Some(place) = table.release(released) {
                 close_session(&mut backing, &mut sessions[place]);
+            }
+            // A client with other parts is still there, and may have a failure
+            // to hear of: it would else take for durable what was lost.
+            let client = nacre_blk::client_of(released);
+            if !table.has_client(client) && !pins.has_client(client) {
+                unflushed.release(client);
             }
             finish(answer_slot, answer::OK, [0; 4], None);
             continue;
@@ -914,11 +920,12 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 };
                 let before = backing.doubts();
                 let answered = transfer(&mut gone, &mut left, block, || traced("write", || backing.write(client, absolute, bytes)));
+                let client = nacre_blk::client_of(incoming.badge);
                 if answered.0 == answer::OK {
-                    unflushed.wrote(incoming.badge);
+                    unflushed.wrote(client);
                 }
                 if backing.doubts() != before {
-                    unflushed.write_failed(incoming.badge);
+                    unflushed.write_failed(client);
                 }
                 answered
             }
@@ -936,7 +943,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
             }
             // Another client's failed write or flush may have lost this one's
             // writes: a failure, once, and the device is not asked.
-            Ok(Action::Flush) if !gone && unflushed.take_failure(incoming.badge) => reply_of(Status::Medium(0)),
+            Ok(Action::Flush) if !gone && unflushed.take_failure(nacre_blk::client_of(incoming.badge)) => reply_of(Status::Medium(0)),
             Ok(Action::Flush) => {
                 let mut made = None;
                 let answered = transfer(&mut gone, &mut left, 0, || {
@@ -944,7 +951,7 @@ fn run(mut backing: impl Backing, clients: u64, at: Spot, info: Info, roots: Roo
                 });
                 match made {
                     Some(Outcome::Ok) => unflushed.flushed(),
-                    Some(_) => unflushed.flush_failed(incoming.badge),
+                    Some(_) => unflushed.flush_failed(nacre_blk::client_of(incoming.badge)),
                     None => {}
                 }
                 answered
@@ -1169,13 +1176,14 @@ fn vector(
     let before = backing.doubts();
     let made = backing.many(window, write, &parts[..plan.len]);
     if write {
+        let client = nacre_blk::client_of(session.badge);
         // What was done before the extent that stopped or failed is written.
         if !matches!(made, Batch::Stopped(0) | Batch::Failed(0, _)) {
-            unflushed.wrote(session.badge);
+            unflushed.wrote(client);
         }
         // Whichever extent it was: the one named is only the lowest.
         if backing.doubts() != before {
-            unflushed.write_failed(session.badge);
+            unflushed.write_failed(client);
         }
     }
     let (index, (label, mut words)) = match made {
