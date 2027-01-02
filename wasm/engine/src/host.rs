@@ -117,6 +117,9 @@ pub struct Loaded {
 /// The bytes are not copied: the engine runs from them where they are (`Component::deserialize_raw`). They must stay mapped, and must
 /// not be written by anyone, for as long as the component or anything made from it lives: hence `'static`, and the runner's mapping is of
 /// a capability that has no right to write (and the shell that made the object has given up its own, `seal_component` in the shell).
+///
+/// The engine keeps the code by its address, so the same bytes cannot be loaded again while a [`Loaded`] made from them lives: a
+/// second load then ends the program (`assertion failed: prev.is_none()`).
 pub unsafe fn load(engine: &Engine, bytes: &'static [u8], cli: Option<&Arc<Cli>>, extra: &dyn Fn(&mut Linker<()>) -> Result<()>) -> Result<Loaded> {
     // SAFETY: the caller's.
     unsafe { load_with(engine, bytes, cli, None, extra) }

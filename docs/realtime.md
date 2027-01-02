@@ -274,45 +274,47 @@ The table above is read from the code. This one is counted by it: in the host te
 threads' records, the derivation tree, the lists and queues, the objects and the locks count what is looked at
 (`core/src/tally.rs`; in a kernel the counting functions are empty), and `core/src/tests/holds.rs` makes a bad state for each
 row, takes one hold, and fails above the number here. Worse states that are known are named under the table. D and T are the sizes of the tables of domains and threads (16 and
-64), S the slots of a capability table (64). The tests run with 16 domains and with 64 (`--features domains-64`), and
-the formulas fit both. A hold that has D or T in its row grows with the tables: docs/plan-more-programs.md takes them
+64), S the slots of a capability table (64), L the 16 domains that a step of a `DESTROY` looks at, or D if that is less.
+The tests run with 16 domains, with 64 (`--features domains-64`), and under Miri with 8 and 16 threads, and the formulas
+fit all three. A hold that has D or T in its row grows with the tables: docs/plan-more-programs.md takes them
 out one by one, before the tables grow. These are counts of steps, not times.
 
 | Hold | Counted | At most | Now |
 |---|---|---|---|
-| The smallest: any call that is not plain IPC | locks taken after the world lock | D + 6 | 20 |
+| The smallest: any call that is not plain IPC | locks taken after the world lock | D + 4 | 20 |
 | | turns over threads (what is pending of faults, four times) | 4T + 6 | 260 |
 | | turns over domains (before the mark of those that owe a shootdown: D, 16) | 0 | 0 |
 | Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 2 |
 | Destroying an object that every table is full of capabilities to | places read | 68, whatever D | 65 |
-| `DELETE` of a capability, whatever is derived from it | links | 2 × 128 + 24 | 257 |
+| `DELETE` of a capability, whatever is derived from it | links | 2 × 128 + 24 | 260 |
 | `REVOKE`, a hold that only closes what is to go (docs/revocation.md section 9), 6 cores | links, and marks made | 160c + 336 for c cores, whatever D | 1 202 |
 | `REVOKE`, a hold that takes, C in one branch | links | C + 160c + 520 (C + 200 before it closed anything) | 1 104 for 960 |
-| The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
-| The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
-| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112; before the mark: 4D + 16, 80) | turns over domains | 2D + 16 | 48 |
-| | objects looked up (before: 34D, 516) | 304, whatever D | 275 |
-| The same where nothing runs on the budget (before: 5D, 80; before the mark: 2D + 16, 48) | turns over domains | 16, whatever D | 16 |
-| | objects looked up (before: 34D, 550) | 304, whatever D | 284 |
+| The end of a domain that paid for a context others hold | places | D x S + 6S + 8 | 1 415 |
+| The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 7S + 8 | 1 288 |
+| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112; before the mark: 4D + 16, 80) | turns over domains | 2D + L | 48 |
+| | objects looked up (before: 34D, 516) | 17(L + 1), 289 | 275 |
+| The same where nothing runs on the budget (before: 5D, 80; before the mark: 2D + 16, 48) | turns over domains | L, 16 | 16 |
+| | objects looked up (before: 34D, 550) | 17(L + 1) + 9, 298 | 284 |
 | A step of a `DESTROY` that finishes a larger one, whose caller ended, 16 budgets in all | turns over threads | 14T + 24, however many budgets | 913 |
 | | turns over domains (before the mark, one more for each budget that goes: 18D + 1, 289) | D + 1 | 17 |
 | | objects looked up | 740, whatever D | 729 |
 | Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |
 | | turns over threads | (D - 2) x S x T + 24T | 57 928 |
-| The end of a domain with every thread, all waiting | threads | 3T x T + 40T | 14 644 |
-| The same, all runnable | threads | 3T x T + 40T | 14 139 |
-| | run queue entries | T x T / 2 + 2T | 2 016 |
+| The end of a domain with every thread, all waiting | threads | 3T x T + 33T | 14 388 |
+| The same, all runnable | threads | 3T x T + 27T | 14 011 |
+| | run queue entries | T(T - 1) / 2 | 2 016 |
 | Destroying a notification or an endpoint every thread waits at | threads woken | T - 1 | 63 |
-| | run queue entries | T x T / 2 | 1 953, 1 957 |
+| | run queue entries | (T - 1)(T - 2) / 2 + 8 | 1 955, 1 959 |
+| New numbers for a context (`CONTEXT_SET`; before, every domain's places: 4D, 64) | links, the records of waiting numbers looked at to forget the old one | 4, whatever D | 4 |
 | A new ceiling for a domain with every thread, each on a context and runnable, no loans | threads | 10T + 8 | 641 |
-| | run queue entries | 3T x T | 11 781 |
-| A message that moves four notifications away, nobody waiting on them | threads | 4T + 32 | 264 |
+| | run queue entries | 3(T - 1)(T - 1) | 11 781 |
+| A message that moves four notifications away, nobody waiting on them | threads | 4T + 8 | 264 |
 | The same, every other thread of the domain waiting on one of them (before 2027-01-02 they were not looked at) | threads | 27T | 1 710 |
-| A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 24 | 78 |
-| A signal for W waiters behind I others (no world lock) | threads | 2I(W + 1) + 12W | 2 278 |
+| A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 14 | 78 |
+| A signal for W waiters behind I others (no world lock) | threads | 2IW + 9W + 6 | 2 278 |
 | Every thread due back from its period at once, interrupts off | threads | 4T | 253 |
-| | run queue entries | T x T | 3 906 |
+| | run queue entries | (T - 1)(T - 2) | 3 906 |
 | Into a full run queue, or timer queue | entries | 2T | 125, 127 |
 
 **Known and not in the table:**

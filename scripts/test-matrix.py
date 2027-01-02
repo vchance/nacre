@@ -6239,7 +6239,9 @@ def run_usb(machine, name, log, timeout):
             net = [d for d in first if d[3] == "0525:a4a2"]
             if not net or left != (net[0][0], net[0][1]):
                 problems.append(f"the adapter pulled was {net}, the list lost {left}")
-            if not any(d[5] == "not served, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
+            # A boot mouse is something that is served, on a named port: this
+            # kernel names none, so it is listed as the keyboard is.
+            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
                        for d in every[4:]):
                 problems.append("the mouse plugged in is not listed")
             settled = until(idle, 3)
@@ -7239,6 +7241,10 @@ def run_driver_giveup(machine, name, log, timeout):
         "nvme: shutdown-only start: flushed, and the drive reports shutdown complete; of writes before this start it knows nothing",
         "all programs done, kernel still running",
     ) if line not in text]
+    # This boot expects a `WRONG` of the client, and not the one about its stack.
+    deep = re.search(r"^files: WRONG, .* of the client's stack used.*$", text, re.MULTILINE)
+    if deep:
+        problems.append(f"saw '{deep.group(0)}'")
     served = len(re.findall(r"^nvme: serving$", text, re.MULTILINE))
     if served != 6:
         problems.append(f"the driver served {served} times, wanted 6")
@@ -21334,7 +21340,11 @@ def run_full_volumes_run(machine, name, log, timeout):
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
 SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
-SAVE_USBROOT_PLACES = 28  # 29 before a reader's endpoint of its own took a place
+# 29, then 28 with a reader's endpoint of its own, then 27 with the capability the
+# supervisor asks the console with (`SUPERVISOR_ASK`). It is the fewest free at any
+# moment of the run: `rt::slots` counts it at every slot taken. It stays there
+# however often the sticks change, and the table has 64.
+SAVE_USBROOT_PLACES = 27
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
