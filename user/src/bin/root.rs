@@ -1663,13 +1663,13 @@ fn start_usb(
     } else {
         false
     };
-    // What types at the shell is given only where a keyboard is named.
-    if usb::keyboard_named(boot) {
-        gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
-        count += 1;
-    }
-    // And what moves the pointer only where a mouse is.
-    if let Some(pointer) = pointer.filter(|_| usb::mouse_named(boot)) {
+    // What types at the shell. The supervisor passes it on to the driver of a
+    // keyboard it may use: one on the named port, or by the rule for the
+    // others (`nacre_usb::ask`), which it also asks the console through.
+    gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
+    count += 1;
+    // And what moves the pointer, in a kernel with a mouse's driver.
+    if let Some(pointer) = pointer {
         gives[count] = give(pointer, wire::SUPERVISOR_MOUSE, SEND, 0);
         count += 1;
     }
@@ -1760,8 +1760,8 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         wire::SUPERVISOR_FUNCTION,
         wire::SUPERVISOR_BAR,
         ((argument & !(wire::SUPERVISOR_NETWORK | wire::SUPERVISOR_LISTS)) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
-        usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
-        (usb::mouse_named(boot) && !boot.image("usbmouse").is_empty()).then_some(wire::SUPERVISOR_MOUSE),
+        Some(wire::SUPERVISOR_KEYS),
+        (!boot.image("usbmouse").is_empty()).then_some(wire::SUPERVISOR_MOUSE),
         true,
         argument & wire::SUPERVISOR_NETWORK != 0,
     )
@@ -3213,12 +3213,8 @@ fn main(argument: usize) {
             LIST_ENDPOINT.store(true, Relaxed);
         }
         // Looked at before anything is made that could take the empty slot.
-        if usb::keyboard_named(&boot) {
-            user::slots::reserve(wire::SUPERVISOR_KEYS);
-        } else if delete(wire::SUPERVISOR_KEYS).is_ok() {
-            println!("root: WRONG, usb: what types was given with no keyboard named");
-        }
-        if usb::mouse_named(&boot) && !boot.image("usbmouse").is_empty() {
+        user::slots::reserve(wire::SUPERVISOR_KEYS);
+        if !boot.image("usbmouse").is_empty() {
             user::slots::reserve(wire::SUPERVISOR_MOUSE);
         }
         STACK.store(DEEP_STACK_PAGES, Relaxed);

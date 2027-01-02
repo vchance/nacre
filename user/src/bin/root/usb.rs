@@ -232,18 +232,6 @@ pub fn there(control: u64) -> bool {
         .any(|f| f.class == CLASS && f.reason == 0 && confined(f.quality & (CONFINED | WEAKER | TRUSTED)))
 }
 
-/// Whether the boot options name a mouse's port.
-#[cfg(not(feature = "usb-report"))]
-pub fn mouse_named(boot: &Boot) -> bool {
-    matches!(nacre_usb::options::parse(boot.image("options")).mouse, Ok(Some(_)))
-}
-
-/// Whether the boot options name a keyboard's port.
-#[cfg(not(feature = "usb-report"))]
-pub fn keyboard_named(boot: &Boot) -> bool {
-    matches!(nacre_usb::options::parse(boot.image("options")).keyboard, Ok(Some(_)))
-}
-
 /// Claims a controller and supervises it, with no console to type into;
 /// returns when USB is given up.
 #[cfg(not(feature = "usb-report"))]
