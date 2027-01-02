@@ -442,8 +442,9 @@ pub mod usb {
     /// In the supervisor's argument: that link is there.
     pub const SUPERVISOR_NETWORK: u64 = 1 << 62;
     /// The console's capability for the pointer, where a mouse's port is
-    /// named. Above the boot images' slots.
-    pub const SUPERVISOR_MOUSE: u64 = 31;
+    /// named. Above the boot images' slots and the budget's.
+    pub const SUPERVISOR_MOUSE: u64 = 32;
+    const _: () = assert!(SUPERVISOR_MOUSE != abi::BUDGET_SLOT as u64 && SUPERVISOR_MOUSE != abi::PRINT_SLOT as u64);
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
