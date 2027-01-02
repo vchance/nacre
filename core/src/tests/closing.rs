@@ -2,7 +2,7 @@
 //! 9) on the tree alone: that it leaves nothing open behind it whatever the
 //! holders do between its holds, and that it ends.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::vec::Vec;
 
 use proptest::prelude::*;
@@ -23,6 +23,9 @@ struct Bed<const N: usize, const W: usize> {
     parent: BTreeMap<u64, Option<u64>>,
     children: BTreeMap<u64, Vec<u64>>,
     last: u64,
+    /// Those being deleted, which some of their children have left: of no use
+    /// any more, as `cap::Table::get` says.
+    deleting: BTreeSet<u64>,
     /// Per thread: the id of its `REVOKE`'s root, and where the walk is.
     revoking: [Option<(u64, Option<u64>)>; REVOKERS],
     /// Marks and links a hold.
@@ -45,6 +48,7 @@ impl<const N: usize, const W: usize> Bed<N, W> {
             parent: BTreeMap::new(),
             children: BTreeMap::new(),
             last: 0,
+            deleting: BTreeSet::new(),
             revoking: [None; REVOKERS],
             steps,
         }
@@ -66,10 +70,15 @@ impl<const N: usize, const W: usize> Bed<N, W> {
         self.tree.is_closed(self.node(id))
     }
 
+    /// Whether a call can name it.
+    fn usable(&self, id: u64) -> bool {
+        self.parent.contains_key(&id) && !self.deleting.contains(&id)
+    }
+
     /// A new one from `parent`, as a call does: not if that is closed.
     fn derive(&mut self, parent: Option<u64>) -> Option<u64> {
         let to = self.free()?;
-        if parent.is_some_and(|p| self.is_closed(p)) {
+        if parent.is_some_and(|p| self.is_closed(p) || !self.usable(p)) {
             return None;
         }
         self.last += 1;
@@ -100,7 +109,9 @@ impl<const N: usize, const W: usize> Bed<N, W> {
         }
     }
 
+    /// A hold of its deletion: some of its children go to its parent.
     fn shed(&mut self, id: u64, most: usize) {
+        self.deleting.insert(id);
         let place = self.place(id).expect("it is there");
         let (moved, more) = self.tree.shed_children(place, most);
         let parent = self.parent[&id];
@@ -133,7 +144,7 @@ impl<const N: usize, const W: usize> Bed<N, W> {
     /// it unmaps: more of the first pass, then one leaf taken.
     fn hold(&mut self, t: usize) -> Hold {
         let (root, cursor) = self.revoking[t].expect("it revokes");
-        if self.place(root).is_none() {
+        if !self.usable(root) {
             self.stop(t);
             return Hold::Gone;
         }
@@ -243,6 +254,7 @@ fn run(ops: Vec<Op>, revokers: usize, steps: (usize, usize)) {
             Op::Move(k) => {
                 if let (Some(id), Some(to)) = (bed.pick(k), bed.free())
                     && !bed.is_closed(id)
+                    && bed.usable(id)
                 {
                     let from = bed.place(id).expect("it is there");
                     bed.tree.relocate(from, to);
@@ -263,6 +275,7 @@ fn run(ops: Vec<Op>, revokers: usize, steps: (usize, usize)) {
                 let free = bed.revoking.iter().filter(|r| r.is_some()).count() < revokers;
                 if let Some(id) = bed.pick(k)
                     && free
+                    && bed.usable(id)
                     && bed.revoking[t].is_none()
                 {
                     bed.begin(t, id);
@@ -283,7 +296,9 @@ fn run(ops: Vec<Op>, revokers: usize, steps: (usize, usize)) {
         // another, whose second pass finds it.
         if revokers == 1 {
             for t in 0..REVOKERS {
-                assert!(bed.tree.closed_behind(t), "the first pass of {t} left something open");
+                // One whose root went stops at its next hold.
+                let goes_on = bed.revoking[t].is_some_and(|(root, _)| bed.usable(root));
+                assert!(!goes_on || bed.tree.closed_behind(t), "the first pass of {t} left something open");
             }
         }
     }

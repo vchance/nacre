@@ -18,7 +18,6 @@
 #![forbid(unsafe_code)]
 
 use super::{NIL, Tree, get, set, some};
-use crate::scheduler::MAX_THREADS;
 use crate::tally;
 use core::sync::atomic::Ordering::Relaxed;
 
