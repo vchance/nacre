@@ -2478,6 +2478,7 @@ impl Jobs {
             files: self.files.then_some(FILES),
             off: self.off.files_off(),
             stick: self.stick.then_some(STICK),
+            list: self.stick.then_some(user::stick::wiring::SHELL_LIST),
             argument: self.argument,
         }
     }
@@ -3737,7 +3738,7 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     for slot in [CONSOLE, abi::boot::INFO_SLOT as u64] {
         user::slots::reserve(slot);
     }
-    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
+    for (with, slot) in [(WITH_FILES, FILES), (WITH_OFF, OFF_ASK), (WITH_OFF, OFF_ANSWER), (WITH_NETWORK, NETWORK), (WITH_STICK, STICK), (WITH_STICK, user::stick::wiring::SHELL_LIST), #[cfg(feature = "stick-save")] (WITH_STICK, user::stick::wiring::SHELL_SAVE), (WITH_ENTROPY, ENTROPY), (WITH_CLOCK, CLOCK), (user::link::shell::WITH_DESK, user::link::shell::DESK), (user::link::shell::WITH_TERM, user::link::shell::TERM)] {
         if argument & with != 0 {
             user::slots::reserve(slot);
         }

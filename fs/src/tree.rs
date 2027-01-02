@@ -243,7 +243,8 @@ impl Tree {
     }
 
     /// Copies up to `most` nodes that lie at `places`, and those above them, to
-    /// new places, as a change of them would. Whether any was there.
+    /// new places, as a change of them would. Whether any was there. An error
+    /// means that nothing was changed.
     pub fn move_off<D: BlockDevice>(&mut self, st: &mut Store<D>, places: &core::ops::Range<u64>, most: u64) -> Result<bool, Error> {
         fn any<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, places: &core::ops::Range<u64>) -> Result<bool, Error> {
             let under = |st: &mut Store<D>, node: &Node| {
@@ -276,10 +277,9 @@ impl Tree {
             if *left == 0 || !any(link, st, kind, places)? {
                 return Ok(());
             }
-            if matches!(link, Link::Disk(_)) {
-                *left -= 1;
-            }
+            let one = u64::from(matches!(link, Link::Disk(_)));
             let node = Tree::thaw(link, st, kind, freed)?;
+            *left -= one;
             if let Body::Inner(children) = &mut node.body {
                 for (_, child) in children {
                     off(child, st, kind, freed, places, left)?;
@@ -287,9 +287,36 @@ impl Tree {
             }
             Ok(())
         }
+        // Reads what `off` copies, in its order.
+        fn read<D: BlockDevice>(link: &Link, st: &mut Store<D>, kind: u8, places: &core::ops::Range<u64>, left: &mut u64) -> Result<(), Error> {
+            if *left == 0 || !any(link, st, kind, places)? {
+                return Ok(());
+            }
+            let held: Arc<Node>;
+            let node: &Node = match link {
+                Link::Mem(node) => node,
+                Link::Disk(pointer) => {
+                    held = st.load(pointer, kind)?;
+                    *left -= 1;
+                    &held
+                }
+            };
+            if let Body::Inner(children) = &node.body {
+                for (_, child) in children {
+                    read(child, st, kind, places, left)?;
+                }
+            }
+            Ok(())
+        }
         let mut left = most;
-        off(&mut self.root, st, self.kind, &mut self.freed, places, &mut left)?;
-        Ok(left != most)
+        read(&self.root, st, self.kind, places, &mut left)?;
+        left = most;
+        match off(&mut self.root, st, self.kind, &mut self.freed, places, &mut left) {
+            // One that read a moment ago does not now, and the cache has let it
+            // go. What was copied until then is a change like any other.
+            Err(_) if left != most => Ok(true),
+            done => done.map(|()| left != most),
+        }
     }
 
     /// How many leaves may hold a key of `[low, high)`. Reads interior nodes

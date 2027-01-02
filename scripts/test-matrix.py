@@ -5533,8 +5533,9 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
 # 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
 # FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
-USBROOT_PLACES = 37
+FULL_USB_PLACES = 25  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`, and (was 26) the shell's capability to the list endpoint, held until the shell starts
+# 36 since the list endpoint of the shell's question (`usb_supervisor`, `SUPERVISOR_LIST`) holds a place of its own (was 37).
+USBROOT_PLACES = 36
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
 USBREAD_PLACES = 29
@@ -9368,7 +9369,7 @@ def run_pearl_eject(machine, name, log, timeout):
             time.sleep(8)
             if len(lines_found(served, whole())) != 1:
                 raise OSError("the stick was served again before it was pulled")
-            answered("volumes", [], absent=("Pearl, USB stick",))
+            answered("volumes", ["USB port 1: turned off until it was empty"], absent=("Pearl, USB stick",))
             answered(f"files {volume}", ["no volume"])
             # Pulled: the port was already off, so the pull is not waited for by a line; the port must be empty for a few seconds.
             monitor.command("device_del pearl")
@@ -9377,6 +9378,16 @@ def run_pearl_eject(machine, name, log, timeout):
             plug("one", 2)
             volume = volume_of()
             said = volume.rstrip(":")
+            # A second stick plugged in while this one is served waits, and `volumes` says so, with what to do (it does not read it).
+            said_second = monitor.command("device_add usb-storage,id=second,drive=two,bus=usb.0,port=3,removable=on")
+            if "Error" in said_second:
+                raise OSError(f"the second stick was not plugged: {said_second!r}")
+            until(r"root: usb: port [\d.]+: a second stick; it waits until the first is taken out$")
+            time.sleep(2)
+            answered("volumes", [f"take {said} out (eject it first)", "USB port 3: a stick (", ") waits: one stick at a time"])
+            monitor.command("device_del second")
+            time.sleep(2)
+            answered("volumes", [], absent=("waits:",))
             answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
             monitor.command("device_del pearl")
             time.sleep(4)
@@ -20746,8 +20757,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
-SAVE_USBROOT_PLACES = 29
+SAVE_PLACES = 24  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was, and (was 25) the list capability held until the shell starts
+SAVE_USBROOT_PLACES = 28  # 29 before the list endpoint took a place
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"

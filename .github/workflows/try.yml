@@ -87,6 +87,8 @@ jobs:
             # The corpus folder of the target that `run` names must be there.
             for i in "${!words[@]}"; do
               if [ "${words[$i]}" = run ] && [ -n "${words[$((i+1))]:-}" ]; then mkdir -p "fuzz/corpus/${words[$((i+1))]}"; fi
+              # These run on the fake machine, which leaks on purpose, as the nightly says: a run that finds nothing is green.
+              case "${words[$i]}" in elf|loader|syscall) export ASAN_OPTIONS=detect_leaks=0 ;; esac
             done
             PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly "${words[@]}" 2>&1 | tee fuzz.log
           elif [ "$WITH_MIRI" = true ]; then

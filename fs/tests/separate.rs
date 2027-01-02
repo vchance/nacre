@@ -276,7 +276,7 @@ fn programs_go_on_and_cannot_take_the_room() {
                 Err(e) => panic!("{n}: {e:?}"),
             }
         }
-        match fs.move_some(Slice { blocks: 2, pieces: 2 }).unwrap() {
+        match fs.move_some(Slice { blocks: 1, pieces: 1 }).unwrap() {
             Moving::More => {}
             Moving::Done => break,
             other => panic!("{n}: {other:?}, {:?}", fs.separation()),
@@ -458,6 +458,39 @@ fn changes_between_steps(rounds: u64, leaves: u64, files: u64, pieces: u64) {
             assert!(get(&mut fs, &format!("f{file}")).unwrap() == want, "{}", context(steps));
         }
         assert!(fs.scrub().unwrap().errors.is_empty(), "{}", context(steps));
+    }
+}
+
+/// A program that writes between any two steps does not hold a move up: with a
+/// change unwritten before every step, it ends.
+#[test]
+fn a_write_before_every_step_does_not_keep_a_move_from_its_end() {
+    for slice in [Slice::default(), Slice { blocks: 8, pieces: 2 }] {
+        let mut fs = two();
+        let (root, id) = (fs.root(), fs.parts()[0].id);
+        with(&mut fs, Durability::Durable, |fs, t| fs.create_file_flagged(t, &root, "now", 12, FileFlags::NO_HISTORY)).unwrap();
+        fs.separate(&id).unwrap();
+        let mut steps = 0u32;
+        loop {
+            with(&mut fs, Durability::Atomic, |fs, t| {
+                let file = fs.lookup(Some(t), &root, "now")?;
+                fs.write(t, &file, 0, &steps.to_le_bytes())
+            })
+            .unwrap();
+            assert!(fs.unsaved());
+            match fs.move_some(slice).unwrap() {
+                Moving::More => {}
+                Moving::Done => break,
+                other => panic!("step {steps}: {other:?}, {:?}", fs.separation()),
+            }
+            common::adds_up(&mut fs).unwrap_or_else(|e| panic!("step {steps}: {e}"));
+            steps += 1;
+            assert!(steps < 3000, "it does not end: {:?}", fs.separation());
+        }
+        assert!(get(&mut fs, "now").unwrap() == steps.to_le_bytes());
+        fs.checkpoint().unwrap();
+        sound(&mut fs).unwrap();
+        assert!(fs.scrub().unwrap().errors.is_empty());
     }
 }
 
