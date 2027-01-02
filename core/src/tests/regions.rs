@@ -559,6 +559,13 @@ fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
     c.rig.check();
     c.rig.ok(q, call::DELETE, [held, 0, 0, 0]);
     c.rig.check();
+    // It is closed all the same: nothing is sent, and who waits is told.
+    let sent = [copy, 0, crate::scheduler::NONE, NEVER];
+    assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
+    let reply = c.rig.ok(q, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    let receive = [copy | reply << 16, 0, crate::scheduler::NONE, NEVER];
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), Outcome::Blocked);
+    c.rig.check();
     for _ in 0..8 {
         if c.rig.step(c.p) != Outcome::Blocked {
             break;
@@ -567,8 +574,8 @@ fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
     }
     c.rig.paused = false;
     assert!(!c.rig.exists(object));
-    let sent = c.rig.call(q, call::SEND, [copy, 0, crate::scheduler::NONE, 0]);
-    assert_eq!(sent, super::harness::failed(status::GONE));
+    assert_eq!(c.rig.woken(q), Some([status::GONE, 0, 0]));
+    assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
     c.rig.check();
     for region in regions {
         c.delete(region);
