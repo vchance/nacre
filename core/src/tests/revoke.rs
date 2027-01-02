@@ -682,20 +682,48 @@ fn reached_memory_stays_mapped_and_is_mapped_no_more() {
     assert!(rig.can_read(x, AT as usize));
 }
 
-/// A `REVOKE` that answers `GONE` leaves what it had closed open.
-#[test]
-fn a_revoke_whose_capability_goes_opens_what_it_closed() {
-    let (mut rig, p) = programs(2);
-    // Another thread of the revoker's domain, on a core of its own.
-    let cap = rig.ok(p[0], call::THREAD_CREATE, [B, abi::NO_SLOT, 0, 0])[1];
-    let object = rig.object_in(p[0], cap).expect("a thread");
+/// Another thread of `p`'s domain, started and queued: its slot, and that of
+/// `p`'s capability to it.
+fn beside(rig: &mut Rig, p: usize) -> (usize, u64) {
+    let cap = rig.ok(p, call::THREAD_CREATE, [B, abi::NO_SLOT, 0, 0])[1];
+    let object = rig.object_in(p, cap).expect("a thread");
     let other = match rig.scheduler.global().objects.get(object) {
         Some(&crate::object::Object::Thread { slot, .. }) => slot,
         _ => panic!("not a thread"),
     };
     let base = crate::space::USER_BASE as u64;
-    rig.ok(p[0], call::THREAD_START, [cap, base + 0x40, base + 0x10_0000, 0]);
+    rig.ok(p, call::THREAD_START, [cap, base + 0x40, base + 0x10_0000, 0]);
     assert!(rig.world.take_run(rig.scheduler.id(other)).is_some(), "queued");
+    (other, cap)
+}
+
+/// A revoker that `THREAD_STOP` ends while a core still holds it: what it had
+/// closed is open at once, before that core lets it go.
+#[test]
+fn a_revoker_that_is_stopped_on_its_core_opens_what_it_closed_at_once() {
+    let (mut rig, p) = programs(2);
+    let (revoker, cap) = beside(&mut rig, p[0]);
+    let id = rig.scheduler.id(revoker);
+    assert!(rig.scheduler.admit(id, 1).is_some(), "a core holds it");
+    let lent = reached(&mut rig, revoker, NOTIFY, p[1]);
+    let derive = [lent, rights::ALL, 0, 0];
+    assert_eq!(rig.call(p[1], call::DERIVE, derive), failed(status::GONE));
+    assert_eq!(rig.call(p[0], call::THREAD_STOP, [cap, 0, 0, 0]), Outcome::Blocked);
+    assert!(rig.scheduler.alive(revoker), "its core has not let it go");
+    rig.ok(p[1], call::DERIVE, derive);
+    assert!(!rig.scheduler.interrupted(id));
+    rig.collect();
+    assert_eq!(rig.woken(p[0]), Some([status::OK, 0, 0]));
+    assert!(!rig.scheduler.alive(revoker));
+    rig.check();
+}
+
+/// A `REVOKE` that answers `GONE` leaves what it had closed open.
+#[test]
+fn a_revoke_whose_capability_goes_opens_what_it_closed() {
+    let (mut rig, p) = programs(2);
+    // Another thread of the revoker's domain, on a core of its own.
+    let (other, _) = beside(&mut rig, p[0]);
 
     let lent = reached(&mut rig, p[0], NOTIFY, p[1]);
     assert_eq!(rig.call(p[1], call::DERIVE, [lent, rights::ALL, 0, 0]), failed(status::GONE));

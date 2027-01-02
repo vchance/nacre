@@ -212,13 +212,6 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           python3 scripts/fuzz-corpus.py fetch ${{ matrix.target }}
-      # Alone, before the corpus can hide that one of them no longer fits.
-      - name: The eight seeds make every system call with success
-        if: matrix.target == 'syscall'
-        run: |
-          set -o pipefail
-          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run syscall fuzz/corpus/syscall/eight_bytes_* -- $LIMITS 2>&1 | tee seeds.log
-          python3 scripts/fuzz-floor.py syscall --seeds seeds.log
       - name: Fuzz
         run: |
           set -o pipefail
@@ -244,6 +237,15 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           retention-days: 3
           if-no-files-found: warn
+      # Alone, as the rest of the corpus can hide that one of them no longer
+      # fits; and last, so that one that does not costs the night neither its
+      # fuzzing nor its corpus.
+      - name: The eight seeds make every system call with success
+        if: ${{ !cancelled() && matrix.target == 'syscall' }}
+        run: |
+          set -o pipefail
+          PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly fuzz run syscall fuzz/corpus/syscall/eight_bytes_* -- $LIMITS 2>&1 | tee seeds.log
+          python3 scripts/fuzz-floor.py syscall --seeds seeds.log
       - name: A crash
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

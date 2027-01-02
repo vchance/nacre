@@ -283,7 +283,8 @@ nothing and is as today.
   mapping and deriving included.
 - **Where the number is given and taken back:** given in the second hold, after the look
   at whether the thread is dying, as a thread can be marked so while it waits for its
-  first. Taken back where a thread is marked as dying (six places today), in `clear_work`
+  first. Taken back where a thread is marked as dying (five places today; one that ends
+  by `THREAD_EXIT` is in no `REVOKE`), in `clear_work`
   (a normal end and `GONE`), and in `retire_thread`.
 - **Wrapping:** 2^48 numbers at one a microsecond last about nine years. With a word of 32
   bits (23 for the number) an old mark could come alive again after 8 million
