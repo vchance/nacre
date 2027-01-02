@@ -955,7 +955,7 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
 /// fit, those up to the newest, or from the one the person is at.
 fn draw_tabs(pen: &mut Pen<'_, '_>, space: &Space, slab: u64, stack: &Stack, chosen: Option<usize>) {
     let (dot, hair) = (pen.dot, pen.hair());
-    let (count, most) = space.panes(slab).fold((0, 0), |(n, most), run| (n + 1, run.number.max(most)));
+    let (count, most) = space.panes(slab).fold((0usize, 0), |(n, most), run| (n + 1, run.number.max(most)));
     let digits = most.checked_ilog10().unwrap_or(0) as usize + 1;
     let wide = ((digits + 1) * font::WIDTH + 2) * dot;
     let fit = (stack.tabs.width / wide).max(1);
