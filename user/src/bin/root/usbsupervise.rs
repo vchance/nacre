@@ -46,6 +46,8 @@ use user::{
     domain_notify, map, println, wait_until, BUDGET, NEVER,
 };
 
+use nacre_stick::list::{self, Listed as StickListed};
+
 use super::disk::{self, Running, Starting};
 use super::saver::{self, Reports};
 use super::kbd::{self, KeyboardPort};
@@ -292,6 +294,56 @@ impl Held<'_> {
     /// Whether a stick on any port may be driven, one at a time.
     fn any_port(&self) -> bool {
         self.reports.as_ref().is_some_and(Reports::any_port)
+    }
+
+    /// Which sticks are there, for the shell's question (`nacre_stick::list`): every stick of `records`, what becomes of it, and the ports that are
+    /// turned off. Nothing is asked of the system for it: it is the list and the state this program already keeps.
+    /// The last of what comes back: there are more than the list holds.
+    fn which(&self, records: &[[u64; 4]], disk: &Disk) -> ([StickListed; list::MOST], usize, bool) {
+        let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
+        let any = self.any_port();
+        let disks = !self.boot.image("usbdisk").is_empty();
+        let running = matches!(disk, Disk::Running(_) | Disk::Starting(_));
+        let mut out = [StickListed::default(); list::MOST];
+        let mut count = 0;
+        let mut more = false;
+        for r in sticks(records) {
+            if count == list::MOST {
+                more = true;
+                break;
+            }
+            let at = r.place();
+            let (state, why) = if !disks {
+                (list::state::REFUSED, list::why::NO_DRIVER)
+            } else if any && at == keyboard {
+                (list::state::REFUSED, list::why::KEYBOARD_PORT)
+            } else if !any && at != u32::from(disk::DISK_PORT) {
+                (list::state::REFUSED, list::why::NOT_NAMED)
+            } else if running && at == self.place {
+                (list::state::SERVED, 0)
+            } else if running {
+                (list::state::WAITS, 0)
+            } else {
+                (list::state::PENDING, 0)
+            };
+            out[count] = StickListed { place: at, speed: r.speed, state, why, vendor: r.vendor, product: r.product };
+            count += 1;
+        }
+        // A port that is off has no device listed: it is said by its place, until a device is listed there again.
+        // Not the keyboard's or the mouse's: no stick is put there.
+        let mouse = self.mouse.as_ref().map_or(0, KeyboardPort::port);
+        let off = (1..=64u32).filter(|port| self.off & 1 << (port - 1) != 0).chain(self.stick_off.iter());
+        for place in off.filter(|&place| place != keyboard && place != mouse) {
+            if !sticks(records).any(|r| r.place() == place) {
+                if count == list::MOST {
+                    more = true;
+                    break;
+                }
+                out[count] = StickListed { place, state: list::state::PORT_OFF, ..StickListed::default() };
+                count += 1;
+            }
+        }
+        (out, count, more)
     }
 
     /// The sticks among `records` that may be driven, and how many.
@@ -694,7 +746,11 @@ impl Held<'_> {
             };
             // The stick's file service has been made safe at the shell's asking: it is ended below, outside the borrow of the reports.
             let mut ejecting = false;
+            let (which, which_count, which_more) = self.which(&listed.lists.printed[..listed.count], disk);
             if let Some(reports) = &mut self.reports {
+                // The shell's question which sticks are there: answered whoever serves, from the list just read.
+                reports.answer_list(&which[..which_count], which_more);
+                deadline = deadline.min(reports.list_wake());
                 let (driver, fat) = match disk {
                     Disk::None => (None, None),
                     Disk::Starting(starting) => (Some(starting.running.domain), None),

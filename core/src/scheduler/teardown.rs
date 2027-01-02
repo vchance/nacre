@@ -24,8 +24,9 @@
 //! from them to their parents (the rest, and those with mappings, are left
 //! being deleted for later steps); a step at a mapping unmaps at most `UNMAP_PAGES` pages of it,
 //! found by the object's ring of records, whatever its size and whether it
-//! is memory or a device's; destroying an object looks at every table's every
-//! slot and every thread, and frees at most 513 frames (a memory object of
+//! is memory or a device's; destroying an object makes `DEAD_BATCH` of the
+//! capabilities to it dead, found by its own list of holders, looks at every
+//! thread, and frees at most 513 frames (a memory object of
 //! more than 512 pages is left being freed, and later steps free it
 //! `UNMAP_PAGES` pages each). An endpoint's fault handlers and pagers are on
 //! rings of its own, and a step closes `HANDLER_BATCH` of them. Finding
@@ -57,6 +58,13 @@ use crate::metrics::Reclaimed;
 use crate::object::Table;
 use allocate::Reclaim;
 use mapping::{Drops, Freeing, MapWork, RegionWork};
+
+/// How many capabilities to an object one hold makes dead, and how many
+/// domains' I/O ports it changes by that. More than there are capabilities in
+/// the calls that get in between two holds. One under loom, so that the models
+/// interleave calls between them.
+pub const DEAD_BATCH: usize = if cfg!(loom) { 1 } else { 64 };
+const PORTS_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the
 /// budget, so that the number stays the budget's while the thread has it.
@@ -479,7 +487,8 @@ impl<H: Host> Locked<'_, '_, H> {
             "teardown left something behind"
         );
         self.destroy_object(root);
-        Step::Done
+        // More capabilities name it than one hold makes dead.
+        if self.g.objects.get(root).is_some() { Step::More } else { Step::Done }
     }
 
     /// The first object `budget` or a budget below it paid for that can go now:
@@ -541,10 +550,28 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Destroys object `id`, whatever refers to it, or, if it is memory that is
-    /// mapped, removes one of its mappings.
+    /// Destroys object `id`, whatever refers to it, or does a hold's worth of
+    /// it: removes one of the mappings of memory, closes some of an endpoint's
+    /// handlers, makes `DEAD_BATCH` of the capabilities to it dead. The object
+    /// is then still there, and the next step comes back to it.
     fn destroy_object(&mut self, id: ObjectId) {
         let s = self.s;
+        if let Some(account) = self.g.objects.get(id).and_then(Object::account) {
+            // It is empty when it comes here, and dying, so it stays so.
+            assert_eq!(
+                account.left, account.total,
+                "a destroyed budget did not get its pages back"
+            );
+            // Its capabilities first: what follows answers every `DESTROY` of
+            // it, which must be true when it does.
+            let dead = self.make_dead(id);
+            if self.g.objects.get(id).is_none() {
+                s.metrics.budget_destroyed();
+            }
+            if !dead || self.g.objects.get(id).is_none() {
+                return;
+            }
+        }
         let kind = match self.g.objects.get(id).expect("an object to destroy") {
             Object::Memory { .. } | Object::DeviceMemory { .. } => {
                 let kind = match self.g.objects.get(id) {
@@ -641,11 +668,6 @@ impl<H: Host> Locked<'_, '_, H> {
             Object::Thread { .. } => Some(Reclaimed::Thread),
             Object::Domain { .. } => Some(Reclaimed::Domain),
             Object::Budget { .. } => {
-                let account = self.g.objects.get(id).and_then(Object::account).expect("a budget");
-                assert_eq!(
-                    account.left, account.total,
-                    "a destroyed budget did not get its pages back"
-                );
                 // Every `DESTROY` of it, and of nothing else, is done.
                 for t in every_thread() {
                     let work = s.thread(t).work;
@@ -670,7 +692,12 @@ impl<H: Host> Locked<'_, '_, H> {
             Object::Range { .. } => None,
             Object::DeviceControl | Object::Service(_) => unreachable!("the kernel's own"),
         };
-        self.make_dead(id);
+        // A holder may have copied its capability, or used it, since the last
+        // step: what is above was done again in this hold, and what it finds
+        // is bounded as it was the first time.
+        if !self.make_dead(id) {
+            return;
+        }
         assert!(
             self.g.objects.get(id).is_none(),
             "a destroyed object is still referred to"
@@ -680,35 +707,69 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
-    /// Makes every capability to `id` dead, and lets go of what it held.
-    fn make_dead(&mut self, id: ObjectId) {
-        for d in every_domain() {
-            let mut ports = false;
-            for slot in 0..cap::SLOTS {
-                // One that is being deleted too: it holds a reference.
-                let Some(capability) = self.tables[d].peek(slot) else {
-                    continue;
-                };
-                if capability.object != id {
-                    continue;
+    /// Makes the capabilities to `id` dead, and lets go of what each held, at
+    /// most `DEAD_BATCH` of them in this hold: along the object's own list, so
+    /// nothing else is read. True if none is left.
+    ///
+    /// Why it gets to the end: a copy needs a free slot. A dead capability
+    /// keeps its slot until its holder deletes it, one a call, and between two
+    /// steps each other core gets one call in: so once the free slots are used
+    /// up, the holders gain at most one a core for the `DEAD_BATCH` they lose.
+    fn make_dead(&mut self, id: ObjectId) -> bool {
+        // The domains whose ports change: each costs a look at its table and a
+        // wait for the other cores, so a hold has few.
+        let mut ports = [None; PORTS_BATCH];
+        let mut count = 0;
+        let mut left = true;
+        for _ in 0..DEAD_BATCH {
+            let list = self.g.objects.holders(id);
+            let Some(place) = list.and_then(|list| self.g.tree.first_holder(list)) else {
+                left = false;
+                break;
+            };
+            let (d, slot) = (place / cap::SLOTS, place % cap::SLOTS);
+            // One that is being deleted too: it holds a reference.
+            let capability = self.tables[d].peek(slot).expect("a holder is in its table");
+            debug_assert_eq!(capability.object, id);
+            if capability.kind == Kind::Ports && !ports[..count].contains(&Some(d)) {
+                if count == PORTS_BATCH {
+                    break;
                 }
-                ports |= capability.kind == Kind::Ports;
-                let dead = Capability {
-                    object: cap::DEAD,
-                    kind: Kind::Dead,
-                    slot: 0,
-                    ..capability
-                };
-                if !self.tables[d].is_deleting(slot) {
-                    self.g.uncount_capability(&capability);
-                }
-                self.tables[d].replace(slot, dead);
-                self.release(id);
+                ports[count] = Some(d);
+                count += 1;
             }
-            if ports {
-                self.note_ports(d, Kind::Ports);
+            let dead = Capability {
+                object: cap::DEAD,
+                kind: Kind::Dead,
+                slot: 0,
+                ..capability
+            };
+            if !self.tables[d].is_deleting(slot) {
+                self.g.uncount_capability(&capability);
             }
+            self.g.leave_holders(place, id);
+            self.tables[d].replace(slot, dead);
+            self.release(id);
         }
+        for d in ports.into_iter().flatten() {
+            self.note_ports(d, Kind::Ports);
+        }
+        // The last of a full batch may have been the last there was.
+        let list = self.g.objects.holders(id);
+        let none = !left || list.is_none_or(|list| self.g.tree.first_holder(list).is_none());
+        #[cfg(any(test, feature = "fake"))]
+        self.check_dead(id, none);
+        none
+    }
+
+    /// Panics unless a sweep of every table, which this once was, agrees on
+    /// whether a capability still names `id`. For tests.
+    #[cfg(any(test, feature = "fake"))]
+    fn check_dead(&self, id: ObjectId, none: bool) {
+        #[cfg(all(test, not(loom)))]
+        let _aside = tally::Aside::new();
+        let named = self.tables.iter().any(|table| table.iter_all().any(|(_, c)| c.object == id));
+        assert_eq!(named, !none, "the list of holders of {id:?} and the tables");
     }
 
     /// Closes endpoint `id` in slot `slot`: whoever waits at it is told it is

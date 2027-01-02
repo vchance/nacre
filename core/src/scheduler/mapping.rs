@@ -966,6 +966,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if counted {
             self.g.uncount_capability(&capability);
         }
+        self.g.leave_holders(place, capability.object);
         self.g.tree.remove(place);
         match capability.kind {
             Kind::Interrupt => self.unbind_through(capability.slot, capability.id),

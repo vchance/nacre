@@ -968,3 +968,83 @@ fn a_holder_of_a_devices_registers_cannot_keep_their_destroy_going() {
     assert_eq!(w.rig.call(x, call::MAP, [held, AT, 0, 0]), failed(status::GONE));
     w.rig.check();
 }
+
+/// An object with more holders than one hold makes dead: between two steps the
+/// holders left copy it, use it, move and delete it, and the `DESTROY` ends
+/// all the same, with every capability to it dead.
+#[test]
+fn holders_act_between_the_steps_that_make_their_capabilities_dead() {
+    for kind in [NOTIFICATION, ENDPOINT, abi::kind::CONTEXT] {
+        let mut w = world();
+        let made = w.create(w.sub, kind);
+        let object = w.rig.object_in(w.p, made).expect("made");
+        let (q, r) = (other(&mut w, &[]), other(&mut w, &[]));
+        for to in [q, r] {
+            while w.rig.scheduler.free_slots(w.rig.domain(to)) != 0 {
+                give(&w.rig, w.p, made, to);
+            }
+        }
+        let held = |w: &World| {
+            let domains = [q, r].map(|p| w.rig.domain(p));
+            let slots = domains.iter().flat_map(|&d| (0..cap::SLOTS as u64).map(move |slot| (d, slot)));
+            let live = slots.filter(|&(d, slot)| w.rig.scheduler.capability_of(d, slot).is_some_and(|c| c.object == object));
+            live.collect::<Vec<_>>()
+        };
+        let before = held(&w).len();
+        assert!(before > crate::scheduler::DEAD_BATCH, "{before} holders");
+        w.rig.paused = true;
+        let (p, sub) = (w.p, w.sub);
+        assert_eq!(w.rig.call(p, call::DESTROY, [sub, 0, 0, 0]), Outcome::Blocked);
+        let left = held(&w);
+        assert!(!left.is_empty() && left.len() <= before - crate::scheduler::DEAD_BATCH);
+        w.rig.check();
+        // Whoever still has one deletes it, and copies another in its place.
+        let (d, slot) = left[0];
+        let who = if d == w.rig.domain(q) { q } else { r };
+        let source = left.iter().find(|&&(e, s)| e == d && s != slot).expect("two").1;
+        w.rig.ok(who, call::DELETE, [slot, 0, 0, 0]);
+        w.rig.ok(who, call::DERIVE, [source, rights::ALL, 0, 0]);
+        w.rig.check();
+        let mut outcome = Outcome::Blocked;
+        for _ in 0..8 {
+            outcome = w.rig.step(p);
+            w.rig.check();
+            if outcome != Outcome::Blocked {
+                break;
+            }
+        }
+        assert_eq!(outcome, Outcome::Reply(OK));
+        assert!(!w.rig.exists(object) && held(&w).is_empty());
+        no_capability_reaches_nothing(&w.rig);
+    }
+}
+
+/// A budget that many name: they are made dead a batch a hold, and the call
+/// that destroys it is answered only when none is left.
+#[test]
+fn a_budget_with_many_holders_goes_in_steps() {
+    let mut w = world();
+    let q = other(&mut w, &[]);
+    while w.rig.scheduler.free_slots(w.rig.domain(q)) != 0 {
+        give(&w.rig, w.p, w.sub, q);
+    }
+    while w.rig.scheduler.free_slots(w.rig.domain(w.p)) != 0 {
+        w.ok(call::DERIVE, [w.sub, rights::ALL, 0, 0]);
+    }
+    w.rig.paused = true;
+    let (p, sub, object) = (w.p, w.sub, w.sub_object);
+    let mut outcome = w.rig.call(p, call::DESTROY, [sub, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(w.rig.exists(object), "answered when it is gone");
+        w.rig.check();
+        outcome = w.rig.step(p);
+        steps += 1;
+        assert!(steps < 10);
+    }
+    assert!(steps > 0, "more than one hold");
+    assert_eq!(outcome, Outcome::Reply(OK));
+    assert!(!w.rig.exists(object));
+    no_capability_reaches_nothing(&w.rig);
+    w.rig.check();
+}
