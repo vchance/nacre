@@ -14874,9 +14874,9 @@ class Web:
     """An HTTP server on the host's loopback that says what `answers` has for a
     path, byte for byte, and closes; `asked` is every request."""
 
-    def __init__(self, answers):
+    def __init__(self, answers, address="127.0.0.1"):
         self.answers, self.asked, self.stop = answers, [], threading.Event()
-        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener = socket.create_server((address, 0))
         self.listener.settimeout(0.2)
         self.port = self.listener.getsockname()[1]
         self.thread = threading.Thread(target=self.serve, daemon=True)
@@ -16562,7 +16562,9 @@ def full_usbnet_machine(case, note, kind="full"):
     if case == "seed":
         at = command.index("-cpu")
         del command[at:at + 2]
-    return dict(machine, command=command, runner=run_full_usbnet, case=case)
+    # It needs a device that a step run as root made on this machine, so it is
+    # run only when named exactly (`daily.yml`, job `usbnet-ncm-linux`).
+    return dict(machine, command=command, runner=run_full_usbnet, case=case, own_job=case == "ncm-linux")
 
 
 class UsbnetBoot:
@@ -16581,7 +16583,7 @@ class UsbnetBoot:
             "-drive", f"if=none,id=stick,format=raw,snapshot=on,file={stick}",
             "-device", "usb-storage,bus=boot.0,drive=stick,removable=on,bootindex=0",
         ] + devices
-        self.at = f"http://10.0.2.2:{web.port}"
+        self.at = f"http://{web.guest}:{web.port}"
         self.types = 0
         # Where what the command started last printed begins.
         self.mark = 0
@@ -17254,8 +17256,30 @@ def usbnet_dma(boot, run):
     return {f"after{n}": "one" for n in (1, 2, 3)}
 
 
+def usbnet_ncm_linux(boot, run):
+    """CDC NCM that is not our own code: Linux's gadget, which
+    `scripts/usb-ncm-gadget.py` attached to this machine, through QEMU's
+    `usb-host`. The other end of the link is this machine."""
+    device = ["-device", "usb-host,id=n1,bus=usb.0,port=3,vendorid=0x1d6b,productid=0x0103"]
+    with run("", USBNET_OPTIONS, KBD + device) as b:
+        b.up()
+        b.until(r"root: usb: port 7 device \d+: high speed, 1d6b:0103 .*CDC-NCM adapter, bound")
+        b.until(r"usbnet: CDC-NCM, MAC 02:aa:bb:cc:dd:ee")
+        b.answered(f"ping {NCM_LINUX_HOST}", ["4 of 4 answered"])
+        b.fetch("one")
+        # Enough for blocks that hold several frames.
+        b.fetch("big")
+        if wrong := lines_found(r"usbnet: (a transfer failed|\d+ blocks or frames dropped).*", b.whole()):
+            raise OSError(f"the adapter was not served cleanly: {wrong[:3]}")
+    return {"one": "one", "big": "big"}
+
+
+# The address `scripts/usb-ncm-gadget.py` gives this machine's end.
+NCM_LINUX_HOST = "192.168.77.1"
+
 USBNET_CASES = {
-    "": usbnet_basic, "card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
+    "ncm-linux": usbnet_ncm_linux,
+    "": usbnet_basic,"card": usbnet_card, "pull": usbnet_pull, "kill": usbnet_kill, "hub": usbnet_hub,
     "ends": usbnet_ends, "reader": usbnet_reader, "lost": usbnet_lost, "macs": usbnet_macs, "off": usbnet_off,
     "said": usbnet_said, "seed": usbnet_seed, "dma": usbnet_dma, "thrice": usbnet_thrice,
 }
@@ -17278,7 +17302,14 @@ def run_full_usbnet(machine, name, log, timeout):
             sent[0] += 1
             yield bodies["slow"][at:at + 1000]
 
-    web = Web({"/one": ok % 5_000 + bodies["one"], "/big": ok % 200_000 + bodies["big"], "/slow": trickle})
+    # The guest's way to this machine: QEMU's user network, or for the adapter
+    # of `usb-ncm-gadget.py` the adapter's own other end.
+    gadget = machine["case"] == "ncm-linux"
+    if gadget and not os.path.exists("/sys/kernel/config/usb_gadget/nacre/UDC"):
+        return "", ["no NCM gadget on this machine: run `sudo python3 -I scripts/usb-ncm-gadget.py` first (Linux only)"]
+    web = Web({"/one": ok % 5_000 + bodies["one"], "/big": ok % 200_000 + bodies["big"], "/slow": trickle},
+              NCM_LINUX_HOST if gadget else "127.0.0.1")
+    web.guest = NCM_LINUX_HOST if gadget else "10.0.2.2"
     web.sent = sent
     deadline = time.monotonic() + timeout
     boots, problems, texts = [], [], []
@@ -22010,7 +22041,8 @@ def full_machines():
         full_usbnet_machine("kill", "usbnet, net and xhci ended under a fetch; usbnet ended until its port is off", "fullcrash"),
         full_usbnet_machine("hub", "the adapter behind a hub beside keyboard and stick; the hub pulled and put back"),
         full_usbnet_machine("ends", "usbroot ends, then xhci; netroot ends; USB is given up", "fullcrash"),
-        full_usbnet_machine("reader", "an empty card reader, the adapter, a keyboard and a card"),
+        full_usbnet_machine("ncm-linux", "CDC NCM of Linux's gadget, not our own code; in a job of its own, which attaches it as root"),
+        full_usbnet_machine("reader","an empty card reader, the adapter, a keyboard and a card"),
         full_usbnet_machine("lost", "usbroot held in the bind: the offer is not received, the next one works", "fullcrash"),
         full_usbnet_machine("macs", "seven changes of MAC: the network still works"),
         full_usbnet_machine("off", "the port off and then a new connection; net given up, and back on a replug", "fullcrash"),
@@ -25130,6 +25162,8 @@ def main():
     if args.only and not any(asked(m["name"]) for m in everything):
         sys.exit(f"test-matrix: no machine's name contains {args.only!r}")
     chosen = [m for m in everything if (not args.only or asked(m["name"]))
+              # A machine with a job of its own is left out but where it is named exactly.
+              and (not m.get("own_job") or args.only == "=" + m["name"])
               and m["cores"] >= args.min_cores
               and (args.max_cores is None or m["cores"] <= args.max_cores)]
     if args.shard:

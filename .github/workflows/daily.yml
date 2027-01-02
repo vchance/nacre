@@ -69,8 +69,9 @@ jobs:
       matrix:
         part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]' || '["1/1"]') }}
     needs: placement
-    # The device test is its own job: no matrix machine has that name.
-    if: inputs.only != '=stick-device'
+    # The device test is its own job: no matrix machine has that name. The NCM adapter of Linux's gadget has its own job too,
+    # and the parts leave its machine out.
+    if: inputs.only != '=stick-device' && inputs.only != '=x86-full-usbnet-ncm-linux'
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
     steps:
@@ -250,6 +251,45 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: persist-logs
+          path: target/matrix/*.log
+          retention-days: 7
+
+  # docs/design-usb.md 8.2: CDC NCM that is not our own code. Linux's NCM gadget on usbip's virtual controller, attached to
+  # the runner itself and passed into QEMU. Root is used by this job's one step that loads the modules and makes the gadget; QEMU
+  # and the script run as the runner's user. A kernel without one of the modules fails that step and says which.
+  #   gh workflow run daily.yml --ref <branch> -f only==x86-full-usbnet-ncm-linux
+  usbnet-ncm-linux:
+    name: A USB network adapter of Linux's NCM gadget
+    if: inputs.only == '' || inputs.only == null || inputs.only == '=x86-full-usbnet-ncm-linux'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The build of `tls` downloads no compiler: it is installed here (kernel/build.rs, build_tls).
+      - name: The compiler tls/ is built with
+        run: cd tls && rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: QEMU and OVMF
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-system-data ovmf
+          qemu-system-x86_64 --version | head -1
+      - name: The gadget, as root
+        run: sudo python3 -I scripts/usb-ncm-gadget.py
+      - name: The boot
+        run: python3 scripts/test-matrix.py --ci --only =x86-full-usbnet-ncm-linux --timeout 300
+      - name: The runner's side of the link
+        if: ${{ failure() }}
+        run: |
+          ip -br address
+          sudo dmesg | grep -iE 'ncm|vhci|vudc|usbip|usb [0-9]' | tail -40
+      - name: Logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: usbnet-ncm-linux-logs
           path: target/matrix/*.log
           retention-days: 7
 
