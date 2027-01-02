@@ -114,6 +114,11 @@ impl Question {
         }
     }
 
+    /// The editor holds no line any more, whatever was typed for it.
+    pub fn line_over(&mut self) {
+        self.begun = 0;
+    }
+
     /// One key's bytes that went to the text's line, and to no question. Not
     /// what a window or the space got, nor the console's own keys: the program
     /// does not say those.
@@ -124,8 +129,8 @@ impl Question {
         }
         for &byte in key {
             match byte {
-                // Enter, Ctrl-C and Ctrl-U leave no line behind them.
-                b'\r' | b'\n' | 0x03 | 0x15 => self.begun = 0,
+                // Enter, Ctrl-C, Ctrl-D and Ctrl-U leave no line behind them.
+                b'\r' | b'\n' | 0x03 | 0x04 | 0x15 => self.begun = 0,
                 0x08 | 0x7f => self.begun = self.begun.saturating_sub(1),
                 b' '..=b'~' => self.begun = self.begun.saturating_add(1),
                 _ => {}
@@ -236,6 +241,22 @@ mod tests {
         assert_eq!(q.to_show(), None);
         q.line(b"s");
         q.line(b"\r");
+        assert_eq!(q.to_show(), Some(Device::default()));
+    }
+
+    #[test]
+    fn a_line_given_up_or_left_by_a_program_holds_nothing_back() {
+        for over in [&b"\x15"[..], b"\x03", b"\x04"] {
+            let mut q = Question::default();
+            q.line(b"q");
+            q.line(over);
+            q.put(Device::default());
+            assert_eq!(q.to_show(), Some(Device::default()), "{over:?}");
+        }
+        let mut q = Question::default();
+        q.line(b"q");
+        q.line_over();
+        q.put(Device::default());
         assert_eq!(q.to_show(), Some(Device::default()));
     }
 
