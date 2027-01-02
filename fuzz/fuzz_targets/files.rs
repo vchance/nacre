@@ -1041,6 +1041,9 @@ impl Rig {
                 let unsaved = self.service.fs().is_none_or(|fs| fs.unsaved());
                 let target = self.service.pool_sequence() + u64::from(unsaved);
                 let before = (!unsaved).then(|| self.head.clone());
+                // Not on the pool's word alone: what was answered before is in its last checkpoint.
+                let last = self.at.keys().next_back().copied().unwrap_or(0);
+                assert!(unsaved || last <= target, "nothing is unsaved, and {last} is not written");
                 let out = self.judge(&call, None, target);
                 assert!(before.is_none_or(|before| before == self.head), "a change is parked, and the pool has nothing unsaved");
                 let client = self.clients[slot].as_mut().expect("a request with no session was parked");
