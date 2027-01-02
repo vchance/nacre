@@ -769,7 +769,6 @@ fn chunks_in_many_leaves_and_removals_near_the_end_of_a_move() {
     let id = fs.parts()[0].id;
     join(&mut fs, MemDevice::new(9000), 2);
     fs.separate(&id).unwrap();
-    let (mut let_in, mut moved) = (0, 0);
     for left in if common::short() { vec![40] } else { vec![300, 120, 40, 10] } {
         while fs.separation().is_some_and(|s| s.state == PartState::Leaving && s.left > left) {
             assert_eq!(fs.move_some(Slice { blocks: 8, pieces: 4 }).unwrap(), Moving::More);
@@ -796,12 +795,19 @@ fn chunks_in_many_leaves_and_removals_near_the_end_of_a_move() {
             }
         }
         let full = images(&full);
-        for gone in 0..fill.min(30) {
+        assert!(fill > 30, "{fill}");
+        let (mut let_in, mut refused, mut moved) = (0, 0, 0);
+        // The smallest go first: they are single blocks, where no node fits. With
+        // all of them gone there is room for every change.
+        for gone in (0..30).chain([fill]) {
             let mut fs = open(&full);
             for n in 0..gone {
                 with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("fill{}", fill - 1 - n))).unwrap();
             }
             let context = format!("{left} left, {gone} of {fill} gone, {:?}, {} free", fs.separation(), fs.info().free_blocks);
+            // Near the end, and not over it.
+            let near = fs.separation().is_some_and(|s| s.state == PartState::Leaving && s.left <= left && s.left > 0);
+            assert!(near, "{context}");
             let mut done = 0;
             for leaf in 0..LEAVES {
                 match with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &file, leaf * 100 * BLOCK as u64, &pattern(leaf + 7, BLOCK))) {
@@ -831,11 +837,15 @@ fn chunks_in_many_leaves_and_removals_near_the_end_of_a_move() {
                 assert!(found == pattern(leaf + 7, BLOCK), "{context}: leaf {leaf} of {done}");
             }
             sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
-            let_in = let_in.max(done);
+            refused += u64::from(done < LEAVES);
+            if gone == fill {
+                let_in = done;
+            }
         }
-        println!("{left} left: {fill} files fill it; until now at most {let_in} let in, {moved} moves done");
+        println!("{left} left: {fill} files fill it; {refused} of 31 refused a change, {let_in} let in with all of them gone, {moved} moves done");
+        // Cases on both sides of the edge, each time, and the moves come to their end.
+        assert!(let_in == LEAVES && refused > 0 && moved == 31, "{left} left: {let_in} let in, {refused} refused, {moved} done");
     }
-    assert!(let_in == LEAVES && moved > 0, "{let_in} let in, {moved} done");
 }
 
 /// Of one chunk a block has decayed in the original and another in the copy. The
