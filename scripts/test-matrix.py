@@ -7540,16 +7540,6 @@ def desk_machine():
     return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
 
 
-def desk_rendered(name, width, height, mark):
-    """The pixels of the console's part in the space, from the host's drawing, in a file of the machine `name`'s own:
-    repeats of it run at once."""
-    out = os.path.join(OUT, f"{name}-picture{'-mark' if mark else ''}.ppm")
-    subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
-                   + (["mark"] if mark else []), cwd=ROOT, check=True)
-    with open(out, "rb") as f:
-        return ppm_pixels(f.read())[2]
-
-
 def ppm_pixels(picture):
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
     return int(header.group(1)), int(header.group(2)), picture[header.end():]
@@ -7611,6 +7601,10 @@ def expected_aside(text, seen):
     return text.replace("could not start it", "", seen.get("refused", 0))
 
 
+# The keys the console's line may name on the text face (`console::bar::keys`).
+TEXT_KEYS = ("Ctrl-] windows", "Ctrl-] space", "Ctrl-] takes the keys back")
+
+
 class DeskScreen:
     """One boot of a desktop as its tests see it: typed at on the screen's keyboard, read from the serial port and from
     screen dumps. Everything raises OSError at the first thing not seen."""
@@ -7660,11 +7654,13 @@ class DeskScreen:
         raise OSError("no whole picture of the screen")
 
     def text_face(self, line="text   keys: Nacre"):
-        """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
+        """The text is on the screen, under the console's line `line` with the keys at its right end, and with nothing of
+        the picture left."""
         def ready():
             picture = self.shot()
             console = read_screen(picture)[0].split("\n")
-            if console[0].strip() != line or "?" * 4 in "".join(console):
+            said, _, keys = console[0].strip().partition("    ")
+            if said != line or keys.strip() not in TEXT_KEYS or "?" * 4 in "".join(console):
                 return False
             width, _, pixels = ppm_pixels(picture)
             height = self.seen["height"]
@@ -7711,9 +7707,23 @@ class DeskScreen:
         self.monitor.key("ctrl-backslash")
         self.text_face(line)
 
-    def space(self, mark=False):
-        want = self.seen["mark" if mark else "plain"]
-        return self.shows(want, "the picture the host drew" + (" with the mark" if mark else ""))
+    def space(self, there, arrows="", line=""):
+        """The console's part is the space as the host draws it with what `there` tells of (`space-picture`'s lines),
+        the focus `arrows` from where it starts, and `line` the console's line: `WORDS|windows`."""
+        stem = os.path.join(OUT, self.seen["name"] + "-space")
+        with open(stem + ".txt", "w", encoding="utf-8") as f:
+            f.write("\n".join([f"line|{line}" if "|" in line else f"line|{line}|", *there]) + "\n")
+        subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "space-picture", "--", str(self.seen["width"]),
+                        str(self.seen["height"]), stem + ".ppm", stem + ".txt", arrows], cwd=ROOT, check=True)
+        with open(stem + ".ppm", "rb") as f:
+            want = ppm_pixels(f.read())[2]
+        return self.shows(want, f"the space with {there}, the focus '{arrows}' from its start")
+
+    def space_line(self, line="space  keys: Nacre"):
+        """The space is on the screen, by the console's line alone."""
+        def ready():
+            return read_screen(self.shot())[0].split("\n")[0].strip().partition("    ")[0] == line
+        self.wait(ready, f"the space with the line '{line}'", 30)
 
     def start(self):
         """The first prompt, and the screen's size: the console's part's."""
@@ -7724,9 +7734,7 @@ class DeskScreen:
             lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", self.output()[mark:], re.S),
             "the screen's size in `stats`")
         width, height = int(found.group(1)), int(found.group(2))
-        if "plain" not in self.seen:
-            plain, marked = (desk_rendered(self.seen["name"], width, height, mark) for mark in (False, True))
-            self.seen.update(width=width, height=height, plain=plain, mark=marked)
+        self.seen.update(width=width, height=height)
         self.text_face()
 
 
@@ -7739,15 +7747,127 @@ def desk_windows_machine():
                 note="windows: two programs side by side, Alt-Tab, a hung and a flooding one, one ended takes its window")
 
 
-def run_desk_windows(machine, name, log, timeout, session=None):
+def desk_space_machine():
+    """The space (docs/design-ui.md 9e): a pool with some folders, runs that change files in them and a program that holds two, looked at
+    from the text, from the windows and while a command of the shell works. Each picture is compared, pixel for pixel, with what the host
+    draws of the same folders, runs and program."""
+    machine = desk_machine()
+    return dict(machine, name="x86-full-desk-space", runner=run_desk_space,
+                note="the space: folders, what runs changed and what a program holds, by keys alone, also while a command works")
+
+
+def run_desk_space(machine, name, log, timeout):
+    files = {"check": startcheck_elf(), "letters/bank.txt": b"a letter\n", "notes/garden.txt": b"beans\n", "notes/gone": b"an old list\n",
+             "notes/ideas.txt": b"none\n", "reports/2026.csv": b"1,2\n", "work/invoices/001.txt": b"12.00\n", "work/invoices/002.txt": b"7.50\n"}
+    return run_desk_windows(machine, name, log, timeout, session=desk_space_session, files=files, lines=40000)
+
+
+def desk_space_session(screen):
+    monitor = screen.monitor
+    screen.start()
+    stem = os.path.join(OUT, screen.seen["name"])
+    top = ["slab|", "name|big", "name|check", "name|letters/", "name|notes/", "name|reports/", "name|work/"]
+    letters = ["slab|letters", "name|bank.txt"]
+    reports = ["slab|reports", "name|2026.csv"]
+    work = ["slab|work", "name|invoices/"]
+
+    def key(name, times=1):
+        for _ in range(times):
+            monitor.key(name)
+
+    # Nothing has run: the folders, by the key at the prompt. What is typed there is nobody's.
+    there = top + letters + ["slab|notes", "name|garden.txt", "name|gone", "name|ideas.txt"] + reports + work
+    key("ctrl-bracket_right")
+    save_png(screen.space(there), stem + "-stage6-folders.png")
+    before = len(screen.output())
+    monitor.type("list\r")
+    key("right")
+    screen.space(there, "r")
+    key("left")
+    screen.space(there)
+    if "running:" in screen.output()[before:]:
+        raise OSError("a line typed in the space reached the shell")
+    # There are no windows, so the key leads back to the text, and Ctrl-\\ does too.
+    key("ctrl-bracket_right")
+    screen.text_face()
+    key("ctrl-bracket_right")
+    screen.space(there)
+    screen.to_text()
+
+    # Three runs, and each has its pane on the folder it changed, which comes before the others.
+    for number, run in enumerate(("--write /notes /check change 0 garden.txt", "--write /notes /check change 0 gone",
+                                  "--write /work/invoices /check change 0 002.txt"), 1):
+        screen.command(f"run {run}", f"(run {number};")
+    invoices = ["slab|work/invoices", "name|001.txt", "name|002.txt|changed|3"]
+    notes = ["slab|notes", "name|garden.txt|changed|1", "name|ideas.txt"]
+    runs = ["run|1|check", "change|notes|garden.txt|changed", "run|2|check", "change|notes|gone|removed",
+            "run|3|check", "change|work/invoices|002.txt|changed"]
+    there = invoices + notes + top + letters + reports + work + runs
+    key("ctrl-bracket_right")
+    # The focus stays on the folder it was on, the third now.
+    screen.space(there, "rr")
+    key("left")
+    key("up")
+    save_png(screen.space(there, "ru"), stem + "-stage6-runs.png")
+    key("left")
+    screen.space(there, "rul")
+    key("down")
+    key("right")
+    screen.space(there, "rr")
+    screen.to_text()
+
+    # A program in a window that holds two folders: from the windows the key leads to the space, and back.
+    screen.command("run --term --write /notes --read /reports /check wait", "started 4")
+    held = notes + reports + invoices + top + letters + work + runs + [
+        "program|4|check", "holds|notes|change|notes", "holds|reports|read|reports"]
+    key("ctrl-bracket_right", 2)
+    save_png(screen.space(held, "rrr", "|windows"), stem + "-stage6.png")
+    key("ctrl-bracket_right")
+    screen.wait(lambda: read_screen(screen.shot())[0].split("\n")[0].strip().startswith("work   keys: program \"check\" 4"),
+                "the windows again", 30)
+    screen.to_text()
+
+    # While a command of the shell works: the space comes, its keys work, and the line says how to stop the command.
+    mark = screen.type_line("show big")
+    screen.said("line 000050 ", mark)
+    key("ctrl-bracket_right", 2)
+    busy = "working: Ctrl-C stops it|windows"
+    save_png(screen.space(held, "rrr", busy), stem + "-stage6-working.png")
+    key("left")
+    screen.space(held, "rr", busy)
+    key("right")
+    if "interrupted" in screen.output()[mark:] or "line 039999 " in screen.output()[mark:]:
+        raise OSError("looking at the space stopped the command, or it ended before it was looked at")
+    key("ctrl-backslash")
+    screen.said("interrupted", mark)
+    screen.prompt(mark, "the command that was stopped")
+    screen.text_face()
+
+    mark = len(screen.output())
+    screen.command("stats", "the space drawn in")
+    for line in re.findall(r"(?:console: the space|console: screen|capability places|memory)[^\n]*", screen.output()[mark:]):
+        print(f"{screen.seen['name']}: {line}", flush=True)
+
+    # The program ends and its window is closed: the space comes in its place, without it.
+    key("ctrl-bracket_right")
+    monitor.type("x\r")
+    time.sleep(3)
+    monitor.type("\r")
+    screen.space(there, "rr")
+    screen.to_text()
+    screen.command("list", "running:")
+
+
+def run_desk_windows(machine, name, log, timeout, session=None, files=None, lines=8000):
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     format_pool(disk)
     # A file that takes the shell some seconds to show.
-    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(8000))
-    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(lines))
+    for where, body in {"big": big, **(files or {})}.items():
+        host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), where, body)
     problems = []
     seen = {"name": name}
     deadline = time.monotonic() + timeout
@@ -7873,9 +7993,9 @@ def desk_windows_session(screen):
     monitor.type("g")
     windows(64, (64, "late", "g", ""))
 
-    # A program that ends takes its window with it, with nobody typing a command.
+    # A program that ends takes its window with it, with nobody typing a command; the space comes in the last one's place.
     monitor.type("Q")
-    screen.space()
+    screen.space(["slab|", "name|big"])
     to_text()
     screen.command("list", "running:")
 
@@ -8064,7 +8184,7 @@ def desk_text_session(screen):
     for _ in range(2):
         keys("alt-tab")
         enter_closes()
-    screen.windows("0+copied", [])
+    screen.space(["slab|", "name|big"], line="copied")
 
     # Eight programs, each in a window, and no ninth.
     screen.to_text(held)
@@ -8157,10 +8277,12 @@ def desk_mouse_session(screen):
         return screen.windows(f"{focus}{mouse.at() if arrow else ''}", specs)
 
     # No arrow until the mouse says something; then it is on the still picture.
+    # In the space the pointer moves unseen.
     screen.to_windows()
-    screen.space()
+    screen.space(["slab|", "name|big"])
     mouse.to(mouse.x + 10, mouse.y + 6)
-    windows("0", [])
+    time.sleep(1)
+    screen.space(["slab|", "name|big"])
     screen.to_text()
     screen.command("run --window panes left", "started 1")
     screen.command("run --window panes right", "started 2")
@@ -8414,9 +8536,9 @@ def desk_laptop_session(screen, size, usb=False):
     screen.said(FULL_NVME_SAYS_READ_ONLY, 0)
     screen.said("files: on the NVMe drive, read-only", 0)
     screen.command("files", "old.txt")
-    # With no program started the picture is the screen program's still one.
+    # With no program started the key leads to the space, and that reads the drive and writes nothing.
     screen.to_windows()
-    screen.space()
+    screen.space(["slab|", "name|old.txt", "name|panes"])
     screen.to_text()
 
     # What `panes talk` writes, as the terminal is given it.
@@ -8479,34 +8601,36 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     """One boot of `desk_machine`."""
     screen = DeskScreen(monitor, process, log, deadline, seen_size)
     output, wait, said, type_line = screen.output, screen.wait, screen.said, screen.type_line
-    command, shot, text_face, space = screen.command, screen.shot, screen.text_face, screen.space
+    command, text_face = screen.command, screen.text_face
     screen.start()
 
-    # Ctrl-] at the prompt goes to the picture, below the console's line.
-    monitor.key("ctrl-bracket_right")
-    save_png(space(), os.path.join(OUT, seen_size["name"] + "-stage1.png"))
-    if boot == 2:
-        # The program ends while its picture is shown: the console goes to the
-        # text by itself, says so, and the prompt works.
-        monitor.key(ending)
-        text_face("text   keys: Nacre   the screen program does not answer")
+    def window(mark=""):
+        return screen.windows("1" + mark, ["1:panes:left::"])
+
+    def gone():
+        """The screen program hangs or has ended while its picture was shown: the console is at the text by itself and
+        says so, the prompt works, and the key leads to the space, which needs nothing of that program."""
+        silent = "the screen program does not answer"
+        text_face(f"text   keys: Nacre   {silent}")
         command("list", "running:")
         monitor.key("ctrl-bracket_right")
-        time.sleep(1)
-        text_face("text   keys: Nacre   the screen program does not answer")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        monitor.key("ctrl-bracket_right")
+        text_face(f"text   keys: Nacre   {silent}")
         command("list", "running:")
+
+    # Ctrl-] at the prompt goes to the windows, below the console's line.
+    command("run --window panes left", "started 1")
+    monitor.key("ctrl-bracket_right")
+    save_png(window(), os.path.join(OUT, seen_size["name"] + "-stage1.png"))
+    if boot == 2:
+        monitor.key(ending)
+        gone()
         return
 
     # A frame of one small rectangle is copied.
     monitor.key("f10")
-    space(mark=True)
-    # What is typed in the picture, which cannot be seen, goes nowhere.
-    before = len(output())
-    monitor.type("list\r")
-    time.sleep(2)
-    space(mark=True)
-    if "running:" in output()[before:]:
-        raise OSError("a line typed in the picture reached the shell")
+    window("+mark")
     # Ctrl-\ always ends at the text, also pressed twice.
     monitor.key("ctrl-backslash")
     text_face()
@@ -8514,7 +8638,7 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     text_face()
     command("stats", "picture copied whole in")
     monitor.key("ctrl-bracket_right")
-    space(mark=True)
+    window("+mark")
     monitor.key("ctrl-backslash")
     text_face()
 
@@ -8566,13 +8690,9 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
 
     # The program hangs while its picture is shown.
     monitor.key("ctrl-bracket_right")
-    space(mark=True)
+    window("+mark")
     monitor.key(ending)
-    text_face("text   keys: Nacre   the screen program does not answer")
-    command("list", "running:")
-    monitor.key("ctrl-bracket_right")
-    time.sleep(1)
-    text_face("text   keys: Nacre   the screen program does not answer")
+    gone()
 
 
 def run_shell_files(machine, name, log, timeout):
@@ -24186,6 +24306,7 @@ def main():
         shell_files_machine(),
         desk_machine(),
         desk_windows_machine(),
+        desk_space_machine(),
         desk_text_machine(),
         desk_mouse_machine(),
         desk_laptop_machine("", 1280, 800),
