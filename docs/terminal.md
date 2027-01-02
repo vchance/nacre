@@ -270,7 +270,8 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 
 `join` works while programs run, and changes none of their files. Afterwards the pool needs all its partitions. If the
 answer is that nobody knows whether the partition joined (the driver or the file service ended in the middle), `parts` says
-what the pool is made of; a partition that is not in it can be tried again after the next start.
+what the pool is made of. After the next start a partition that is not in it can be tried again, if `parts` then lists it
+among those that may join. One that was cut in the last moment before it joined is not listed, and stays as it is for now.
 
 `separate` needs room in the other partitions for all that the one holds, old versions included, and says what is missing.
 It goes on by itself, also after `off`, a power cut or an end of the file service, and makes room for programs: while they

@@ -1865,10 +1865,15 @@ impl Rig {
         }
     }
 
-    /// The driver's replacement: a new one on the same drive.
+    /// The driver's replacement: a new one on the same drive. The service may not
+    /// have noticed that the old one is gone: one lost while a partition was
+    /// prepared to join was not lost under the pool. The program asks it then.
     fn rewire(&mut self, read_only: bool, cut: Option<u8>, lose: Option<u32>) {
-        if !self.service.detached() {
+        if !self.service.detached() && !self.driver.plan.gone.get() {
             return;
+        }
+        if !self.service.detached() {
+            met("a driver replaced before its loss was noticed");
         }
         if let Some(mask) = cut {
             self.power_cut(mask);
@@ -2698,9 +2703,7 @@ fuzz_target!(|data: &[u8]| {
     if rig.blind {
         return rig.inspect();
     }
-    if rig.service.detached() {
-        rig.rewire(false, None, None);
-    }
+    rig.rewire(false, None, None);
     rig.flush();
     // A drive that would not open leaves what waits for it.
     assert!(rig.parked.is_empty() || (rig.service.detached() && rig.lies() > 0), "a request was never answered");
