@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::world::{BLOCKS, Step, World, fail, step};
+use common::world::{BLOCKS, Step, World, fail, step, step_or_join};
 use common::{fresh, pattern, same, sound, stamp};
 use nacre_fs::model::Op;
 use nacre_fs::*;
@@ -77,9 +77,9 @@ fn finish(mut world: World<MemDevice>, steps: &[Step]) -> Result<(), TestCaseErr
         }
         // And once more from the device alone.
         let model = world.model.clone();
-        let device = world.into_fs().into_device();
-        prop_assert_eq!(device.counts.flushes > 0, true);
-        let mut fs = Fs::open(device, OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
+        let devices = world.into_fs().into_devices();
+        prop_assert!(devices.iter().all(|device| device.counts.flushes > 0));
+        let mut fs = Fs::open_parts(devices, OpenOptions { read_only: true, ..OpenOptions::default() }).unwrap();
         same(&mut fs, &model).map_err(fail)?;
         sound(&mut fs).map_err(fail)?;
     }
@@ -90,6 +90,17 @@ proptest! {
     #[test]
     fn the_store_is_the_model(steps in prop::collection::vec(step(), 1..60)) {
         finish(World::new(fresh(BLOCKS)), &steps)?;
+    }
+}
+
+proptest! {
+    /// Partitions join among everything else, and the files know nothing of it.
+    /// The first is so small that it is full before the next one comes.
+    #[test]
+    fn a_volume_that_grows_by_partitions_is_the_model(steps in prop::collection::vec(step_or_join(), 1..60)) {
+        let mut world = World::new(fresh(700));
+        world.spare = [3000, 256, 1500].map(MemDevice::new).into();
+        finish(world, &steps)?;
     }
 }
 

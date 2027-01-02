@@ -23,7 +23,7 @@ use crate::format::{
 };
 use crate::fs::{Fs, ROOT, VOLUME};
 use crate::ops::{Handle, Rights};
-use crate::rings::SPARES;
+use crate::rings::{Record, SPARES};
 use crate::store::Store;
 use crate::tree::{Body, Link, Tree};
 
@@ -291,12 +291,26 @@ impl<D: BlockDevice> Fs<D> {
         let mut root = None;
         // The different records, by number: a spare copy is the same one.
         let mut known: BTreeMap<u64, RootRecord> = BTreeMap::new();
+        // Whether every part that a record names has it. One that it names may
+        // be none of the parts in use.
+        let complete = |record: &RootRecord| {
+            record.named().iter().all(|id| {
+                let part = self.st.parts.iter().position(|part| part.label.part == *id);
+                part.is_some_and(|part| rings[2 * part..][..2].iter().flat_map(|(_, ring)| ring).flatten().any(|other| other == record))
+            })
+        };
         for (slot, record) in rings.iter().flat_map(|(_, ring)| ring.iter().enumerate()) {
             let Some(record) = *record else { continue };
             // In its own slot, or where a take-over puts the spare copy.
             let on = (slot as u64 + SLOTS - record.sequence % SLOTS) % SLOTS;
             if on != 0 && !SPARES.contains(&on) {
                 report.fault(format!("root {} is in slot {slot}", record.sequence));
+            }
+            // What a cut left that came while the next root was written to one
+            // part after another (format note, 7.2). The take-over erases it.
+            if record.sequence == self.seq + 1 && self.doubt.is_some() && !complete(&record) {
+                report.notes.push(format!("root {} is not on all the parts that it names, and does not count", record.sequence));
+                continue;
             }
             if known.insert(record.sequence, record).is_some_and(|other| other != record) {
                 report.fault(format!("the rings differ for sequence {}", record.sequence));

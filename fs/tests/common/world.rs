@@ -150,6 +150,13 @@ pub enum Step {
     Drop(u8),
     Reopen(bool),
     History(u8, u8),
+    /// The next of [`World::spare`] becomes a part, if there is one.
+    Join,
+}
+
+/// [`step`], with joinings among them.
+pub fn step_or_join() -> impl Strategy<Value = Step> {
+    prop_oneof![12 => step(), 1 => Just(Step::Join)]
 }
 
 pub fn step() -> impl Strategy<Value = Step> {
@@ -187,6 +194,8 @@ pub struct World<D: Probe> {
     opened: bool,
     /// What the pool's `DIRTY_LIMIT` is set to after each opening.
     pub dirty_limit: Option<u64>,
+    /// Partitions that no volume is on, for [`Step::Join`].
+    pub spare: Vec<D>,
 }
 
 pub fn fail(message: String) -> TestCaseError {
@@ -205,6 +214,7 @@ impl<D: Probe> World<D> {
             reclaimed: false,
             opened: true,
             dirty_limit: None,
+            spare: Vec::new(),
         }
     }
 
@@ -411,14 +421,32 @@ impl<D: Probe> World<D> {
                     let sequence = self.fs().checkpoint().map_err(|e| fail(format!("checkpoint: {e:?}")))?;
                     self.checkpointed(sequence);
                 }
-                let device = self.fs.take().unwrap().into_device();
-                self.fs = Some(Fs::open(device, OpenOptions::default()).map_err(|e| fail(format!("open: {e:?}")))?);
+                // In any order.
+                let mut devices = self.fs.take().unwrap().into_devices();
+                devices.reverse();
+                self.fs = Some(Fs::open_parts(devices, OpenOptions::default()).map_err(|e| fail(format!("open: {e:?}")))?);
                 if let Some(limit) = self.dirty_limit {
                     self.fs().set_dirty_limit(limit);
                 }
                 self.opened = true;
                 self.model = self.durable.clone();
                 self.model.crash();
+                same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
+                sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+            }
+            Step::Join => {
+                let Some(device) = self.spare.pop() else { return Ok(()) };
+                let sequence = self.fs().checkpoint().map_err(|e| fail(format!("checkpoint: {e:?}")))?;
+                self.checkpointed(sequence);
+                let parts = self.fs().parts().len();
+                let before = self.fs().info();
+                let fs = self.fs();
+                fs.set_smallest_part(256);
+                fs.join(device, [parts as u8; 16]).map_err(|e| fail(format!("join: {e:?}")))?;
+                let info = self.fs().info();
+                prop_assert_eq!((self.fs().parts().len(), info.sequence), (parts + 1, sequence + 1));
+                prop_assert!(info.data_blocks > before.data_blocks && info.free_blocks > before.free_blocks);
+                self.checkpointed(info.sequence);
                 same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
                 sound(self.fs.as_mut().unwrap()).map_err(fail)?;
             }
