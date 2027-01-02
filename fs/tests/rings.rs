@@ -390,7 +390,9 @@ impl World {
                 }
             }
             let sequence = root.sequence + 1;
-            let which = self.made.iter().filter(|other| other.sequence == sequence).count() as u64;
+            // Unlike every other one of this number that is left anywhere.
+            let others = self.made.iter().filter(|other| other.sequence == sequence);
+            let which = others.map(|other| other.which + 1).max().unwrap_or(0);
             root = Root { sequence, which, parts: named };
             self.made.insert(root);
             if rings::write_root(&mut parts, &root, &root.block()).is_err() {
