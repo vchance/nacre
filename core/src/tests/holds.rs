@@ -144,6 +144,16 @@ fn split(rig: &mut Rig, p: usize, pages: u64) -> (u64, ObjectId) {
     (slot, rig.object_in(p, slot).expect("a budget"))
 }
 
+/// Domains paid for as many budgets down as there can be, until `free` places
+/// are left.
+fn others_deep_down(rig: &mut Rig, p: usize, free: usize) {
+    let mut deep = B;
+    for k in 0..abi::budget::MAX_DEPTH {
+        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 20 * k, 0, 0])[1];
+    }
+    domains(rig, p, deep, free);
+}
+
 /// The longest hold of the `DESTROY` by `p` of the budget in `slot`.
 fn destroyed(rig: &mut Rig, p: usize, slot: u64) -> Tally {
     longest(|| assert_eq!(rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Reply(OK)))
@@ -290,22 +300,31 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
     row("a payer's end: places", did.places, D * S + 9 * S);
 }
 
-/// Each step of a `DESTROY` looks at every domain, and at the budgets above
-/// each, for the ones that go.
+/// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
+/// for the ones that go. To end one looks at every domain besides, three times
+/// for what it asked or paid for, and each hold once for what is unmapped.
 #[test]
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
     let (sub, _) = split(&mut rig, p, 200);
-    // The others are paid for as many budgets down as there can be, and stay.
-    let mut deep = B;
-    for k in 0..abi::budget::MAX_DEPTH {
-        deep = rig.ok(p, call::SPLIT, [deep, 1000 - 20 * k, 0, 0])[1];
-    }
-    domains(&mut rig, p, deep, 1);
+    others_deep_down(&mut rig, p, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY: domains", did.domains, 7 * D);
-    row("a step of a DESTROY: objects", did.objects, 2 * 17 * D);
+    row("a step of a DESTROY: domains", did.domains, 4 * D + 16);
+    row("a step of a DESTROY: objects", did.objects, 17 * 16 + 8);
+}
+
+/// The same where nothing runs on the budget: the pass over the domains, then
+/// its objects.
+#[test]
+fn a_step_of_a_destroy_that_ends_nothing() {
+    let (mut rig, p) = one();
+    let (sub, _) = split(&mut rig, p, 20);
+    made(&mut rig, p, sub, kind::REPLY, 0);
+    others_deep_down(&mut rig, p, 0);
+    let did = destroyed(&mut rig, p, sub);
+    row("a step of a DESTROY that ends nothing: domains", did.domains, D + 16);
+    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 8);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading
@@ -315,6 +334,8 @@ fn the_end_of_a_domain_during_a_destroy() {
     let (mut rig, p) = one();
     let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
     let (_, t) = worker(&mut rig, p, child);
+    let space = rig.ok(p, call::DMA_CREATE, [B, 0, 0, 0])[1];
+    rig.ok(p, call::DOMAIN_GIVE, [child, space, 9, rights::ALL.into()]);
     let (sub, _) = split(&mut rig, p, 400);
     let doomed = domains(&mut rig, p, sub, 0).len();
     rig.paused = true;

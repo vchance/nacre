@@ -604,6 +604,10 @@ impl<H: Host> Locked<'_, '_, H> {
                 }
             }
         }
+        // Most domains hold none, and then nobody else's tables matter.
+        if count == 0 {
+            return;
+        }
         let doomed = self.doomed_domains();
         for e in every_domain().filter(|&e| e != d && doomed[e]) {
             for slot in 0..cap::SLOTS {

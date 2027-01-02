@@ -290,8 +290,10 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | `REVOKE`, a hold that takes, C in one branch | links | C + 160c + 520 (C + 200 before it closed anything) | 1 104 for 960 |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
 | The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
-| A step of a `DESTROY`, the other domains paid for 16 budgets down | turns over domains | 7D | 112 |
-| | objects looked up | 34D | 514 |
+| A step of a `DESTROY` that ends a domain, the others paid for 16 budgets down (before its pass: 7D, 112) | turns over domains | 4D + 16 | 80 |
+| | objects looked up (before: 34D, 514) | 280, whatever D | 257 |
+| The same where nothing runs on the budget | turns over domains | D + 16 | 32 |
+| | objects looked up | 280, whatever D | 257 |
 | Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |
 | | turns over threads | (D - 2) x S x T + 24T | 57 928 |

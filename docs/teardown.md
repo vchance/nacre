@@ -151,9 +151,18 @@ is a half-made allocation of that size: its tree of pages is left on its
 budget's list of memory being freed (docs/limits.md 4.4 step 3), and the
 budget, which the tree refers to and which is not whole while it is charged
 for it, goes only after later steps have freed the list. Finding the object
-descends at most 16 budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
-the same budget, by anyone with the right, carries on from where one stopped,
-and two may work at once; all are answered when the budget goes.
+descends at most 16 budgets.
+
+What runs on the budget is found by **one pass** over the domains, then the
+threads, then what each thread allocates: at most 16 domains and 64 threads a
+hold, and the thread that does the `DESTROY` remembers how far it is. One pass
+is enough, as nothing a dying budget would pay for is made any more. If another
+core has to let one of them go first, the pass is made again after that, and
+the objects wait for it. Only then do the objects go, and of what is left only
+the calling thread and its domain can still need a budget. Nothing else is
+remembered: a `DESTROY` of the same budget, by anyone with the right, carries
+on from where one stopped, with a pass of its own, and two may work at once;
+all are answered when the budget goes.
 
 Between steps `finish` answers `After::Work`: the core takes its pending
 interrupts, preempts the thread if its timer is due, and calls `finish` with
