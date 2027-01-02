@@ -710,7 +710,7 @@ impl Reports {
     /// Answers the calls on the list endpoint (`nacre_stick::list`): which sticks are there, from `sticks`, the shell's question and nobody's
     /// else. It holds nothing, asks nothing of any device and changes nothing; at most [`LOOKS`] calls a time, and a call that is not the one
     /// question with badge 0 is answered that there is none.
-    pub(super) fn answer_list(&mut self, sticks: &[nacre_stick::list::Listed]) {
+    pub(super) fn answer_list(&mut self, sticks: &[nacre_stick::list::Listed], more: bool) {
         use nacre_stick::list;
         if !super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) {
             return;
@@ -735,7 +735,7 @@ impl Reports {
                     if at + 1 < sticks.len().min(list::MOST) {
                         next = clock().saturating_add(LIST_FOLLOW_NS);
                     }
-                    Message::new(list::OK, list::encode(sticks.len().min(list::MOST), at, one))
+                    Message::new(list::OK, list::encode(sticks.len().min(list::MOST), at, one, more))
                 }
                 None => Message::new(list::NONE, [0; 4]),
             };

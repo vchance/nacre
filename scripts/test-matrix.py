@@ -5378,7 +5378,7 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
 # 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
 # FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
+FULL_USB_PLACES = 25  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`, and (was 26) the shell's capability to the list endpoint, held until the shell starts
 # 36 since the list endpoint of the shell's question (`usb_supervisor`, `SUPERVISOR_LIST`) holds a place of its own (was 37).
 USBROOT_PLACES = 36
 # The same once a stick's driver and `usbread` run beside the keyboard's: at

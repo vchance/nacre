@@ -912,8 +912,11 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
     // answer, nothing more is known and nothing more is said.
     if let Some(list) = sources.list {
         stopped(interrupt)?;
-        let (found, whole) = user::stick::which(list);
+        let (found, whole, cut) = user::stick::which(list);
         waiting(out, &found, in_use.as_ref())?;
+        if cut {
+            writeln!(out, "(there are more sticks, or ports turned off, than this list holds)")?;
+        }
         if !whole && !found.is_empty() {
             writeln!(out, "(this list of the sticks that are there may not be whole: the USB supervisor stopped answering)")?;
         }

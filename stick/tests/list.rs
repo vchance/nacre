@@ -10,13 +10,16 @@ fn one(state: u8) -> Listed {
 fn an_answer_is_what_was_put_in_it() {
     for at in 0..MOST {
         let sent = one(state::WAITS);
-        assert_eq!(decode(encode(MOST, at, &sent)), Some((MOST, at, sent)));
+        assert_eq!(decode(encode(MOST, at, &sent, false)), Some((MOST, at, sent, false)));
+        assert_eq!(decode(encode(MOST, at, &sent, true)), Some((MOST, at, sent, true)));
     }
+    // Fewer than the most are all there are.
+    assert_eq!(decode(encode(2, 0, &one(state::WAITS), true)), None);
 }
 
 #[test]
 fn an_answer_that_is_not_one_is_refused() {
-    let good = encode(3, 1, &one(state::REFUSED));
+    let good = encode(3, 1, &one(state::REFUSED), false);
     assert!(decode(good).is_some());
     // More sticks than the most, a number past the count, bits where there are none, an unknown state, a speed that is none.
     let mut bad = good;
@@ -37,7 +40,7 @@ fn an_answer_that_is_not_one_is_refused() {
     let mut bad = good;
     bad[2] |= 1 << 32;
     assert_eq!(decode(bad), None);
-    assert_eq!(decode(encode(1, 0, &Listed { state: state::PENDING + 1, ..one(0) })), None);
-    assert_eq!(decode(encode(1, 0, &Listed { speed: 5, ..one(0) })), None);
+    assert_eq!(decode(encode(1, 0, &Listed { state: state::PENDING + 1, ..one(0) }, false)), None);
+    assert_eq!(decode(encode(1, 0, &Listed { speed: 5, ..one(0) }, false)), None);
     assert_eq!(decode([0; 4]), None);
 }

@@ -5,7 +5,7 @@
 //!
 //! | Label | Words | Answer's words |
 //! |---|---|---|
-//! | [`WHICH`] | the stick's number, from 0 | how many and its number; its place, speed, state and why; the maker's and the product's numbers |
+//! | [`WHICH`] | the stick's number, from 0 | how many and its number; its place, speed, state and why; the maker's and the product's numbers; 1 if there are more than [`MOST`] |
 //!
 //! The label of an answer is [`OK`] when there is a stick of that number, and [`NONE`] when there is not (the number is past the last).
 
@@ -66,21 +66,24 @@ pub struct Listed {
     pub product: u16,
 }
 
-/// The words of the answer for stick `index` of `count`.
-pub fn encode(count: usize, index: usize, one: &Listed) -> [u64; 4] {
+/// The words of the answer for stick `index` of `count`. `more`: there are more than are counted, as [`MOST`] is all that fit.
+pub fn encode(count: usize, index: usize, one: &Listed, more: bool) -> [u64; 4] {
     [
         (count as u64) | (index as u64) << 8,
         u64::from(one.place) | u64::from(one.speed) << 32 | u64::from(one.state) << 40 | u64::from(one.why) << 48,
         u64::from(one.vendor) | u64::from(one.product) << 16,
-        0,
+        u64::from(more),
     ]
 }
 
-/// What an answer says: how many, which, and the stick. The shell checks all of it: the answer is another program's.
-pub fn decode(words: [u64; 4]) -> Option<(usize, usize, Listed)> {
+/// What an answer says: how many, which, the stick, and whether there are more than it counts. The shell checks all of it: the answer is another
+/// program's.
+pub fn decode(words: [u64; 4]) -> Option<(usize, usize, Listed, bool)> {
     let count = (words[0] & 0xff) as usize;
     let index = (words[0] >> 8 & 0xff) as usize;
-    if count > MOST || index >= count || words[0] >> 16 != 0 || words[3] != 0 || words[1] >> 56 != 0 || words[2] >> 32 != 0 {
+    // Only a count at the most can leave any out.
+    let more = words[3] == 1 && count == MOST;
+    if count > MOST || index >= count || words[0] >> 16 != 0 || words[3] != u64::from(more) || words[1] >> 56 != 0 || words[2] >> 32 != 0 {
         return None;
     }
     let listed = Listed {
@@ -91,5 +94,5 @@ pub fn decode(words: [u64; 4]) -> Option<(usize, usize, Listed)> {
         vendor: words[2] as u16,
         product: (words[2] >> 16) as u16,
     };
-    (listed.state <= state::PENDING && listed.speed <= 4).then_some((count, index, listed))
+    (listed.state <= state::PENDING && listed.speed <= 4).then_some((count, index, listed, more))
 }

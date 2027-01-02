@@ -185,8 +185,11 @@ What a line holds is what the USB supervisor already has of the device: its port
 name, label, identity or size is given for a stick that waits: none was read** (nothing is bound or opened for it, beyond today's rules), so nothing on a
 stick that waits can reach the screen or a name. The question is **one read-only call on an endpoint of the supervisor's own** (not the stick endpoint,
 which `usbread` receives on, so that it is answered while one serves), for the **shell alone** (a capability to send that no program is given), bounded at
-eight sticks, 2 s for the first answer and 0.3 s for each after it. Every answer is checked by the shell (`nacre_stick::list::decode`); when the supervisor does not answer (its `xhci` is
+eight sticks (an answer says when there are more, and `volumes` then says so), 2 s for the first answer and 0.3 s for each after it. Every answer is checked by the shell (`nacre_stick::list::decode`); when the supervisor does not answer (its `xhci` is
 being started again, or there is none), `volumes` says what it knows and no more.
+
+The supervisor cannot wait on the endpoint and on its own events at once, so where it has the endpoint it **wakes every 0.5 s to look at it, also
+while a stick is served** and nothing else happens (before, it slept until its next 3 s look at `xhci`).
 
 ## 5. Aliases
 

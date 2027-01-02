@@ -286,15 +286,18 @@ impl Held<'_> {
 
     /// Which sticks are there, for the shell's question (`nacre_stick::list`): every stick of `records`, what becomes of it, and the ports that are
     /// turned off. Nothing is asked of the system for it: it is the list and the state this program already keeps.
-    fn which(&self, records: &[[u64; 4]], disk: &Disk) -> ([StickListed; list::MOST], usize) {
+    /// The last of what comes back: there are more than the list holds.
+    fn which(&self, records: &[[u64; 4]], disk: &Disk) -> ([StickListed; list::MOST], usize, bool) {
         let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
         let any = self.any_port();
         let disks = !self.boot.image("usbdisk").is_empty();
         let running = matches!(disk, Disk::Running(_) | Disk::Starting(_));
         let mut out = [StickListed::default(); list::MOST];
         let mut count = 0;
+        let mut more = false;
         for r in sticks(records) {
             if count == list::MOST {
+                more = true;
                 break;
             }
             let at = r.place();
@@ -317,15 +320,16 @@ impl Held<'_> {
         // A port that is off has no device listed: it is said by its place, until a device is listed there again.
         let off = (1..=64u32).filter(|port| self.off & 1 << (port - 1) != 0).chain(self.hub_off).chain(self.stick_off.iter());
         for place in off {
-            if count == list::MOST {
-                break;
-            }
             if !sticks(records).any(|r| r.place() == place) {
+                if count == list::MOST {
+                    more = true;
+                    break;
+                }
                 out[count] = StickListed { place, state: list::state::PORT_OFF, ..StickListed::default() };
                 count += 1;
             }
         }
-        (out, count)
+        (out, count, more)
     }
 
     /// The sticks among `records` that may be driven, and how many.
@@ -716,10 +720,10 @@ impl Held<'_> {
             };
             // The stick's file service has been made safe at the shell's asking: it is ended below, outside the borrow of the reports.
             let mut ejecting = false;
-            let (which, which_count) = self.which(&listed.lists.printed[..listed.count], disk);
+            let (which, which_count, which_more) = self.which(&listed.lists.printed[..listed.count], disk);
             if let Some(reports) = &mut self.reports {
                 // The shell's question which sticks are there: answered whoever serves, from the list just read.
-                reports.answer_list(&which[..which_count]);
+                reports.answer_list(&which[..which_count], which_more);
                 deadline = deadline.min(reports.list_wake());
                 let (driver, fat) = match disk {
                     Disk::None => (None, None),
