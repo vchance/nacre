@@ -1184,7 +1184,9 @@ pane; the command `changes` lists it. What a run changed is kept from the look t
 takes when it ends, so panes cost no request.
 
 **When the last window goes** while the windows are shown, the space comes in its place, and not the text, where what is still being typed would
-be a command. If the screen program stops answering, the key leads to the space all the same.
+be a command. Where there is no memory for the space then, the screen program's still picture stays, and the line says why. That happens on a
+machine with 256 MiB when two programs with windows have just ended: each has 2 MiB and its picture, and keeps them until the shell's next
+command. If the screen program stops answering, the key leads to the space all the same.
 
 **What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
 2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. While it is not shown nothing is read and nothing
@@ -1199,6 +1201,14 @@ not the keys. After a second of a command's own work it says "working: Ctrl-C st
 3.7 MiB of it: about two programs of 2 MiB fewer. Where the picture would take more than half of the budget, it is to be made with one pixel a
 dot of the font: 2 MiB for 1920x1080, 3.9 MiB for 2560x1600. Where that is still more than half (a screen just under 1920 wide, whose font has
 one pixel a dot already), there is no space, and the line says that the memory does not suffice.
+
+**Capability places.** The shell has 64, and eight text programs in windows need nearly all that are free: with seven more places taken the
+seventh did not start. The space keeps three while it is not shown: one notification, which the lock and both threads wait on by bits of their
+own; a capability that signals it; and the memory of both stacks, which are one object. The ring of its keys and its picture are made when it is
+shown. A text window's start no longer holds a console of the shell's that nobody was lent. 36 places are free before the first program.
+
+**Time, measured** in the emulator on a hosted runner, not on the laptop: at 1280x716 drawing the space of the boot takes 16 ms (0.16 million
+pixels blended) and copying it whole 46 ms. So it is drawn whole each time, and not only what changed.
 
 **Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up

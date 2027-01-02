@@ -441,12 +441,13 @@ impl Picture {
     /// is more than half of what the shell has. With it the dot's pixels.
     fn new(width: usize, height: usize) -> Option<(Picture, usize)> {
         let scale = font::scale(width);
-        [enlarged(width), scale].into_iter().find_map(|by| {
+        let fine = enlarged(width);
+        [Some(fine), (scale != fine).then_some(scale)].into_iter().flatten().find_map(|by| {
             let (wide, high) = (width / by, height / by);
             let bytes = picture::bytes(wide, high).filter(|&bytes| bytes <= PICTURE.size().min(super::pool() * 4096 / 2))?;
             // Said where a person who looks into it finds it: the console's
             // line says only that the memory does not suffice.
-            let why = |error: &Error|user::println!("shell: no picture of the space, {} pages of {} free: {error:?}", bytes / 4096, super::free_pages());
+            let why = |error: &Error|user::println!("shell: no picture of the space, {} pages: {error:?}", bytes / 4096);
             let memory = allocate(bytes / 4096).inspect_err(why).ok()?;
             if map(memory, PICTURE.at(bytes)).inspect_err(why).is_err() {
                 let _ = delete(memory);
