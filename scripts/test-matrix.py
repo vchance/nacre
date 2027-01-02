@@ -8379,12 +8379,12 @@ def desk_usb_ask_session(screen, size, usb):
     screen.said("console: not used", mark)
     monitor.command("device_del m2")
     screen.said("port 8 device", mark)
-    mark = plug("usb-mouse,id=m3,port=1", "a mouse is on port 5. Use it instead of the one in use? type yes and Enter:")
+    mark = plug("usb-mouse,id=m3,port=2", "a mouse is on port 6. Use it instead of the one in use? type yes and Enter:")
     monitor.type("yes\r")
     screen.said("console: yes: it is used", mark)
-    screen.said("root: usb: port 5: the mouse moves the pointer", mark)
+    screen.said("root: usb: port 6: the mouse moves the pointer", mark)
     # QEMU types on the keyboard that was plugged in last: what is typed now comes from the one asked about.
-    mark = plug("usb-kbd,id=k2,port=2", "a keyboard is on port 6. It can type anything you can. Use it? type yes and Enter:")
+    mark = plug("usb-kbd,id=k2,port=4", "a keyboard is on port 8. It can type anything you can. Use it? type yes and Enter:")
     monitor.type("yes\r")
     time.sleep(3)
     if "yes: it is used" in screen.output()[mark:] or "the keyboard types" in screen.output():
