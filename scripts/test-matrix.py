@@ -8752,6 +8752,71 @@ def run_shell_files(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# What is typed at the shell of a volume of two partitions, boot by boot.
+STRAND_PARTS = ["  partition at 1.0 MiB   32.0 MiB   in use", "  partition at 33.0 MiB   80.0 MiB   in use"]
+STRAND_SCRIPTS = [
+    [
+        (["nacre shell; type help", "> "], "parts\r"),
+        ([" free", *STRAND_PARTS, "> "], "files\r"),
+        (["  fill  27262976 bytes", "> "], "write letter on both\r"),
+        (["wrote 7 bytes"], None),
+    ],
+    [
+        (["nacre shell; type help", "> "], "show letter\r"),
+        (["on both", "> "], "parts\r"),
+        ([*STRAND_PARTS, "> "], None),
+    ],
+]
+
+
+def shell_strand_machine():
+    """`shell_files_machine` on a volume of two partitions
+    (docs/design-strands.md, stage S4)."""
+    return dict(shell_files_machine(), name="x86-full-shell-strand", runner=run_shell_strand,
+                note="types at the shell: the partitions of a volume of two, and a file that outlives QEMU's end")
+
+
+def run_shell_strand(machine, name, log, timeout):
+    """Each boot is ended by killing QEMU, and the host looks at both partitions
+    after it. At last the second is missing: there are no files, and nothing is
+    written."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step, script):
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== {step} =====\n{text}")
+        found = [problem] if problem else []
+        # Root keeps one range more than with one partition.
+        found += expect_lines(text, ()) + check_places(text, machine["places"][1][0] - 1)
+        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
+
+    make_strand(disk)
+    for n, script in enumerate(STRAND_SCRIPTS, 1):
+        boot(f"boot {n}", script)
+        checked = strand_host(disk, "check")
+        if checked.returncode != 0:
+            problems.append(f"boot {n}: nacre-fs check: {(checked.stdout + checked.stderr).decode(errors='replace').strip()!r}")
+    letter = strand_host(disk, "cat", "letter")
+    if letter.returncode != 0 or letter.stdout != b"on both":
+        problems.append(f"on the host the letter reads {letter.stdout!r}")
+    strand_table(disk, here=(True, False))
+    before = strand_parts(disk)
+    boot("without the second", NO_FILES_SCRIPT)
+    if strand_parts(disk) != before:
+        problems.append("without the second: a partition was written")
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
 # docs/making-a-pearl-stick.md: a stick that `nacre-fs mkstick` made is booted, as an image file on the runner; nothing is written
 # to a real disk. The firmware finds the boot file on its FAT32 partition and the kernel starts; the Pearl partition, which the host
 # cuts out, passes `nacre-fs check` before the boot and after it.
@@ -24304,7 +24369,7 @@ def main():
         two_pools_machine(),
         strand_machine(), strand_rewire_machine(),
         crash_machine(),
-        shell_files_machine(),
+        shell_files_machine(), shell_strand_machine(),
         desk_machine(),
         desk_windows_machine(),
         desk_text_machine(),
