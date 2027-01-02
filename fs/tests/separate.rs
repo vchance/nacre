@@ -748,6 +748,108 @@ fn a_move_without_room_waits_for_it() {
     assert!(all(&mut fs) == before && fs.scrub().unwrap().errors.is_empty());
 }
 
+/// Programs write over single chunks of a large file, each in another leaf of
+/// the tree, and take files away, which may use the room that the move of a part
+/// waits for. Nobody waits for durability. The volume is full but for a little
+/// more each time, and the move is near its end: before that, what is kept back
+/// for it is more than these leaves take. No step and no checkpoint runs out.
+#[test]
+fn chunks_in_many_leaves_and_removals_near_the_end_of_a_move() {
+    // More leaves than the reserve has room for.
+    const LEAVES: u64 = 60;
+    let mut fs = fresh(8192);
+    let root = fs.root();
+    let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, "long", 12)).unwrap();
+    for at in (0..LEAVES * 100).step_by(50) {
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(at, 50 * BLOCK))).unwrap();
+    }
+    for n in 0..30 {
+        put(&mut fs, &format!("s{n}"), &pattern(n, BLOCK)).unwrap();
+    }
+    let id = fs.parts()[0].id;
+    join(&mut fs, MemDevice::new(9000), 2);
+    fs.separate(&id).unwrap();
+    for left in if common::short() { vec![40] } else { vec![300, 120, 40, 10] } {
+        while fs.separation().is_some_and(|s| s.state == PartState::Leaving && s.left > left) {
+            assert_eq!(fs.move_some(Slice { blocks: 8, pieces: 4 }).unwrap(), Moving::More);
+        }
+        fs.checkpoint().unwrap();
+        // Nothing old is left that could be given up, and the rest is filled.
+        let images = |fs: &Fs<MemDevice>| fs.devices().map(|dev| dev.image().to_vec()).collect::<Vec<_>>();
+        let open = |images: &[Vec<u8>]| {
+            let devices = images.iter().map(|image| MemDevice::from_image(image.clone())).collect();
+            Fs::open_parts(devices, OpenOptions::default()).unwrap()
+        };
+        let mut full = open(&images(&fs));
+        for commit in full.commits().unwrap().iter().map(|commit| commit.sequence).collect::<Vec<_>>() {
+            if commit != full.head() {
+                full.drop_commit(commit).unwrap();
+            }
+        }
+        let (mut fill, mut size) = (0, 64 * BLOCK);
+        while size >= BLOCK {
+            match put(&mut full, &format!("fill{fill}"), &pattern(fill, size)) {
+                Ok(()) => fill += 1,
+                Err(Error::NoSpace) => size /= 2,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        let full = images(&full);
+        assert!(fill > 30, "{fill}");
+        let (mut let_in, mut refused, mut moved) = (0, 0, 0);
+        // The smallest go first: they are single blocks, where no node fits. With
+        // all of them gone there is room for every change.
+        for gone in (0..30).chain([fill]) {
+            let mut fs = open(&full);
+            for n in 0..gone {
+                with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("fill{}", fill - 1 - n))).unwrap();
+            }
+            let context = format!("{left} left, {gone} of {fill} gone, {:?}, {} free", fs.separation(), fs.info().free_blocks);
+            // Near the end, and not over it.
+            let near = fs.separation().is_some_and(|s| s.state == PartState::Leaving && s.left <= left && s.left > 0);
+            assert!(near, "{context}");
+            let mut done = 0;
+            for leaf in 0..LEAVES {
+                match with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &file, leaf * 100 * BLOCK as u64, &pattern(leaf + 7, BLOCK))) {
+                    Ok(()) => done += 1,
+                    Err(Error::NoSpace) => break,
+                    Err(error) => panic!("{context}: write {done}: {error:?}"),
+                }
+            }
+            for n in 0..gone % 4 {
+                match with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))) {
+                    Ok(()) | Err(Error::NoSpace) => {}
+                    Err(error) => panic!("{context}: removal {n} after {done}: {error:?}"),
+                }
+            }
+            for step in 0.. {
+                let moving = fs.move_some(Slice::default()).unwrap_or_else(|e| panic!("{context}: step {step} after {done}: {e:?}"));
+                assert!(moving != Moving::NoRoom || !fs.unsaved(), "{context}");
+                moved += u64::from(moving == Moving::Done);
+                if moving != Moving::More {
+                    break;
+                }
+                assert!(step < 10_000, "{context}: it does not end");
+            }
+            fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint after {done}: {e:?}"));
+            for leaf in 0..done {
+                let found = fs.read(None, &file, leaf * 100 * BLOCK as u64, BLOCK).unwrap();
+                assert!(found == pattern(leaf + 7, BLOCK), "{context}: leaf {leaf} of {done}");
+            }
+            sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            refused += u64::from(done < LEAVES);
+            if gone == fill {
+                let_in = done;
+            }
+        }
+        println!("{left} left: {fill} files fill it; {refused} of 31 refused a change, {let_in} let in with all of them gone, {moved} moves done");
+        // The moves come to their end, and with 40 left, the level every form of
+        // this test has, there are cases on both sides of the edge. Further from
+        // the end that is not asked: with 300 left none was refused.
+        assert!(let_in == LEAVES && moved == 31 && (left != 40 || refused > 0), "{left} left: {let_in} let in, {refused} refused, {moved} done");
+    }
+}
+
 /// Of one chunk a block has decayed in the original and another in the copy. The
 /// good one of each is kept.
 #[test]
