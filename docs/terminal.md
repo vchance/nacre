@@ -263,6 +263,12 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `copy <file> <folder>/` | The same, into a folder, keeping its name |
 | `copy <file> <file> NAME:` | Up to 16 files to a stick, only in the kernel `full-save` (below) |
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
+| `parts` | The partitions the pool is made of, and those of its drive that may join it (`docs/design-strands.md`) |
+| `join NAME <number>` | Makes that partition a part of the pool called NAME. What is in the partition is lost; you type its size and `JOIN` |
+
+`join` works while programs run, and changes none of their files. Afterwards the pool needs all its partitions. If the
+answer is that nobody knows whether the partition joined (the driver or the file service ended in the middle), `parts` says
+what the pool is made of; a partition that is not in it can be tried again after the next start.
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
 from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.
