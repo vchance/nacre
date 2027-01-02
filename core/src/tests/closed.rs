@@ -203,3 +203,78 @@ fn a_receiver_waiting_with_only_a_send_capability_left_is_woken() {
     assert_eq!(rig.call(s, call::SEND, [to_send, 1, NONE, 0]), failed(status::TIMED_OUT));
     rig.check();
 }
+
+/// A second thread of `q`'s domain, started: its slot.
+fn beside(rig: &mut Rig, q: usize) -> usize {
+    let cap = rig.ok(q, call::THREAD_CREATE, [BUDGET_SLOT as u64, NO_SLOT, 0, 0])[1];
+    let object = rig.object_in(q, cap).expect("a thread");
+    let t = match rig.scheduler.global().objects.get(object) {
+        Some(&crate::object::Object::Thread { slot, .. }) => slot,
+        _ => panic!("not a thread"),
+    };
+    let entry = crate::space::USER_BASE as u64 + 0x40;
+    rig.ok(q, call::THREAD_START, [cap, entry, entry + 0x10_0000, 0]);
+    let id = rig.scheduler.id(t);
+    assert!(rig.world.take_run(id).is_some(), "queued");
+    t
+}
+
+/// `q` moves the capability in its slot `moved` to `r` over the endpoint both
+/// have in slot 0, and `r`, whose reply object is in slot 1, deletes it.
+fn moved_and_deleted(rig: &mut Rig, q: usize, r: usize, moved: u64) {
+    assert_eq!(rig.call(r, call::RECEIVE, [1 << 16 | 1 << 32, 0, NONE, NEVER]), Outcome::Blocked);
+    let sent = rig.call(q, call::SEND, [0, info::MOVE, slots(&[moved]), NEVER]);
+    assert!(matches!(sent, Outcome::Reply([status::OK, ..])), "{sent:?}");
+    rig.check();
+    assert!(rig.woken(r).is_some(), "it has the capability");
+    let landed = rig.answer(r)[2] & 0xffff;
+    rig.ok(r, call::DELETE, [landed, 0, 0, 0]);
+    rig.check();
+}
+
+/// Domain `q`, with a reply object in slot 1, makes an object of kind `what`;
+/// its other thread makes the call `wait` says of the object's slot, and
+/// blocks; and the one capability to the object is moved away and deleted.
+/// What the thread was woken with.
+fn moved_away(what: u64, wait: impl Fn(u64) -> (u64, [u64; 4])) -> Option<[u64; 3]> {
+    let mut rig = Rig::new(BIG);
+    let way = rig.endpoint();
+    let r = process(&mut rig, &[(way, rights::RECEIVE)]);
+    let q = process(&mut rig, &[(way, rights::SEND | rights::GRANT)]);
+    let object = rig.ok(q, call::CREATE, [BUDGET_SLOT as u64, what, 0, 0])[1];
+    let t = beside(&mut rig, q);
+    let (number, args) = wait(object);
+    assert_eq!(rig.call(t, number, args), Outcome::Blocked);
+    moved_and_deleted(&mut rig, q, r, object);
+    rig.woken(t)
+}
+
+#[test]
+fn a_thread_waits_on_a_notification_that_its_domain_moves_away() {
+    let woken = moved_away(abi::kind::NOTIFICATION, |slot| (call::WAIT, [slot, 0, 0, NEVER]));
+    assert_eq!(woken, Some(GONE));
+}
+
+#[test]
+fn a_thread_receives_from_an_endpoint_that_its_domain_moves_away() {
+    let woken = moved_away(abi::kind::ENDPOINT, |slot| (call::RECEIVE, [slot | 1 << 16, 0, NONE, NEVER]));
+    assert_eq!(woken, Some(GONE));
+}
+
+#[test]
+fn a_thread_sends_to_an_endpoint_that_its_domain_moves_away() {
+    let woken = moved_away(abi::kind::ENDPOINT, |slot| (call::SEND, [slot, 1, NONE, NEVER]));
+    assert_eq!(woken, Some(GONE));
+}
+
+#[test]
+fn a_thread_receives_with_a_reply_object_that_its_domain_moves_away() {
+    let mut rig = Rig::new(BIG);
+    let (way, own) = (rig.endpoint(), rig.endpoint());
+    let r = process(&mut rig, &[(way, rights::RECEIVE)]);
+    let q = process(&mut rig, &[(way, rights::SEND | rights::GRANT), (own, rights::RECEIVE)]);
+    let t = beside(&mut rig, q);
+    assert_eq!(rig.call(t, call::RECEIVE, [1 | 2 << 16, 0, NONE, NEVER]), Outcome::Blocked);
+    moved_and_deleted(&mut rig, q, r, 2);
+    assert_eq!(rig.woken(t), Some(GONE));
+}
