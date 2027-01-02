@@ -183,12 +183,13 @@ supervisor's own list (`nacre_stick::list`, `docs/plan-more-programs.md` 5.2):
 
 What a line holds is what the USB supervisor already has of the device: its port, and the maker's and the product's numbers the device says of itself. **No volume
 name, label, identity or size is given for a stick that waits: none was read** (nothing is bound or opened for it, beyond today's rules), so nothing on a
-stick that waits can reach the screen or a name. The question is **one read-only call on an endpoint of the supervisor's own** (not the stick endpoint,
-which `usbread` receives on, so that it is answered while one serves), for the **shell alone** (a capability to send that no program is given), bounded at
+stick that waits can reach the screen or a name. The question is **one read-only call on the stick endpoint**, which the supervisor alone receives on
+(a stick's reader has an endpoint of its own, whose capability the supervisor hands the shell: `docs/plan-more-programs.md` 5.2), so that it is answered
+while one serves; for the **shell alone** (a capability to send that no program is given), bounded at
 eight sticks (an answer says when there are more, and `volumes` then says so), 2 s for the first answer and 0.3 s for each after it. Every answer is checked by the shell (`nacre_stick::list::decode`); when the supervisor does not answer (its `xhci` is
 being started again, or there is none), `volumes` says what it knows and no more.
 
-The supervisor cannot wait on the endpoint and on its own events at once, so where it has the endpoint it **wakes every 0.5 s to look at it, also
+The supervisor cannot wait on the endpoint and on its own events at once, so it **wakes every 0.5 s to look at it, also
 while a stick is served** and nothing else happens (before, it slept until its next 3 s look at `xhci`).
 
 ## 5. Aliases
@@ -386,13 +387,13 @@ Something in the port that cannot be read is listed too, with no name and the re
   (`docs/design-pearl-sticks.md` 5; decided by the owner's coordinator for PS2a). Why: a Pearl partition is a pool of
   the file service's own kind, not FAT, so the stick's reader (which parses hostile FAT) does not speak for it and
   the shell must reach the service that does. It is one send-and-grant capability on that service's endpoint,
-  badged for the shell, which the root task derives for each `OPEN` on the stick endpoint (answer `Pearl`) and
+  badged for the shell, which the root task derives for each `TAKE` on the stick endpoint (answer `Pearl`) and
   revokes when the stick or its service goes; the shell keeps one at a time (`user::stick::grant`). It reaches
   nothing but that stick's partition, which the service was given as a read-only range of the driver alone. The
   shell treats it as it treats a FAT stick today, and more strictly for now: read-only, no program is started
   from it or handed folders of it, nothing is copied from it (`show` and `list` only). Two protocols never share
-  one endpoint: the stick endpoint still speaks the reader's protocol, and its `OPEN` answers `Pearl` with the
-  grant instead of a session. A name is text.
+  one endpoint: the stick endpoint is the supervisor's, and its `TAKE` answers `Pearl` with the grant instead of
+  a way to a reader. A name is text.
 - **Writing to a stick stays off in `full`.** Nothing in it holds a way to do it,
   whatever the shell says. `docs/design-stick-write.md`, accepted 2026-12-31, is for a
   kernel of its own, `full-save`: its command is `copy`, and its rules (the mark
