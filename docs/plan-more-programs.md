@@ -83,7 +83,7 @@ left entries on several cores (`timer.rs:6-11`).
 | Domain number in 8 bits | `records.rs:91`, `object.rs:259`, `:216` | Fits to 254 | Wider |
 | Records of waiting CPU numbers, 4 a domain | `priority.rs:115-123` | Array | In the domain's page |
 | **By thread** | | | |
-| `u64` masks: `faulted`, `working`, `budgeted`, `throttled`, `overrun_pending`, `awaited_by`, `involved`, `retimed`, `took`, `homed` | `scheduler.rs:1088-1120`, `:649`; `donation.rs:155-170` | A flag in the record for "is this one"; a list where the kernel asks "which ones" (K6) | same |
+| `u64` masks: `faulted`, `working`, `budgeted`, `throttled`, `overrun_pending`, `awaited_by`, `involved`, `retimed`, `took`, `homed` | `scheduler.rs:1088-1120`, `:656`; `donation.rs:155-170` | A flag in the record for "is this one"; a list where the kernel asks "which ones" (K6) | same |
 | Thread numbers of 8 bits, 255 = nobody | `donation.rs:84`, `:143-162` | 16 bits | The record's place |
 | Scans for "the threads of this domain" | `scheduler.rs:3286`, `:3917`, `priority.rs:1061` | The domain's list of threads | same |
 | Scans for "who pays", "who allocates", "who waits for a stop" | `teardown.rs:400-440`, `:513-524` | A list a budget; a waiter list a thread | same |
@@ -97,7 +97,7 @@ left entries on several cores (`timer.rs:6-11`).
 | Thread places for freeing a domain | `scheduler.rs:4188`, `:4211` | As now, one kept a dying domain | The dying domain's own page |
 | **Both** | | | |
 | A share's counts: 8 bits each, 255 most | `object.rs:140-187`, `abi/src/lib.rs:1313-1331` | 64 and 255 fit: **no new form** | A wider form (section 7) |
-| 1,024 endpoints, notifications, replies for everybody | `scheduler.rs:798-817` | Counted by budget, and larger (K5; 2.4) | In the object |
+| 1,024 endpoints, notifications, replies for everybody | `scheduler.rs:841-864` | Counted by budget, and larger (K5; 2.4) | In the object |
 | Tests under Loom and Miri | `scheduler.rs:100-115` | Stay small (4 and 8 or 16) | |
 
 Boot checks: `object.rs:197-207` ties the numbers to `abi::limits`, and the root task compares them at its start
@@ -179,8 +179,9 @@ Shares stay in group D. Without them a program with much memory could still fill
 
 ### 4.1 Domains and threads
 
-By the shares in `root.rs:240-290` *(code)*, which are what has to fit. Threads include the 4 kept for one restart. Real use is lower;
-nobody has written it down (`design-program-limits.md` 9), and K0 does.
+By the shares in `root.rs:240-290` *(code)*, which are what has to fit. Threads include the 4 kept for one restart. Real use is
+probably lower. The test kernels already print it (`slots:` lines, feature `slots-report`, `object.rs:1735-1775`), but no note has the
+numbers and the logs of the last six daily runs do not show them; K0 writes them down.
 
 | Case | Domains | Threads | `xhci` sessions |
 |---|---|---|---|
@@ -344,7 +345,7 @@ Sizes are in lines with tests, all *(guess)*; for comparison #127 (64 places) wa
 | Step | What | Useful by itself | Tests | Size |
 |---|---|---|---|---|
 | **Group A** | | | | |
-| K0 | Work counters for each hold. A boot line with the most domains, threads and IPC objects each share ever used. D and T as build settings of the host tests | Real numbers in place of guesses; shares can be cut | Host; the line in existing boots | 500 |
+| K0 | Work counters for each hold. The `slots:` lines of the test kernels collected into a table, with IPC objects added. D and T as build settings of the host tests | Real numbers in place of guesses; shares can be cut | Host; the line in existing boots | 500 |
 | K1 | A ring of holders on each object; the sweeps of `make_dead`, `detach_ending`, the payer's end use it; a mark for doomed budgets | `DESTROY` of an object is short | Old sweep as reference after each call of each host test; random operations; Loom: a capability made in a shared section against a destroy; fuzzer | 1,500 |
 | K2 | `DELETE` hands up 128 children a hold, as a domain's end does (`tree.rs:191`) | The longest hold of `DELETE` falls from 2,127 to 128 | Host; Loom against `REVOKE` and `DESTROY` | 300 |
 | K3 | Who can answer a fault: counts of live and of waiting threads a domain, the endpoint's ring of receivers. Only a ring of faulted handlers needs the search, done in steps | The worst hold of the kernel goes | Old search as reference; the model in `tests/fault_model.rs`; Loom: last receiver goes while a fault is queued | 1,800 |
