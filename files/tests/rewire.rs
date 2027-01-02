@@ -10,6 +10,7 @@ use std::rc::Rc;
 use nacre_files::attach::{self, Attachment, Caller, Facts, Verdict};
 use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_HANDLE, kind, op, status};
 use nacre_files::service::{Clock, Config, RewireError, Service};
+use nacre_fs::format::{Geometry, Label};
 use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevice, Retention, Rights, Stamp, WallClock};
 
 const BLOCK: usize = 4096;
@@ -1302,4 +1303,42 @@ fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
     assert!(report.ok(), "{:?}", report.errors);
     let on_second = fs.live_runs().unwrap().iter().filter(|run| run.address >= second).count();
     assert!(on_second > 0, "nothing lies on the second");
+}
+
+/// A partition that has the volume's label and is no part of it (a joining that
+/// was cut) keeps the volume from no writes after a driver's restart, as it does
+/// not at the start, even if it takes none itself. A part that takes none does.
+#[test]
+fn a_partition_left_over_judges_nothing_when_the_driver_is_replaced() {
+    let mut rig = Rig::new();
+    let slot = rig.open();
+    rig.file(slot, "before", b"one");
+    let mut block = vec![0u8; BLOCK];
+    rig.driver.read(0, &mut block).unwrap();
+    let mut label = Label::decode(&block).unwrap();
+    (label.part, label.blocks) = ([8; 16], 300);
+    let left = Drive::new(300);
+    for at in Geometry::new(300).unwrap().labels() {
+        left.borrow_mut().stable.write(at, &label.encode(), true).unwrap();
+    }
+    let mut round = |rig: &mut Rig, part_reads_only: bool| {
+        // Found by a change, which goes to the drive.
+        rig.lose_after(0);
+        let _ = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 4, kind::FILE], b"lost");
+        rig.service.take_interrupted();
+        assert!(rig.service.detached());
+        rig.driver = Driver { read_only: part_reads_only, ..rig.driver.replaced() };
+        let beside = Driver { read_only: true, lost: rig.driver.lost.clone(), budget: rig.driver.budget.clone(), ..Driver::on(left.clone()) };
+        rig.service.rewire_parts(vec![rig.driver.clone(), beside], true).unwrap();
+        let fs = rig.service.fs().unwrap();
+        assert_eq!((fs.parts().len(), fs.aside()), (1, vec![[8; 16]]));
+        fs.info().read_only
+    };
+    for n in 0..2 {
+        assert!(!round(&mut rig, false), "{n}");
+        rig.file(slot, &format!("after{n}"), b"two");
+    }
+    assert!(round(&mut rig, true));
+    // And it stays so on a driver that takes writes again.
+    assert!(round(&mut rig, false));
 }

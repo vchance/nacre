@@ -465,12 +465,17 @@ fn a_missing_report_sets_the_latch_and_unreleased_badges_are_retried() {
         pending.push(badge);
     }
     assert_eq!(pending.len(), 3);
-    assert_eq!(pending.retry(|b| b == 11), 2);
+    assert_eq!(pending.retry(|b| Some(b == 11)), 2);
     let mut seen = [0u64; 4];
     let mut n = 0;
-    assert_eq!(pending.retry(|b| { seen[n] = b; n += 1; false }), 2);
+    assert_eq!(pending.retry(|b| { seen[n] = b; n += 1; Some(false) }), 2);
     assert_eq!(&seen[..n], &[10, 12]);
-    assert_eq!(pending.retry(|_| true), 0);
+    // No answer: nothing more is asked, and what was not asked is kept.
+    pending.push(13);
+    let mut asked = 0;
+    assert_eq!(pending.retry(|b| { asked += 1; if b == 10 { Some(true) } else { None } }), 2);
+    assert_eq!(asked, 2);
+    assert_eq!(pending.retry(|_| Some(true)), 0);
     assert!(pending.is_empty());
     for badge in 0..20 {
         pending.push(badge);

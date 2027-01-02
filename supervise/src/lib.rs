@@ -507,7 +507,8 @@ impl Pending {
     /// Badges kept. A client is one instance at a time, with a session for each
     /// partition of its volume, four at most, so a handful is plenty;
     /// when full the oldest is dropped (its session is replaced by the next
-    /// release of the same driver, or dies with the driver).
+    /// release of the same driver, or dies with the driver). A badge is put
+    /// here before its release is asked for: that too may drop the oldest.
     pub const MOST: usize = 16;
 
     /// None kept.
@@ -528,13 +529,18 @@ impl Pending {
         self.len += 1;
     }
 
-    /// Tries `release` for each kept badge; those it answers `true` for are
-    /// let go. Returns how many are left.
-    pub fn retry(&mut self, mut release: impl FnMut(u64) -> bool) -> usize {
+    /// Tries `release` for each kept badge; those it answers `Some(true)` for
+    /// are let go. After a `None`, no answer, the rest are kept unasked: the
+    /// driver serves one call at a time, and would answer none of them
+    /// either. Returns how many are left.
+    pub fn retry(&mut self, mut release: impl FnMut(u64) -> Option<bool>) -> usize {
         let mut kept = 0;
+        let mut answers = true;
         for i in 0..self.len {
             let badge = self.badges[i];
-            if !release(badge) {
+            let released = if answers { release(badge) } else { None };
+            answers &= released.is_some();
+            if released != Some(true) {
                 self.badges[kept] = badge;
                 kept += 1;
             }
