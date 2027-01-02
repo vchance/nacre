@@ -1585,6 +1585,9 @@ fn a_move_goes_on_after_every_loss_of_the_driver() {
                 if file != 0 && rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 5000], &value).0 == status::OK {
                     confirmed.insert(name, value);
                 }
+                if file != 0 {
+                    rig.call(slot, op::RELEASE, [file, 0, 0, 0], &[]);
+                }
             }
             if rig.service.detached() {
                 losses += 1;

@@ -113,7 +113,8 @@ impl<D: BlockDevice + Clone> Service<D> {
         fs.set_time_kind(self.time_said);
         let before = fs.checkpointed();
         let done = change(fs);
-        let failed = self.settle(before, self.last_checkpoint);
+        // A read that fails does not fail the pool, and may be the driver's end.
+        let failed = self.settle(before, self.last_checkpoint) || (done.is_err() && self.note_loss());
         self.changed = true;
         match done {
             Ok(()) => Separated::Done,
@@ -181,7 +182,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let moved = fs.move_some(Slice::default());
         // Its partition is closed here; the caller has the other end of it.
         drop(fs.take_separated());
-        let failed = self.settle(before, now);
+        let failed = self.settle(before, now) || (moved.is_err() && self.note_loss());
         self.changed = true;
         self.pace.began.get_or_insert((now, left));
         let at_work = now.saturating_sub(self.pace.asked) < AT_WORK_NS;

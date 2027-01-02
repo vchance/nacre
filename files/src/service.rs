@@ -1006,15 +1006,22 @@ impl<D: BlockDevice + Clone> Service<D> {
         if info.failed {
             // The driver is gone, not the pool: opening it again on the same
             // device would only fail and lose what a new driver can read.
-            if fs.devices().any(D::lost) {
-                self.detached = true;
-                self.loss_read_only = info.read_only;
-                self.lost_at = Some((info.pool, info.sequence));
+            if self.note_loss() {
                 return true;
             }
             self.recover();
         }
         info.failed
+    }
+
+    /// Whether the driver is gone; then the service waits for another.
+    fn note_loss(&mut self) -> bool {
+        let Some(fs) = self.fs.as_ref().filter(|fs| fs.devices().any(D::lost)) else { return false };
+        let info = fs.info();
+        self.detached = true;
+        self.loss_read_only = info.read_only;
+        self.lost_at = Some((info.pool, info.sequence));
+        true
     }
 
     /// Whether the driver was lost under the pool and nothing is done until
