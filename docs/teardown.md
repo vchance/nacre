@@ -43,6 +43,15 @@ be charged to it, and `DESTROY` of it again continues the same work. A
 destroyed domain stops running in the first steps, so it cannot create more
 while the rest is reclaimed.
 
+Each object has a list of the capabilities in tables that name it, through
+their nodes of the derivation tree (`Tree::join`), so that destroying it reads
+those and no table. At most 64 of them are made dead in a hold (`DEAD_BATCH`).
+Between two such holds the others still work: their holders may use, copy, move
+or delete them. The object goes when the list is empty, and every step first
+does again what it does for the object's kind (who waits is told, a mapping
+made meanwhile is removed). A `DESTROY` is answered when its budget's own list
+is empty too.
+
 ## 4. Rules
 
 - A budget cannot be destroyed by destroying its own parent's child out of

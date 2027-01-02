@@ -63,7 +63,7 @@ use mapping::{Drops, Freeing, MapWork, RegionWork};
 /// domains' I/O ports it changes by that. More than there are capabilities in
 /// the calls that get in between two holds. One under loom, so that the models
 /// interleave calls between them.
-pub(super) const DEAD_BATCH: usize = if cfg!(loom) { 1 } else { 64 };
+pub const DEAD_BATCH: usize = if cfg!(loom) { 1 } else { 64 };
 const PORTS_BATCH: usize = if cfg!(loom) { 1 } else { 16 };
 
 /// What a thread doing a `DESTROY` has left to do. It holds a reference to the

@@ -5247,3 +5247,35 @@ fn loom_a_limits_set_racing_a_split_of_the_parent() {
         assert_eq!(slots_left(&s, budget), before, "every count is back, once");
     });
 }
+
+/// A holder copies its capability to an object on one core while the budget
+/// that paid for the object is destroyed on another, a capability a hold: the
+/// copy is made before, between two holds, or not at all. Whichever, when the
+/// `DESTROY` has returned no capability names the object, and its list of
+/// holders and the tables agreed after every hold (`make_dead`).
+#[test]
+fn loom_a_copy_racing_the_destroy_of_what_it_copies() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, _) = world();
+        let (m, x, sub, _, object) = lent_budget(&s, budget);
+        let made = made(&s, m, call::CREATE, [sub, kind::NOTIFICATION, 0, 0]);
+        let notification = s.capability_of(s.domain_of(m), made).unwrap().object;
+        let held = s.give(s.domain_of(m), made, s.domain_of(x), rights::ALL);
+        let other = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, x, 1, call::DERIVE, args([held, rights::ALL, 0, 0])))
+        };
+        let destroyed = syscall(&s, m, 0, call::DESTROY, args([sub, 0, 0, 0]));
+        assert!(matches!(destroyed, Done::Ran([status::OK, ..])), "{destroyed:?}");
+        let copied = other.join().unwrap();
+        assert!(matches!(copied, Done::Ran([status::OK | status::GONE, ..])), "{copied:?}");
+        assert!(s.global().objects.get(notification).is_none());
+        assert!(s.global().objects.get(object).is_none());
+        for slot in 0..crate::cap::SLOTS as u64 {
+            let named = s.capability_of(s.domain_of(x), slot);
+            assert!(named.is_none_or(|c| c.object != notification), "slot {slot}");
+        }
+        s.check_waits();
+    });
+}

@@ -47,6 +47,7 @@ use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod dma;
 
 mod teardown;
+pub use teardown::DEAD_BATCH;
 use teardown::{End, Work};
 
 mod allocate;
