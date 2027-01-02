@@ -177,7 +177,7 @@ macro_rules! on_a_large_stack {
 on_a_large_stack! {
 /// Every call that is not plain IPC takes the lock of every capability table,
 /// each of which may have to wait for a message in progress; and looks at
-/// every thread for what is pending and at every domain for what is unmapped.
+/// every thread for what is pending. At no domain: none owes a shootdown.
 #[test]
 fn a_call_that_finds_nothing_to_do() {
     let (mut rig, p) = one();
@@ -186,7 +186,7 @@ fn a_call_that_finds_nothing_to_do() {
     });
     row("the smallest hold: locks", did.locks, D + 6);
     row("the smallest hold: threads", did.threads, 4 * T + 6);
-    row("the smallest hold: domains", did.domains, D);
+    row("the smallest hold: domains", did.domains, 0);
 }
 
 /// Every slot of every table is read to find who holds the object.
@@ -304,8 +304,7 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
 
 /// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
 /// for the ones that go: 17 objects each where all are as deep as can be. To end
-/// one looks at every domain besides, three times for what it asked or paid
-/// for, and each hold once for what is unmapped.
+/// one looks at every domain twice besides, for what it asked and what it gave.
 #[test]
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
@@ -313,13 +312,12 @@ fn a_step_of_a_destroy() {
     others_deep_down(&mut rig, p, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY: domains", did.domains, 4 * D + 16);
+    row("a step of a DESTROY: domains", did.domains, 2 * D + 16);
     row("a step of a DESTROY: objects", did.objects, 17 * 16 + 32);
 }
 
 /// The same where nothing runs on the budget: the pass over the domains, then
-/// its objects. The last reference to one and the end of the hold each look at
-/// every domain for what is unmapped.
+/// its objects.
 #[test]
 fn a_step_of_a_destroy_that_ends_nothing() {
     let (mut rig, p) = one();
@@ -327,7 +325,7 @@ fn a_step_of_a_destroy_that_ends_nothing() {
     made(&mut rig, p, sub, kind::REPLY, 0);
     others_deep_down(&mut rig, p, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY that ends nothing: domains", did.domains, 2 * D + 16);
+    row("a step of a DESTROY that ends nothing: domains", did.domains, 16);
     row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 32);
 }
 
@@ -358,9 +356,7 @@ fn a_destroy_of_a_smaller_budget_that_finishes_a_larger_one() {
     // caller's own, adds 2T for who else destroys it: the others go with their
     // last capability and look at no thread.
     row("a DESTROY that finishes a larger one: threads", did.threads, 14 * T + 24);
-    // Once for each budget that goes, for what is unmapped, and twice besides.
-    let depth = abi::budget::MAX_DEPTH as usize;
-    row("a DESTROY that finishes a larger one: domains", did.domains, (depth + 2) * D + 1);
+    row("a DESTROY that finishes a larger one: domains", did.domains, D + 1);
     row("a DESTROY that finishes a larger one: objects", did.objects, 740);
 }
 

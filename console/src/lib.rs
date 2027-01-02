@@ -19,6 +19,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod ask;
 pub mod bar;
 pub mod clipboard;
 pub mod date;
