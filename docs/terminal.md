@@ -268,7 +268,8 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 
 `join` works while programs run, and changes none of their files. Afterwards the pool needs all its partitions. If the
 answer is that nobody knows whether the partition joined (the driver or the file service ended in the middle), `parts` says
-what the pool is made of; a partition that is not in it can be tried again after the next start.
+what the pool is made of. After the next start a partition that is not in it can be tried again, if `parts` then lists it
+among those that may join. One that was cut in the last moment before it joined is not listed, and stays as it is for now.
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
 from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.
