@@ -3305,4 +3305,5 @@ fn victim() -> Refused {
 const _: () = assert!(user::mapping::apart(&[
     &[POOL_AT, BUFFERS_AT, DISK_AT, BOOT_ID_AT, SECOND_STACK_AT, FRAME, VERSION_STACK],
     user::files::SPOTS,
+    user::spawn::SPOTS,
 ]));
