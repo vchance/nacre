@@ -265,10 +265,20 @@ What `help` shows where there are files and USB (`console/src/shell.rs`):
 | `volumes` | What volumes there are, and their names (`docs/design-volumes.md`) |
 | `parts` | The partitions the pool is made of, and those of its drive that may join it (`docs/design-strands.md`) |
 | `join NAME <number>` | Makes that partition a part of the pool called NAME. What is in the partition is lost; you type its size and `JOIN` |
+| `separate NAME <number>` | Takes that partition out of the pool. What it holds moves to the others; `parts` says how far it is |
+| `separate NAME stop` | Lets it stay after all |
 
 `join` works while programs run, and changes none of their files. Afterwards the pool needs all its partitions. If the
 answer is that nobody knows whether the partition joined (the driver or the file service ended in the middle), `parts` says
 what the pool is made of; a partition that is not in it can be tried again after the next start.
+
+`separate` needs room in the other partitions for all that the one holds, old versions included, and says what is missing.
+It goes on by itself, also after `off`, a power cut or an end of the file service, and makes room for programs: while they
+use files it moves a small piece twenty times a second. Programs have less room until it is done, and `separate` says how
+much before you type `yes`; if they fill it, old versions go sooner. Where blocks of the leaving partition do not read,
+everything else is moved and the partition waits. `separate NAME <number> give-up` lets it leave without them: the files
+and old versions that had them stay and give an error there. It does not say yet which files they are; `nacre-fs` on
+another computer does. What is left in the partition is not wiped.
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
 from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.

@@ -414,6 +414,7 @@ A flush covers the whole drive (`docs/filesystem.md` 4.3, rule 7) *(read)*, so o
 | The file service | Started again, as today, with the ranges of all parts and of a partition that was being joined. That one may have no label yet: then it is left out, and nothing is written to it. The root on the disk says what counts. A move goes on. Open work and `undo` are lost as in any crash of the service today; joining and separating add no case |
 | The driver | `REWIRE` with all ranges, or none. The service flushes, opens the volume, and goes on. Lost before the checkpoint that joins: the service says that it has not joined and holds nothing of the partition. Lost in that checkpoint: the partition stays noted, and the rewire finds out |
 | The root task gets no answer to a join | It does not guess: the partition stays noted as one that may be a part, until the next start, and the shell says that it is not known and to look with `parts`, which asks the file service. It takes a range back only when the service has said that it holds nothing of the partition |
+| A partition has left, or was to join and did not, and the service still has it | The service signals the root task, which asks which one it is. The service closes it with that answer; then the root task takes back its range and its session at the driver, and it may join again. The service does the same after a start and after a rewire, so an end in the middle leaves nothing behind |
 | The machine | 4 and 5.2 |
 
 **At a start** the storage manager, which reads the partition table today, also reads the labels of the **Nacre** partitions
@@ -453,16 +454,17 @@ What is in partition 4 now is LOST. No file of NACRE-4F2A is changed.
 From then on all its partitions are needed: if one is deleted by another system, all files are lost.
 Type the size of partition 4, 30.0 GiB, then JOIN:
 > separate NACRE-4F2A 5
-16.9 GiB move from partition 5 to partition 4, which has 29.5 GiB free. About 10 minutes, longer if programs use the disk.
+16.9 GiB move from partition 5 to the others, which have 29.5 GiB free.
 Everything goes on meanwhile. Programs have 12.0 GiB until it is done: if they fill that, old versions go sooner.
-Stop with: separate NACRE-4F2A stop
-Type yes:
+parts says how far it is. Stop it with: separate NACRE-4F2A stop
+Type yes to begin:
 > parts
 NACRE-4F2A   30.0 GiB, 12.6 GiB free
   partition 4   30.0 GiB   in use
-  partition 5   20.0 GiB   leaving: 6.2 of 16.9 GiB moved, about 6 minutes
+  partition 5   20.0 GiB   leaving: 10.7 GiB still to move, about 6 minutes
 ```
 
+- How long it takes is said by `parts`, from what was moved so far; before it begins nothing was measured.
 - Too little room: `Partition 5 holds 16.9 GiB and the others have 9.0 GiB free: 7.9 GiB are missing. Nothing was changed.`
 - Only the console asks. A program that the shell runs cannot join or separate.
 - `volumes`, `files`, `copy` and `run` know one volume. Free space is one number. **In the coming UI a strand is one volume
