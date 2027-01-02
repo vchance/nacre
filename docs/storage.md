@@ -25,12 +25,22 @@ attribute bit 1 is set is not a block device, and it is left out. Bit
 60 asks the platform not to write, so that range is handed out
 read-only. Every other partition is writable. The program serves two,
 chosen by type and never by position (`nacre_store::choose`): the first
-writable EFI system partition (badge 1), and the first partition of the
+writable EFI system partition (badge 1), and a partition of the
 Nacre pool type, `48b6bc8e-8ee2-4916-8b74-dcfd944aabca` (badge 2). The
 name is not interpreted. With no partition of the pool type, badge 2 is
-given nothing. `INFO` carries the driver's cache, flush and read-only
-flags, and says which range has the pool type
-(`docs/design-files-on-disk.md`).
+given nothing.
+
+With two or more of the pool type, `store` reads the labels and root rings
+of each (520 KiB, `nacre_files::open::holds`) and takes the one that holds a
+volume: a label and a root record of it. If several do, or none, it takes
+the first of those that hold most; the log names each partition, what it
+holds and which is taken. With one, nothing of it is read here.
+
+`INFO` carries the driver's cache, flush and read-only flags, and
+`INFO_NACRE` for a partition of the pool type **that is the only one of the
+disk** (one that the table hides from block access is not counted). Only
+such a partition may be formatted, and only if it is blank or holds our own
+format cut before its first checkpoint (`docs/design-files-on-disk.md` 5).
 
 Root gives `store` a signal capability in slot 2. After the disk scan,
 GPT checks and reply setup, `store` signals once and drops it. Root waits
