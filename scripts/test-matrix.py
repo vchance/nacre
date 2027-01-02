@@ -6521,8 +6521,9 @@ def clear_stick_machine():
                      "power cut while it zeroes and while it makes the volume, and started again")
 
 
-# The drive's writes and flushes, counted from the end of the read-back, after which the machine is killed while the volume is made.
-CLEAR_FORMAT_CUTS = (1, 4, 8, 12)
+# The drive's writes and flushes, counted from the end of the read-back, after which the machine is killed while the volume is made. All of them
+# are fewer than 12 (run 53250596884), and the last ones come close together: a cut at 8 came after the end there.
+CLEAR_FORMAT_CUTS = (1, 2, 4, 6)
 
 
 def run_clear_stick(machine, name, log, timeout):
@@ -6579,19 +6580,19 @@ def run_clear_stick(machine, name, log, timeout):
             clear_consent(b)
             b.until(since)
             base = drive_writes(b.monitor)
-            b.wait(lambda: drive_writes(b.monitor) - base >= after, f"write {after} of the drive")
+            b.wait(lambda: drive_writes(b.monitor) - base >= after or b.lines(r"nvz: end$"), f"write {after} of the drive")
             b.process.kill()
             b.process.wait()
         return script
 
     def killed(step, script):
+        """Whether the power went before the stick had said that it was done."""
         text, found = clear_boot(slow, log, timeout, script)
         texts.append(f"===== {step} =====\n{text}")
-        if "nvz: complete" in text:
-            found.append("the power was to go before the end")
         if content_digest(disk, window_of(layout)) != outside:
             found.append("THE DISK CHANGED outside the window")
         problems.extend(f"{step}: {p}" for p in found)
+        return "nvz: complete" not in text
 
     def finished(step):
         """The next start: it asks and does all of it, or finds the volume whole."""
@@ -6623,10 +6624,13 @@ def run_clear_stick(machine, name, log, timeout):
         problems.append("the start after the cuts did not ask")
     for after in CLEAR_FORMAT_CUTS:
         make_disk(disk, layout, fill="old")
-        killed(f"cut after write {after} of the new volume", cut(after, rf"nvz: verified {layout.count} of {layout.count} blocks$"))
-        ends.append((after, finished(f"the start after the cut at {after}")))
-    if all(end != "asked again" for _, end in ends):
-        problems.append(f"no cut fell while the volume was made: {ends}")
+        inside = killed(f"cut after write {after} of the new volume", cut(after, rf"nvz: verified {layout.count} of {layout.count} blocks$"))
+        ends.append((after, "before the end" if inside else "after the end", finished(f"the start after the cut at {after}")))
+    # A late one shows less and is no fault of the stick's; most must fall where they are meant to.
+    if sum(when == "before the end" for _, when, _ in ends) < 3 or all(end != "asked again" for *_, end in ends):
+        problems.append(f"too few cuts fell while the volume was made: {ends}")
+    if any(when == "after the end" and end == "asked again" for _, when, end in ends):
+        problems.append(f"the stick had said that it was done, and the volume was not there: {ends}")
     os.remove(disk)
     machine["bench_note"] = f"cuts while the volume was made, and what the next start found: {ends}"
     print(f"{name}: {machine['bench_note']}", flush=True)
