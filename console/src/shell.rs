@@ -117,6 +117,8 @@ wasm setup         copy the WebAssembly runner and translator of this Nacre from
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
 parts                the partitions the pool is made of, and those that may join it
 join NAME <number>   make that partition a part of the pool called NAME; what is in the partition is lost
+separate NAME <number>  take that partition out of the pool: what it holds moves to the others meanwhile
+separate NAME stop   let it stay after all
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
 alias [name volume]  give a volume a name of your own, or list those given
 unalias <name>|all   drop one, or all
@@ -214,6 +216,9 @@ pub enum Command<'a> {
     /// `join NAME NUMBER`: the partition of that number becomes a part of the
     /// pool of that name.
     Join(&'a str, u32),
+    /// `separate NAME NUMBER`, `separate NAME NUMBER give-up` or `separate NAME
+    /// stop`: a partition leaves the pool of that name, or stays.
+    Separate(&'a str, Separate),
     /// `eject NAME`: the stick of that name is made safe to remove.
     Eject(&'a str),
     Alias(AliasCommand<'a>),
@@ -223,6 +228,18 @@ pub enum Command<'a> {
     /// The volume a path with no name is on from here; with none, the usual
     /// one.
     Default(Option<&'a str>),
+}
+
+/// What `separate` is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Separate {
+    /// The partition of this number leaves.
+    Part(u32),
+    /// The one of this number leaves without the blocks that do not read, which
+    /// hold it up.
+    GiveUp(u32),
+    /// The one that is leaving stays.
+    Stop,
 }
 
 /// `policy list` and `policy remove`; `policy allow` is [`Command::Policy`], asked as `inspect` is and remembered at the yes.
@@ -1133,6 +1150,22 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             let name = words.needed()?;
             Command::Join(name.strip_suffix(':').unwrap_or(name), run_number(&mut words)?.ok_or(ParseError::Missing)?)
         }
+        "separate" => {
+            let name = words.needed()?;
+            let name = name.strip_suffix(':').unwrap_or(name);
+            let what = words.needed()?;
+            let separate = if what == "stop" {
+                Separate::Stop
+            } else {
+                let number = what.parse().ok().filter(|_| what.bytes().all(|b| b.is_ascii_digit())).ok_or(ParseError::Number)?;
+                match words.next() {
+                    None => Separate::Part(number),
+                    Some("give-up") => Separate::GiveUp(number),
+                    Some(_) => return Err(ParseError::Extra),
+                }
+            };
+            Command::Separate(name, separate)
+        }
         "eject" => {
             let name = words.needed()?;
             Command::Eject(name.strip_suffix(':').unwrap_or(name))
@@ -1570,6 +1603,11 @@ pub trait System: Write {
     fn join(&mut self, _name: &str, _number: u32) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// `separate NAME ...`: asks the person, and has a partition leave the pool, or
+    /// stay.
+    fn separate(&mut self, _name: &str, _what: Separate) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1683,6 +1721,10 @@ pub fn execute(
         }
         Ok(Command::Join(name, number)) => {
             let done = system.join(name, number);
+            outcome(system, done)
+        }
+        Ok(Command::Separate(name, what)) => {
+            let done = system.separate(name, what);
             outcome(system, done)
         }
         Ok(Command::Volumes) => {

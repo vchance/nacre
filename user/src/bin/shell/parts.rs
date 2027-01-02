@@ -1,18 +1,20 @@
-//! `parts` and `join` (`docs/design-strands.md` 7.5): which partitions the pool
+//! `parts`, `join` and `separate` (`docs/design-strands.md` 7.5): which partitions the pool
 //! is made of, and what is done with each, asked of the file service; and which
 //! the drive has beside them, asked of the root task
 //! (`nacre_supervise::strand`). One of those is made a part of the pool after
-//! the person has typed its size.
+//! the person has typed its size; and a part leaves it after a yes.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter, Write};
 
-use console::shell::Failure;
+use console::shell::{Failure, Separate};
+use nacre_files::service::{Progress, Separated};
 use nacre_fs::device::BLOCK;
+use nacre_fs::separate::REASONS as WHY_NOT;
 use nacre_fs::format::Geometry;
-use nacre_supervise::strand::{self, Joined, Kind, Line};
+use nacre_supervise::strand::{self, Joined, Kind, Leaving, Line};
 use user::files::proto::{PART_BYTES, PartLine};
 use user::link::shell::{PARTS, PARTS_SIGNAL};
 use user::{Error, Message, call, clock, signal};
@@ -100,13 +102,37 @@ fn lines() -> Vec<Line> {
     lines
 }
 
+/// How a move stands, after "leaving: ".
+fn leaving(out: &mut impl Write, left: u64, Progress { seconds, no_room, unread }: Progress) -> core::fmt::Result {
+    if left == 0 {
+        write!(out, "everything is moved, and the copies are compared")?;
+    } else {
+        write!(out, "{} still to move", blocks(left))?;
+    }
+    match seconds {
+        _ if no_room => write!(out, ". It waits: there are no free blocks to move to. Remove files, or join a partition")?,
+        Some(seconds @ 0..60) => write!(out, ", about {seconds} s")?,
+        Some(seconds) => write!(out, ", about {} minutes", seconds.div_ceil(60))?,
+        None => {}
+    }
+    if unread != 0 {
+        write!(out, ". {unread} blocks do not read: it waits for them at the end")?;
+    }
+    writeln!(out)
+}
+
+/// The root task's line of a partition of the pool, if it has a number for it.
+fn line_of<'a>(lines: &'a [Line], part: &PartLine) -> Option<&'a Line> {
+    let place = part.place?;
+    lines.iter().find(|line| line.kind == Kind::Volume && line.number != 0 && line.bytes().0 == place)
+}
+
 pub fn run(sources: Sources, out: &mut impl Write) -> Result<(), Failure> {
     let pool = pool(sources)?;
     let lines = lines();
     writeln!(out, "{}   {}, {} free", pool.name, blocks(pool.data), blocks(pool.free))?;
     for part in &pool.parts {
-        let number = part.place.and_then(|place| lines.iter().find(|line| line.kind == Kind::Volume && line.number != 0 && line.bytes().0 == place));
-        match (number, part.place) {
+        match (line_of(&lines, part), part.place) {
             (Some(line), _) => write!(out, "  partition {}", line.number)?,
             (None, Some(place)) => write!(out, "  partition at {}", Size(place))?,
             (None, None) => write!(out, "  partition")?,
@@ -115,8 +141,11 @@ pub fn run(sources: Sources, out: &mut impl Write) -> Result<(), Failure> {
         match part.state {
             0 => writeln!(out, "was once meant for this volume and is not part of it")?,
             1 => writeln!(out, "in use")?,
-            2 => writeln!(out, "leaving: {} still to move", blocks(part.left))?,
-            3 => writeln!(out, "leaving: empty")?,
+            2 => {
+                write!(out, "leaving: ")?;
+                leaving(out, part.left, part.progress)?;
+            }
+            3 => writeln!(out, "leaving: it is empty, and is taken out")?,
             _ => writeln!(out, "has left")?,
         }
     }
@@ -128,6 +157,24 @@ pub fn run(sources: Sources, out: &mut impl Write) -> Result<(), Failure> {
         writeln!(out, "  partition {}   {}   in no volume that this Nacre knows", line.number, Size(line.bytes().1))?;
     }
     Ok(())
+}
+
+/// What came of a change, in words; whether it is done.
+fn said(out: &mut impl Write, answer: Leaving, done: &str) -> Result<bool, core::fmt::Error> {
+    match answer {
+        Leaving::Said([what, more]) => match Separated::of([what, more, 0, 0]) {
+            Separated::Done => return writeln!(out, "{done}").map(|()| true),
+            Separated::Missing(missing) => writeln!(out, "the others have too little room: {} are missing. Nothing was changed", blocks(missing))?,
+            Separated::Refused(why) => writeln!(out, "not done: {}. Nothing was changed", WHY_NOT.get(why).copied().unwrap_or("the file system does not say why"))?,
+            Separated::NotFound => writeln!(out, "no such partition is leaving, or in the pool (type parts). Nothing was changed")?,
+            Separated::ReadOnly => writeln!(out, "not done: the pool takes no writes")?,
+            Separated::Failed => writeln!(out, "the file system failed in it: type parts to see what the partition is now")?,
+        },
+        Leaving::NotPart => writeln!(out, "that partition is not the pool's any more (type parts). Nothing was changed")?,
+        Leaving::NotNow => writeln!(out, "not done: the file system or the drive is being started again. Try again")?,
+        Leaving::Room(_) | Leaving::Unknown => writeln!(out, "it is not known whether it was done: type parts")?,
+    }
+    Ok(false)
 }
 
 impl Jobs {
@@ -180,5 +227,78 @@ impl Jobs {
             Joined::Unknown => writeln!(self, "it is NOT KNOWN whether partition {number} is part of {name} now: type parts. If it is not in use there, try again after the next start")?,
         }
         if joined == Joined::Done { Ok(()) } else { Err(Failure::Reported) }
+    }
+
+    /// `separate NAME ...`. Before it begins the person is told what moves, what
+    /// room is left for programs until it has ended, and that old versions may go
+    /// sooner.
+    pub(super) fn separate_partition(&mut self, typed: &str, what: Separate) -> Result<(), Failure> {
+        let interrupts = self.interrupts()?;
+        let pool = pool(self.sources())?;
+        if !pool.name.eq_ignore_ascii_case(typed) {
+            writeln!(self, "{typed}: is not the pool, which is {}: only the pool has partitions that can leave", pool.name)?;
+            return Err(Failure::Reported);
+        }
+        let lines = lines();
+        // What the pool has of each, and its line.
+        let here: Vec<(&PartLine, &Line)> = pool.parts.iter().filter(|part| part.state != 0).filter_map(|part| Some((part, line_of(&lines, part)?))).collect();
+        let found = match what {
+            Separate::Part(number) | Separate::GiveUp(number) => here.iter().find(|(_, line)| line.number == number).ok_or(Failure::Number("the pool has no partition of that number (type parts): partition", number))?,
+            Separate::Stop => here.iter().find(|(part, _)| part.state != 1).ok_or(Failure::Said("no partition is leaving the pool"))?,
+        };
+        let &(part, &line) = found;
+        let number = line.number;
+        let name = &pool.name;
+        let ask = |label: u32| {
+            let words = [u64::from(number), line.start, line.blocks, 0];
+            match waiting::for_answer(What::Files, || ask_root(label, words, JOIN_NS)) {
+                Ok(said) => Leaving::of(said.label, said.words),
+                Err(Error::NoCapability) => Leaving::NotNow,
+                Err(_) => Leaving::Unknown,
+            }
+        };
+        let (label, done) = match what {
+            Separate::Stop => (strand::op::STOP, format!("partition {number} stays part of {name}. What was moved stays where it is now")),
+            Separate::GiveUp(_) => {
+                if part.progress.unread == 0 {
+                    return Err(Failure::Number("no block was found that does not read, or not yet: partition", number));
+                }
+                writeln!(self, "{} blocks of partition {number} do not read. Files and old versions that have one of them stay, and give an error where it was.", part.progress.unread)?;
+                if !self.ask("These blocks are then given up for good. Type GIVE UP: ", b"GIVE UP\n", interrupts)? {
+                    writeln!(self, "nothing was changed")?;
+                    return Ok(());
+                }
+                (strand::op::GIVE_UP, format!("they are given up, and partition {number} goes on leaving"))
+            }
+            Separate::Part(_) => {
+                let [holds, free, missing, for_programs] = match ask(strand::op::ROOM) {
+                    Leaving::Room(words) => words,
+                    other => {
+                        said(self, other, "")?;
+                        return Err(Failure::Reported);
+                    }
+                };
+                if here.len() < 2 {
+                    return Err(Failure::Said(WHY_NOT[1]));
+                }
+                if here.iter().any(|(part, _)| part.state != 1) {
+                    return Err(Failure::Said(WHY_NOT[0]));
+                }
+                if missing != 0 {
+                    writeln!(self, "Partition {number} holds {}, old versions included, and the others have {} free: {} are missing. Nothing was changed.", blocks(holds), blocks(free), blocks(missing))?;
+                    return Err(Failure::Reported);
+                }
+                writeln!(self, "{} move from partition {number} to the others, which have {} free.", blocks(holds), blocks(free))?;
+                writeln!(self, "Everything goes on meanwhile. Programs have {} until it is done: if they fill that, old versions go sooner.", blocks(for_programs))?;
+                writeln!(self, "parts says how far it is. Stop it with: separate {name} stop")?;
+                if !self.ask("Type yes to begin: ", b"yes\n", interrupts)? {
+                    writeln!(self, "nothing was changed")?;
+                    return Ok(());
+                }
+                (strand::op::BEGIN, format!("partition {number} is leaving {name}"))
+            }
+        };
+        let answer = ask(label);
+        if said(self, answer, &done)? { Ok(()) } else { Err(Failure::Reported) }
     }
 }

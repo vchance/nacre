@@ -3613,6 +3613,10 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         self.join_partition(name, number)
     }
 
+    fn separate(&mut self, name: &str, what: console::shell::Separate) -> Result<(), Refusal> {
+        self.separate_partition(name, what)
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;

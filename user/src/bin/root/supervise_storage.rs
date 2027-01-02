@@ -20,7 +20,7 @@ use abi::boot::CONTROL_SLOT;
 use nacre_blk::{answer, driver, info_flag, op};
 use nacre_supervise::netkill::Rewire;
 use nacre_supervise::off::{Asked, Disk, Files, Report};
-use nacre_supervise::strand::{self, Joined, Kind, Line};
+use nacre_supervise::strand::{self, Joined, Kind, Leaving, Line};
 use nacre_supervise::{Action, FILES_MAX_INSTANCE, Latch, Pending, Spec, Supervisor, kills};
 use nacre_store::free::{Free, Record};
 use user::boot::Boot;
@@ -338,8 +338,9 @@ pub struct FilesInstance {
     /// back, so a dead instance holds nothing of the driver.
     driver_node: u64,
     instance: u32,
-    /// The partitions of its volume: it has a session at the driver for each.
-    parts: usize,
+    /// The partitions of its volume, by their seats ([`Ranges::taken`]): it has a
+    /// session at the driver for each.
+    parts: u32,
 }
 
 /// Starts instance `instance` of the file service on the partitions' ranges,
@@ -365,7 +366,7 @@ fn start_files_instance(
         return None;
     };
     let client = nacre_blk::client_badge(instance);
-    let parts = ranges.all().len();
+    let count_parts = ranges.all().len();
     let mut gives = [give(node, 0, 0, 0); 6 + 2 * PARTS_MOST];
     gives[0] = give(node, wiring::SERVICE, ALL, 0);
     gives[1] = give(events, wiring::SERVING, SIGNAL, ev::SERVING);
@@ -375,9 +376,9 @@ fn start_files_instance(
         gives[count] = give(events, wiring::END_DRIVER, SIGNAL, ev::END_DRIVER);
         count += 1;
     }
-    for (part, &range) in ranges.all().iter().enumerate() {
+    for (part, (&range, seat)) in ranges.all().iter().zip(ranges.seats).enumerate() {
         let (driver, place) = if part == 0 { (2, 3) } else { wiring::part_slots(part) };
-        gives[count] = give(driver_node, driver, SEND | GRANT, nacre_blk::part_badge(client, part as u32));
+        gives[count] = give(driver_node, driver, SEND | GRANT, nacre_blk::part_badge(client, seat));
         gives[count + 1] = give(range, place, READ, 0);
         count += 2;
     }
@@ -386,7 +387,7 @@ fn start_files_instance(
     let ungrouped = !kills::parse_files_group(test_options(boot)).unwrap_or(true);
     let argument = wiring::argument(wiring::ROLE_DISK_RANGE, instance)
         | if ungrouped { wiring::UNGROUPED } else { 0 }
-        | (parts as u64 - 1) << wiring::OTHERS_SHIFT;
+        | (count_parts as u64 - 1) << wiring::OTHERS_SHIFT;
     let Some((domain, budget)) =
         start_on_kept(boot, "files", argument, &gives[..count], files_pages(), DEEP_STACK_PAGES, &mut |_| {})
     else {
@@ -395,7 +396,7 @@ fn start_files_instance(
         return None;
     };
     println!("root: the file service (instance {instance}) has {} MiB", files_pages() / 256);
-    let running = FilesInstance { domain, budget, node, driver_node, instance, parts };
+    let running = FilesInstance { domain, budget, node, driver_node, instance, parts: ranges.taken() };
     if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
         println!("root: could not ask to be told of the end of the file service");
         end_and_reap(running, running_driver(driver, driver_ep), pending);
@@ -444,8 +445,8 @@ pub fn release_session(driver_ep: u64, badge: u64) -> bool {
 /// volume, to those partitions' blocks. Writes only where the partition, the
 /// driver and the boot all take them.
 fn pin_parts(st: &State<'_>, client: u64) -> bool {
-    st.extents().enumerate().all(|(part, extent)| {
-        let badge = nacre_blk::part_badge(client, part as u32);
+    st.extents().zip(st.ranges.seats).all(|(extent, seat)| {
+        let badge = nacre_blk::part_badge(client, seat);
         pin_session(st.driver_ep, badge, extent.start, extent.blocks, st.latch.write_right(extent.write))
     })
 }
@@ -458,10 +459,10 @@ fn release_pending(driver_ep: u64, pending: &mut Pending) -> usize {
     pending.retry(|badge| supervisor_asks(driver_ep, op::RELEASE, [badge, 0, 0, 0], until))
 }
 
-/// Keeps the sessions, and the bindings, of the file service `client` with
-/// `parts` partitions in `pending`, and releases what is there. Whether all were.
-fn release_parts(driver_ep: u64, client: u64, parts: usize, pending: &mut Pending) -> bool {
-    for part in 0..parts as u32 {
+/// Keeps the sessions, and the bindings, of the file service `client` for the
+/// partitions in the seats `parts` in `pending`, and releases what is there. Whether all were.
+fn release_parts(driver_ep: u64, client: u64, parts: u32, pending: &mut Pending) -> bool {
+    for part in (0..PARTS_MOST as u32).filter(|part| parts >> part & 1 != 0) {
         pending.push(nacre_blk::part_badge(client, part));
     }
     release_pending(driver_ep, pending) == 0
@@ -548,28 +549,48 @@ fn fresh_range(sender: Option<u64>, extent: Extent, write: bool) -> Result<u64, 
 #[derive(Clone, Copy)]
 pub struct Ranges {
     slots: [u64; PARTS_MOST],
+    /// For each, the number in its sessions' badges (`nacre_blk::part_badge`). It
+    /// stays when one before it has left, for its session goes on.
+    seats: [u32; PARTS_MOST],
     count: usize,
 }
 
 impl Ranges {
     pub const fn one(range: u64) -> Self {
-        Self { slots: [range, 0, 0, 0], count: 1 }
+        Self { slots: [range, 0, 0, 0], seats: [0; PARTS_MOST], count: 1 }
     }
     /// Another, if there is room for it.
     pub fn push(&mut self, range: u64) -> bool {
+        let Some(seat) = self.free_seat() else { return false };
         let Some(place) = self.slots.get_mut(self.count) else { return false };
         *place = range;
+        self.seats[self.count] = seat;
         self.count += 1;
         true
     }
     pub fn all(&self) -> &[u64] {
         &self.slots[..self.count]
     }
-    /// Takes the last one away, if it is not the only one.
-    fn pop(&mut self) -> Option<u64> {
-        let last = self.count.checked_sub(1).filter(|&last| last != 0)?;
-        self.count = last;
-        Some(core::mem::replace(&mut self.slots[last], u64::from(user::NO_SLOT)))
+    /// The seats that are taken, a bit for each.
+    fn taken(&self) -> u32 {
+        self.seats[..self.count].iter().fold(0, |taken, seat| taken | 1 << seat)
+    }
+    /// The one that the next has.
+    fn free_seat(&self) -> Option<u32> {
+        (0..PARTS_MOST as u32).find(|seat| self.taken() >> seat & 1 == 0)
+    }
+    /// Takes the one at `at` away, if it is not the only one: its range and its
+    /// seat. Those after it move up.
+    fn remove(&mut self, at: usize) -> Option<(u64, u32)> {
+        if at >= self.count || self.count == 1 {
+            return None;
+        }
+        let gone = (self.slots[at], self.seats[at]);
+        self.slots.copy_within(at + 1.., at);
+        self.seats.copy_within(at + 1.., at);
+        self.count -= 1;
+        self.slots[self.count] = u64::from(user::NO_SLOT);
+        Some(gone)
     }
 }
 
@@ -856,6 +877,7 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
         let bits = wait_until(events, 0, give_up).map_err(|_| "the second reader did not end")?;
         if bits & ev::SERVING != 0 {
             policy.ready(1, clock());
+            let_go(st);
         }
         if bits & ev::KILL != 0 && stuck_run && !armed {
             // The churn has begun: the driver counts its writes from here.
@@ -968,7 +990,7 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
     // A pin whose start did not happen (or whose answer was late) is taken back, so that failed starts do not fill the
     // driver's table; what cannot be released now is tried again before the next start.
     if started.is_none() && let Some(driver_ep) = running_driver(st.driver.as_ref(), driver_ep) {
-        release_parts(driver_ep, client, st.ranges.count, &mut st.pending);
+        release_parts(driver_ep, client, st.ranges.taken(), &mut st.pending);
     }
     started
 }
@@ -1061,6 +1083,12 @@ fn answer_parts(st: &mut State<'_>, parts: u64) {
                 let (label, word) = joined.answer();
                 (label, [word, 0, 0, 0])
             }
+            what @ (strand::op::ROOM | strand::op::BEGIN | strand::op::STOP | strand::op::GIVE_UP) => {
+                let asked = u32::try_from(words[0]).map(|number| Free { number, start: words[1], blocks: words[2] });
+                let said = asked.map_or(Leaving::NotPart, |asked| separate_partition(st, what, asked));
+                println!("root: partition {} was asked about leaving ({what}): {said:?}", words[0]);
+                said.answer()
+            }
             _ => (strand::END, [0; 4]),
         };
         let _ = reply(to, &Message::new(label, words));
@@ -1118,13 +1146,13 @@ fn join_partition(st: &mut State<'_>, asked: Free) -> Joined {
     }
     let extent = Extent { start: asked.start, blocks: asked.blocks, write: true };
     let Ok(range) = fresh_range(st.range_sender, extent, true) else { return Joined::NotNow };
-    let badge = nacre_blk::part_badge(nacre_blk::client_badge(instance), place as u32);
-    st.extents[place] = extent;
     st.ranges.push(range);
+    let badge = nacre_blk::part_badge(nacre_blk::client_badge(instance), st.ranges.seats[place]);
+    st.extents[place] = extent;
     st.partitions.numbers[place] = asked.number;
     st.partitions.free.take(asked);
     if let Some(files) = st.files.as_mut() {
-        files.parts = st.ranges.count;
+        files.parts = st.ranges.taken();
     }
     let asks = || -> Result<Message, user::Error> {
         let driver = derive(driver_node, SEND | GRANT, badge)?;
@@ -1158,19 +1186,84 @@ fn join_partition(st: &mut State<'_>, asked: Free) -> Joined {
         Joined::NotNow
     };
     // The service holds nothing of it.
-    if let Some(range) = st.ranges.pop() {
-        let _ = delete(range);
+    take_back(st, place);
+    joined
+}
+
+/// The partition at `at` is the volume's no more, and the file service holds
+/// nothing of it: its range and its session at the driver go, and it may join again.
+fn take_back(st: &mut State<'_>, at: usize) {
+    let Some((range, seat)) = st.ranges.remove(at) else { return };
+    let _ = delete(range);
+    let extent = st.extents[at];
+    st.extents.copy_within(at + 1.., at);
+    let number = st.partitions.numbers[at];
+    st.partitions.numbers.copy_within(at + 1.., at);
+    st.partitions.numbers[st.ranges.count] = 0;
+    if number != 0 && extent.write {
+        st.partitions.free.give_back(Free { number, start: extent.start, blocks: extent.blocks });
     }
-    st.partitions.numbers[place] = 0;
-    st.partitions.free.give_back(asked);
     if let Some(files) = st.files.as_mut() {
-        files.parts = st.ranges.count;
+        files.parts = st.ranges.taken();
+        st.pending.push(nacre_blk::part_badge(nacre_blk::client_badge(files.instance), seat));
     }
-    st.pending.push(badge);
     if let Some(driver_ep) = running_driver(st.driver.as_ref(), st.driver_ep) {
         release_pending(driver_ep, &mut st.pending);
     }
-    joined
+}
+
+/// The file service has signalled. It does so when it serves, and when it has a
+/// partition that is not the volume's: one that has left, or that was to join
+/// when the service before it ended. It is asked for each, and lets go of it.
+#[inline(never)]
+fn let_go(st: &mut State<'_>) {
+    use nacre_files::proto::separate::LET_GO;
+    while st.ranges.count > 1 {
+        let Some([1, place, ..]) = ask_files(st, LET_GO, 0).ok().filter(|said| said.label == nacre_files::proto::status::OK).map(|said| said.words) else { return };
+        let Some(at) = st.extents().position(|extent| extent.start.checked_mul(u64::from(st.logical)) == Some(place)) else {
+            println!("root: WRONG, the file service let go of a partition at {place}, which it was not given");
+            return;
+        };
+        println!("root: partition {} is in no volume any more", st.partitions.numbers[at]);
+        take_back(st, at);
+    }
+}
+
+/// One of `proto::separate`, asked of the file service about the partition that
+/// begins at `place` of the drive, in bytes.
+fn ask_files(st: &State<'_>, what: u64, place: u64) -> Result<Message, user::Error> {
+    let cap = st.rewire_cap.filter(|_| st.files.as_ref().is_some_and(|files| !ended(files.domain))).ok_or(user::Error::NoCapability)?;
+    let message = Message::new(nacre_files::proto::op::SEPARATE, [what, place, 0, 0]);
+    call(cap, &message, 0, clock().saturating_add(nacre_files::attach::JOIN_ANSWER_NS))
+}
+
+/// What the shell asks about a partition of the volume that is to leave it, or to
+/// stay (`docs/design-strands.md` 5), passed on to the file service: only for a
+/// partition that the shell names by its number, its start and its size.
+#[inline(never)]
+fn separate_partition(st: &State<'_>, what: u32, asked: Free) -> Leaving {
+    use nacre_files::proto::{separate, status};
+    let same = |(extent, number): (Extent, u32)| number != 0 && (number, extent.start, extent.blocks) == (asked.number, asked.start, asked.blocks);
+    if !st.extents().zip(st.partitions.numbers).any(same) {
+        return Leaving::NotPart;
+    }
+    let Some(place) = asked.start.checked_mul(u64::from(st.logical)) else { return Leaving::NotPart };
+    if st.files.as_ref().is_none_or(|files| ended(files.domain)) || running_driver(st.driver.as_ref(), st.driver_ep).is_none() {
+        return Leaving::NotNow;
+    }
+    let what = match what {
+        strand::op::ROOM => separate::ROOM,
+        strand::op::BEGIN => separate::BEGIN,
+        strand::op::STOP => separate::STOP,
+        _ => separate::GIVE_UP,
+    };
+    match ask_files(st, what, place) {
+        Ok(said) if said.label == status::OK && what == separate::ROOM => Leaving::Room(said.words),
+        Ok(said) if said.label == status::OK || said.label == status::FAILED => Leaving::Said([said.words[0], said.words[1]]),
+        Ok(said) if said.label == status::NOT_FOUND => Leaving::NotPart,
+        Ok(_) | Err(user::Error::NoCapability) => Leaving::NotNow,
+        Err(_) => Leaving::Unknown,
+    }
 }
 
 /// Gives the shell its answer: the bits go with a badge of their own.

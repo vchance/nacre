@@ -2,7 +2,7 @@
 
 use console::shell::{
     AliasCommand, At, Command, Destination, Launch, ERROR, EndError, Failure, FileCommand, NetCommand, PLAIN, PROMPT, ParseError, RunError, Shell, System, Unmade, parse,
-    print_bytes, print_listed, split_path, typeable, unmade, Short,
+    print_bytes, print_listed, split_path, typeable, unmade, Separate, Short,
 };
 use core::fmt::Write;
 
@@ -1090,5 +1090,44 @@ fn the_memory_for_programs_grows_with_what_is_free() {
     for free in (mib(512)..mib(5000)).step_by(997) {
         let got = pool_pages(free, LEAST);
         assert!(got % 512 == 0 && got >= mib(64) && got <= free / 2 && free - got >= POOL_LEAVES, "{free}");
+    }
+}
+
+#[test]
+fn join_and_separate() {
+    let join = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::Join(name, number)) => Ok((name.to_string(), number)),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    for line in ["join NACRE-4F2A 4", "join NACRE-4F2A: 4"] {
+        assert_eq!(join(line), Ok(("NACRE-4F2A".into(), 4)));
+    }
+    for (line, error) in [
+        ("join", ParseError::Missing),
+        ("join 4", ParseError::Missing),
+        ("join NACRE-4F2A x", ParseError::Number),
+        ("join NACRE-4F2A +4", ParseError::Number),
+        ("join NACRE-4F2A 4 5", ParseError::Extra),
+    ] {
+        assert_eq!(join(line), Err(error), "{line}");
+    }
+    let separate = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::Separate(name, what)) => Ok((name.to_string(), what)),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    for (rest, what) in [("5", Separate::Part(5)), ("5 give-up", Separate::GiveUp(5)), ("stop", Separate::Stop)] {
+        assert_eq!(separate(&format!("separate NACRE-4F2A: {rest}")), Ok(("NACRE-4F2A".into(), what)));
+    }
+    for (line, error) in [
+        ("separate NACRE-4F2A", ParseError::Missing),
+        ("separate NACRE-4F2A -5", ParseError::Number),
+        ("separate NACRE-4F2A Stop", ParseError::Number),
+        ("separate NACRE-4F2A stop 5", ParseError::Extra),
+        ("separate NACRE-4F2A 5 stop", ParseError::Extra),
+        ("separate NACRE-4F2A 5 give-up 6", ParseError::Extra),
+    ] {
+        assert_eq!(separate(line), Err(error), "{line}");
     }
 }

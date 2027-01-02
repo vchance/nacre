@@ -10,6 +10,16 @@ pub mod op {
     /// (number, first block, blocks), all three as a line said them and a person
     /// confirmed them -> [`super::Joined`].
     pub const JOIN: u32 = 2;
+    /// The same of a partition of the volume -> [`super::Leaving`]: what it takes
+    /// for it to leave. Nothing is changed.
+    pub const ROOM: u32 = 3;
+    /// It begins to leave.
+    pub const BEGIN: u32 = 4;
+    /// It stays after all.
+    pub const STOP: u32 = 5;
+    /// It leaves without the blocks that do not read, which a person has given
+    /// up.
+    pub const GIVE_UP: u32 = 6;
 }
 
 /// The label of an answer to `LIST` that is a line.
@@ -120,6 +130,48 @@ impl Joined {
     }
 }
 
+/// What is said of a partition of the volume that is to leave it, or to stay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaving {
+    /// The file service's answer to `ROOM`: blocks of the format that the
+    /// partition holds, that are free on the others, that are missing, and that
+    /// are left for programs meanwhile.
+    Room([u64; 4]),
+    /// Its answer to the others: the first two words of
+    /// `nacre_files::service::Separated`.
+    Said([u64; 2]),
+    /// The root task, or the file service, has no such partition in the volume.
+    NotPart,
+    /// The file service or the driver does not run now. Nothing was done.
+    NotNow,
+    /// Nobody answered: it may be done.
+    Unknown,
+}
+
+impl Leaving {
+    /// The label of the answer, and its words.
+    pub const fn answer(self) -> (u32, [u64; 4]) {
+        match self {
+            Self::Room(words) => (0, words),
+            Self::Said([what, more]) => (1, [what, more, 0, 0]),
+            Self::NotPart => (2, [0; 4]),
+            Self::NotNow => (3, [0; 4]),
+            Self::Unknown => (4, [0; 4]),
+        }
+    }
+
+    /// From them. What is no answer is not known.
+    pub const fn of(label: u32, words: [u64; 4]) -> Self {
+        match label {
+            0 => Self::Room(words),
+            1 => Self::Said([words[0], words[1]]),
+            2 => Self::NotPart,
+            3 => Self::NotNow,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +191,10 @@ mod tests {
             assert_eq!(Joined::of(label, word), joined);
         }
         assert_eq!(Joined::of(99, 0), Joined::Unknown);
+        for leaving in [Leaving::Room([1, 2, 3, 4]), Leaving::Said([5, 6]), Leaving::NotPart, Leaving::NotNow, Leaving::Unknown] {
+            let (label, words) = leaving.answer();
+            assert_eq!(Leaving::of(label, words), leaving);
+        }
+        assert_eq!(Leaving::of(99, [0; 4]), Leaving::Unknown);
     }
 }
