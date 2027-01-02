@@ -448,9 +448,13 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// The next event, if there is one.
+    /// The next event, if there is one. No more records than the ring holds
+    /// are looked at, whatever the head says.
     pub fn next<S: Shared>(&mut self, page: &S) -> Result<Option<Event>, Lost> {
-        while page.load(HEAD)? != self.tail {
+        for _ in 0..RECORDS {
+            if page.load(HEAD)? == self.tail {
+                break;
+            }
             let at = record(self.tail);
             let mut words = [0; 5];
             for (n, word) in words.iter_mut().enumerate() {
