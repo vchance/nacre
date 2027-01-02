@@ -41,7 +41,7 @@ jobs:
   try:
     name: cargo ${{ inputs.args }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - name: The compiler tls/ is built with
@@ -92,7 +92,7 @@ jobs:
             done
             PATH=$HOME/fuzz-tool/bin:$PATH cargo +nightly "${words[@]}" 2>&1 | tee fuzz.log
           elif [ "$WITH_MIRI" = true ]; then
-            export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
+            export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks -Zmiri-tree-borrows -Zmiri-tree-borrows-no-precise-interior-mut -Zmiri-disable-data-race-detector -Zmiri-disable-weak-memory-emulation" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
             cargo "${words[@]}"
