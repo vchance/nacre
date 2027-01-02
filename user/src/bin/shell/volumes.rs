@@ -319,7 +319,7 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
             Found::One(at) => Some(at),
             // The short form: resolved now, to this volume; where it may be used the answer says which.
             Found::Short(at) if short => {
-                meant = Some(wide(at));
+                meant = Some(called(at));
                 Some(at)
             }
             Found::Short(at) => {
