@@ -8066,7 +8066,7 @@ def desk_mouse_session(screen):
     screen.to_text("text   keys: Nacre   copied")
     for number in range(7, 10):
         screen.command("run --window panes more", f"started {number}")
-    screen.command("run panes", "5 programs run already")
+    screen.command("run panes", "no room to start it")
     screen.command("list", "running:")
 
 
