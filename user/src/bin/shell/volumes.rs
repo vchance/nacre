@@ -322,15 +322,15 @@ fn which(sources: Sources, held: &Held, there: &There, typed: &str, path: &str, 
                 meant = Some(called(at));
                 Some(at)
             }
-            Found::Short(at) if there.unread.is_none() => {
-                writeln!(out, "{typed}: this is {0}: to change something on it, or to start a program from it, type {0}: (or give it an alias){PLAIN}", called(at))?;
-                None
-            }
             // A stick that cannot be read may be what was meant: its reason,
             // not that there is no such volume.
             Found::Unknown | Found::Short(_) | Found::Meant(_) if there.unread.is_some() => {
                 let (why, port) = there.unread.unwrap_or_default();
                 say_unread(out, typed, why, port)?;
+                None
+            }
+            Found::Short(at) => {
+                writeln!(out, "{typed}: this is {0}: to change something on it, or to start a program from it, type {0}: (or give it an alias){PLAIN}", called(at))?;
                 None
             }
             Found::Meant(at) => {

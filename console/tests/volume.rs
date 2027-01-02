@@ -250,7 +250,7 @@ fn a_name_with_its_digits_is_never_the_short_form_of_a_label_that_looks_like_it(
     // It is there: its name is its name.
     assert_eq!(find(&[real, evil], &whole), Found::One(0));
     // Nor a name with its mark.
-    assert_eq!(find(&[evil], &format!("{whole}+1")), Found::Meant(0));
+    assert_eq!(find(&[evil], &format!("{whole}+1")), Found::Unknown);
     // A label that is not of that form is still the short form.
     assert_eq!(find(&[called("trip-2024x", fat(5, None))], "trip-2024x"), Found::Short(0));
 }
