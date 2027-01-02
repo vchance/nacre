@@ -733,6 +733,7 @@ fn a_move_without_room_waits_for_it() {
         }
         common::adds_up(&mut fs).unwrap();
         if n % 8 == 0 && fs.move_some(Slice { blocks: 1, pieces: 1 }).unwrap() == Moving::NoRoom {
+            assert!(!fs.unsaved());
             waits += 1;
         }
         if waits == 3 {

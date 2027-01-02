@@ -783,6 +783,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
     if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
         raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
+    # A desktop holds no driver of a network or of a stick. `full` holds each of them: without that, their absence elsewhere would prove nothing.
+    held = [mark for mark in NET_STICK_MARKS if mark in data]
+    if kernel == in_nvme_target(X86_KERNEL, "full") and len(held) != len(NET_STICK_MARKS):
+        raise SystemExit(f"{kernel} lacks a mark of a network or stick driver: it has only {held}")
+    if held and kernel in (in_nvme_target(X86_KERNEL, k) for k in ("fulldesk", "fulldeskplain", "fulldeskusb")):
+        raise SystemExit(f"{kernel}: a desktop holds a network or stick driver: {held}")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -8501,7 +8507,24 @@ def desk_laptop_machine(suffix, width, height):
                 note=f"the plain desktop on a drive laid out as the laptop's, {width}x{height}: programs from files in text windows, no write to the drive")
 
 
-def run_desk_laptop(machine, name, log, timeout, size):
+# The same as the owner's stick with a USB mouse has it (`--full-desk-usb`): the plain `full-desk-usb`, a USB keyboard and mouse on the ports the
+# stick's options name, and a second mouse plugged in on a port that is not named, which is how a person learns a port's number.
+def desk_usb_laptop_machine(suffix, width, height):
+    machine = desk_laptop_machine(suffix, width, height)
+    command = [a if a != "qemu-xhci" else "qemu-xhci,id=usb,addr=3" for a in machine["command"]]
+    # The IOMMU before the controller, which has its message interrupt only then.
+    iommu = next(i for i, a in enumerate(command) if a.startswith("intel-iommu"))
+    moved = command[iommu - 1:iommu + 1]
+    del command[iommu - 1:iommu + 1]
+    at = command.index("qemu-xhci,id=usb,addr=3") - 1
+    command[at:at] = moved
+    command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", "usb-mouse,id=m1,bus=usb.0,port=3"]
+    return dict(machine, command=command, name="x86-full-desk-usb-laptop" + suffix, kernel="fulldeskusb",
+                runner=functools.partial(run_desk_laptop, size=(width, height), usb=True),
+                note=f"the plain desktop with a USB mouse on a drive laid out as the laptop's, {width}x{height}: no write to the drive")
+
+
+def run_desk_laptop(machine, name, log, timeout, size, usb=False):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     laptop_disk(disk)
@@ -8510,6 +8533,11 @@ def run_desk_laptop(machine, name, log, timeout, size):
     trace = os.path.join(OUT, name + "-trace.txt")
     command = machine["command"] + ["-drive", f"if=none,id=disk,format=raw,file={disk}",
                                     "-device", f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11"]
+    if usb:
+        stick = os.path.join(OUT, name + "-stick.img")
+        make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, b"usb-keyboard=6\nusb-mouse=7\n")
+        command = [a.replace(nvme_file(STICK, "fulldeskplain"), stick) for a in command]
+        assert any(stick in a for a in command), "the machine does not boot from the stick with the ports' options"
     for event in NVME_TRACE_EVENTS:
         command += ["-trace", f"enable={event}"]
     problems = []
@@ -8521,7 +8549,7 @@ def run_desk_laptop(machine, name, log, timeout, size):
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=errors)
         try:
-            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size)
+            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size, usb)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -8546,12 +8574,25 @@ def run_desk_laptop(machine, name, log, timeout, size):
     print(f"{name}: the drive was sent {commands['admin']} admin commands and {commands['read']} reads, "
           f"{commands['write']} writes, {commands['flush']} flushes", flush=True)
     os.remove(disk)
+    if usb:
+        os.remove(stick)
     return text, problems
 
 
-def desk_laptop_session(screen, size):
+def desk_laptop_session(screen, size, usb=False):
     monitor = screen.monitor
+    if usb:
+        monitor.gap = 0.12
+        screen.said("root: usb: port 6: the keyboard types", 0)
+        screen.said("root: usb: port 7: the mouse moves the pointer", 0)
     screen.start()
+    if usb:
+        # A mouse on a port that is not named does nothing, and the line says which port it is on.
+        mark = len(screen.output())
+        monitor.command("device_add usb-mouse,id=m2,bus=usb.0,port=4")
+        screen.said("root: usb: port 8 is not named: a mouse there needs usb-mouse=8, a keyboard usb-keyboard=8", mark)
+        monitor.command("device_del m2")
+        screen.said("port 8 device", mark)
     # `stats` says the console's part: the screen less the kernel's lines at its foot, at most 200 pixels.
     if screen.seen["width"] != size[0] or not size[1] - 200 < screen.seen["height"] < size[1]:
         raise OSError(f"the console's part is {screen.seen['width']}x{screen.seen['height']}, on a screen that was to be {size[0]}x{size[1]}")
@@ -8596,13 +8637,21 @@ def desk_laptop_session(screen, size):
     monitor.type("\r")
     one = heard(one, b"heard [hi]")
     picture = screen.windows("1+copied", [text(1, one), text(2, two)])
+    if usb:
+        # A press in the second window gives it the keys, and the arrow is over it.
+        mouse = DeskMouse(screen)
+        width = screen.seen["width"]
+        mouse.to(width // 2 + width // 4, mouse.y - 60)
+        mouse.button(True)
+        mouse.button(False)
+        picture = screen.windows(f"2+copied{mouse.at()}", [text(1, one), text(2, two)])
     save_png(picture, stem + ".png")
 
     held = "text   keys: Nacre   copied"
     screen.to_text(held)
     mark = len(screen.output())
-    screen.command("stats", "picture copied whole in")
-    for line in re.findall(r"console: screen[^\n]*", screen.output()[mark:]):
+    screen.command("stats", "blending")
+    for line in re.findall(r"console: (?:screen|blending)[^\n]*", screen.output()[mark:]):
         print(f"{screen.seen['name']}: {line}", flush=True)
     for number in (1, 2):
         mark = screen.type_line(f"end {number}")
@@ -14458,6 +14507,9 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
 DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
+# A line each of the network's and the stick's programs (`vnet`, `igb`, `net`, `usbnet`, `usbdisk`, `usbread`): no desktop holds any.
+NET_STICK_MARKS = (b"vnet: device status at the hand-over", b"igb: link up after ", b"net: ATTACH failed: ",
+                   b"usbnet: the adapter did not start", b"usbdisk: the stick did not start: ", b"usbread: ready")
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
@@ -24391,6 +24443,8 @@ def main():
         desk_laptop_machine("", 1280, 800),
         desk_laptop_machine("-1080", 1920, 1080),
         desk_laptop_machine("-1600", 2560, 1600),
+        desk_usb_laptop_machine("", 1280, 800),
+        desk_usb_laptop_machine("-1600", 2560, 1600),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),

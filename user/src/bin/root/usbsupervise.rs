@@ -670,10 +670,11 @@ impl Held<'_> {
             xhci.call(PORT_OFF, u64::from(place))?;
         }
         let disks = !self.boot.image("usbdisk").is_empty();
+        let mice = !self.boot.image("usbmouse").is_empty();
         let keyboard = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
         let any = self.any_port().then_some(keyboard);
         let mut listed =
-            List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, disks, any };
+            List { lists, count: 0, since: clock(), lines: 0, off: self.off, lost: 0, typing: self.typing, mice, disks, any };
         // When the list was last read: `xhci` lists one device after another.
         let mut listed_at = clock();
         // `usbread` said that it cannot read its stick's volume.
