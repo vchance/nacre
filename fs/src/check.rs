@@ -17,11 +17,12 @@ use crate::store::MATURE_RUNS;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, Pointer, REUSE_DELAY, RootRecord, SLOTS,
+    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, PartState, Pointer, REUSE_DELAY, RootRecord, SLOTS,
     TREE_POOL, TREE_VOLUME, VOLUME_MARKED, VolumeRecord, chunk_offset, entry_decode, item, key_numbers, name_ok, object_key_parts,
     table,
 };
 use crate::fs::{Fs, ROOT, VOLUME};
+use crate::moved::Item;
 use crate::ops::{Handle, Rights};
 use crate::rings::{Record, SPARES};
 use crate::store::Store;
@@ -53,6 +54,18 @@ pub struct CheckReport {
     pub free_blocks: u64,
     /// Blocks waiting for reuse, by the table on the disk.
     pub waiting_blocks: u64,
+    /// Blocks that lie elsewhere than at their own addresses.
+    pub moved_blocks: u64,
+}
+
+/// What a block that does not read belongs to ([`Fs::unread_files`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unread {
+    /// The kept commit that has it.
+    pub commit: u64,
+    /// The file, by one of its names; `None` where it is of the commit's own
+    /// records, and anything in it may be lost.
+    pub path: Option<String>,
 }
 
 impl CheckReport {
@@ -343,7 +356,8 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         let parts: Vec<_> = self.st.parts.iter().map(|part| (part.label.part, part.geo.first, part.geo.data_blocks())).collect();
-        if !root.parts.iter().map(|part| (part.id, part.first, part.blocks)).eq(parts) || *root.parts != *self.parts() {
+        let needed = root.parts.iter().filter(|part| part.state != PartState::Out);
+        if !needed.map(|part| (part.id, part.first, part.blocks)).eq(parts) || *root.parts != *self.parts() {
             report.fault("the root's table of parts is not that of the parts in use".into());
         }
 
@@ -356,6 +370,7 @@ impl<D: BlockDevice> Fs<D> {
         let mut dead: BTreeMap<u64, (u64, u64, u64)> = BTreeMap::new();
         let mut free: Vec<(u64, u64)> = Vec::new();
         let mut waiting: Vec<(u64, u64, u64)> = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
         let mut pool_nodes: Vec<Pointer> = Vec::new();
         let seq = self.seq;
         {
@@ -423,6 +438,7 @@ impl<D: BlockDevice> Fs<D> {
                                 }
                                 waiting.push((sequence, start, count));
                             }
+                            table::MOVED => items.push(Item::decode(k, v)?),
                             _ => return Err(bad),
                         }
                         Ok(())
@@ -476,6 +492,51 @@ impl<D: BlockDevice> Fs<D> {
             report.fault(format!(
                 "the root says {} free and {} waiting; the tables say {} and {}",
                 root.free, root.waiting, report.free_blocks, report.waiting_blocks
+            ));
+        }
+        // The moved table, and how many blocks of each item a commit reaches.
+        let parts = root.parts;
+        let of = |at: u64| parts.iter().position(|part| part.addresses().contains(&at));
+        for pointer in &pool_nodes {
+            if of(pointer.address).is_some_and(|part| parts[part].state == PartState::Emptied) {
+                report.fault(format!("the pool tree node at {} is on a part that is emptied", pointer.address));
+            }
+        }
+        let mut reached: BTreeMap<u64, (Item, u64)> = BTreeMap::new();
+        let mut held = alloc::vec![0u64; parts.len()];
+        let mut end_of_last = 0;
+        for item in &items {
+            if item.at < end_of_last {
+                report.fault(format!("moved items overlap at {}", item.at));
+            }
+            end_of_last = item.at + item.count;
+            claim(&mut owner, &mut report, item.place, item.count, 5, "a new place");
+            if !of(item.place).is_some_and(|part| matches!(parts[part].state, PartState::InUse | PartState::Leaving)) {
+                report.fault(format!("the new place {} of {} is on no part that may have one", item.place, item.at));
+            }
+            let (first, last) = (of(item.at), of(end_of_last - 1));
+            if first != last {
+                report.fault(format!("the moved item at {} is not of one part", item.at));
+            } else if let Some(part) = first {
+                held[part] += item.count;
+                if parts[part].state != PartState::Out {
+                    claim(&mut owner, &mut report, item.at, item.count, 6, "a moved address");
+                }
+            }
+            report.moved_blocks += item.count;
+            reached.insert(item.at, (*item, 0));
+        }
+        if (root.moved, root.moved_entries) != (report.moved_blocks, items.len() as u64)
+            || (root.moved, root.moved_entries) != (self.st.moved.blocks, self.st.moved.entries)
+            || !parts.iter().map(|part| part.held).eq(held.iter().copied())
+        {
+            report.fault(format!(
+                "the root says {} blocks moved by {} items, {:?} of them held; the table says {}, {} and {held:?}",
+                root.moved,
+                root.moved_entries,
+                parts.iter().map(|part| part.held).collect::<Vec<_>>(),
+                report.moved_blocks,
+                items.len()
             ));
         }
         // What is in memory must be what the tables say, with the runs whose
@@ -651,9 +712,27 @@ impl<D: BlockDevice> Fs<D> {
         let head = commits.len().saturating_sub(1);
         let mut head_blocks = 0;
         let mut dead_blocks = 0;
+        let mut end_of_last = 0;
         for (&address, run) in &runs {
             report.volume_blocks += run.blocks;
-            claim(&mut owner, &mut report, address, run.blocks, 4, "a block a commit reaches");
+            if address < end_of_last {
+                report.fault(format!("the run at {address} overlaps the one before it"));
+            }
+            end_of_last = address.saturating_add(run.blocks);
+            // Each block at its own place, or moved.
+            let mut at = address;
+            while at < end_of_last {
+                let here = reached.range_mut(..=at).next_back().map(|(_, entry)| entry).filter(|(item, _)| at < item.at + item.count);
+                if let Some((item, blocks)) = here {
+                    let end = end_of_last.min(item.at + item.count);
+                    *blocks += end - at;
+                    at = end;
+                } else {
+                    let end = reached.range(at..).next().map_or(end_of_last, |(&next, _)| next.min(end_of_last));
+                    claim(&mut owner, &mut report, at, end - at, 4, "a block a commit reaches");
+                    at = end;
+                }
+            }
             if run.count != run.last - run.first + 1 {
                 report.fault(format!("the run at {address} is not reached by every commit between its first and last"));
             }
@@ -701,12 +780,69 @@ impl<D: BlockDevice> Fs<D> {
                 volume.head_blocks, volume.dead_blocks, head_blocks, dead_blocks
             ));
         }
-        let mut lone = owner.parts.iter().flat_map(|(first, who)| (*first..).zip(who)).filter(|(_, who)| **who == 0);
+        for (item, blocks) in reached.values().filter(|(item, blocks)| *blocks != item.count) {
+            report.fault(format!("kept commits reach {blocks} of the {} blocks moved from {}", item.count, item.at));
+        }
+        // The addresses of a part that is emptied may be in no table.
+        let whole = owner.parts.iter().filter(|(first, _)| of(*first).is_none_or(|part| parts[part].state != PartState::Emptied));
+        let mut lone = whole.flat_map(|(first, who)| (*first..).zip(who)).filter(|(_, who)| **who == 0);
         if let Some((first, _)) = lone.next() {
             let unowned = 1 + lone.count();
             report.fault(format!("{unowned} blocks have no owner, the first at {first}"));
         }
         Ok(report)
+    }
+
+    /// The files and versions that have one of the blocks which the move of a
+    /// part found not to read, for the person who is asked to give them up. It
+    /// reads the records of every kept commit.
+    pub fn unread_files(&mut self) -> Result<Vec<Unread>, Error> {
+        let bad: BTreeSet<u64> = self.unread().into_iter().collect();
+        let mut found = Vec::new();
+        if bad.is_empty() {
+            return Ok(found);
+        }
+        // A node in memory would hide that its block does not read.
+        self.st.forget_nodes();
+        let hit = |pointer: &Pointer| bad.range(pointer.address..pointer.address + pointer.blocks()).next().is_some();
+        for commit in self.commits.clone() {
+            let tree = self.commit_record(commit)?.tree;
+            // Each name by its object, and the files that are hit.
+            let mut names: BTreeMap<u64, (u64, String)> = BTreeMap::new();
+            let mut files: BTreeSet<u64> = BTreeSet::new();
+            let (mut records, mut plain) = (false, false);
+            let head = commit == self.vol.head;
+            walk(&mut self.st, TREE_VOLUME, &tree, None, None, &mut |_| false, &mut |seen| match seen {
+                Seen::Node(_) => {}
+                Seen::Bad(..) => records = true,
+                Seen::Item(k, v) => match object_key_parts(k) {
+                    // A file's record comes before its chunks. Those of one
+                    // without history are the head's alone.
+                    Ok((_, item::RECORD, _)) => plain = ObjectRecord::decode(v).is_ok_and(|record| record.no_history()),
+                    Ok((dir, item::ENTRY, name)) => {
+                        if let (Ok((object, _)), Ok(name)) = (entry_decode(v), core::str::from_utf8(name)) {
+                            names.insert(object, (dir, name.into()));
+                        }
+                    }
+                    Ok((object, item::CHUNK, _)) if (head || !plain) && Pointer::decode(v).is_ok_and(|pointer| hit(&pointer)) => {
+                        files.insert(object);
+                    }
+                    _ => {}
+                },
+            });
+            if records {
+                found.push(Unread { commit, path: None });
+            }
+            for file in files {
+                let (mut path, mut at, mut depth) = (String::new(), file, 0);
+                while let Some((dir, name)) = names.get(&at).filter(|_| depth < 4096) {
+                    path = if path.is_empty() { name.clone() } else { format!("{name}/{path}") };
+                    (at, depth) = (*dir, depth + 1);
+                }
+                found.push(Unread { commit, path: Some(path) });
+            }
+        }
+        Ok(found)
     }
 
     fn check_objects(report: &mut CheckReport, commit: &CommitRecord, objects: &Objects) {
