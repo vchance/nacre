@@ -1239,7 +1239,8 @@ fn a_session_is_told_the_partitions_of_the_volume() {
     assert_eq!(lines.iter().map(|line| (line.blocks, line.left, line.state)).collect::<Vec<_>>(), [(4096, 0, 1), (2048, 0, 1)]);
     assert_eq!((lines[1].id, lines[1].place), ([9; 16], None));
     for place in [None, Some(0), Some(1 << 40)] {
-        let line = PartLine { id: [3; 16], place, blocks: 5, left: 6, state: 2 };
+        let progress = nacre_files::service::Progress { seconds: place.map(|_| 77), no_room: place.is_some(), unread: 9 };
+        let line = PartLine { id: [3; 16], place, blocks: 5, left: 6, state: 2, progress };
         assert_eq!(PartLine::decode(&line.encode()), line);
     }
     assert_eq!(proto::input_len(op::PARTS, [u64::MAX; 4]), Some(0));

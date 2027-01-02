@@ -425,6 +425,31 @@ pub mod op {
     /// `reason` is the place in `nacre_fs::join::REASONS` and one, or 0.
     /// `READ_ONLY`: the pool takes no writes. Any other badge: `UNSUPPORTED`.
     pub const JOIN: u32 = 44;
+    /// (one of [`super::separate`], where the partition begins on its drive in
+    /// bytes, 0, 0): **only on [`super::REWIRE_BADGE`]**, the root task's. A part
+    /// of the volume leaves it while it is in use
+    /// ([`crate::service::Service::separate`], `docs/design-strands.md` 5). `OK`,
+    /// with what each says; or `FAILED` -> [`crate::service::Separated::words`].
+    /// `NOT_FOUND`: no such part. Any other badge: `UNSUPPORTED`.
+    pub const SEPARATE: u32 = 45;
+}
+
+/// What [`op::SEPARATE`] is asked for.
+pub mod separate {
+    /// -> (blocks that it holds, blocks that are free on the others, blocks that
+    /// are missing, blocks left for programs meanwhile). Nothing is changed.
+    pub const ROOM: u64 = 1;
+    /// The part begins to leave.
+    pub const BEGIN: u64 = 2;
+    /// The one that is leaving stays, whichever it is.
+    pub const STOP: u64 = 3;
+    /// The blocks that do not read, and that hold the move up, are given up.
+    pub const GIVE_UP: u64 = 4;
+    /// -> (1, where it begins, 0, 0): a partition that the service was given and
+    /// that is no part of the volume: it has left, or was to join and did not. The
+    /// service has closed it with this answer. (0, 0, 0, 0): there is none. The
+    /// service signals `wiring::SERVING` when there is one to ask for.
+    pub const LET_GO: u64 = 5;
 }
 
 /// Bytes of a partition in the answer to [`op::PARTS`].
@@ -444,13 +469,19 @@ pub struct PartLine {
     /// What the volume's root says of it: one of `nacre_fs`'s `PartState`s, or
     /// 0, when it has a label of the volume and is no part of it.
     pub state: u64,
+    /// How its move stands, if it is leaving. It goes with `state` in one word:
+    /// bit 8, the unread blocks from bit 16 on, and the seconds from bit 32 on.
+    pub progress: crate::service::Progress,
 }
 
 impl PartLine {
     pub fn encode(&self) -> [u8; PART_BYTES] {
         let mut out = [0; PART_BYTES];
         out[..16].copy_from_slice(&self.id);
-        let words = [self.place.unwrap_or(u64::MAX), self.blocks, self.left, self.state];
+        let crate::service::Progress { seconds, no_room, unread } = self.progress;
+        let seconds = u64::from(seconds.unwrap_or(u32::MAX));
+        let state = self.state & 0xff | u64::from(no_room) << 8 | unread.min(0xffff) << 16 | seconds << 32;
+        let words = [self.place.unwrap_or(u64::MAX), self.blocks, self.left, state];
         for (place, word) in out[16..].chunks_exact_mut(8).zip(words) {
             place.copy_from_slice(&word.to_le_bytes());
         }
@@ -465,7 +496,13 @@ impl PartLine {
         };
         let mut id = [0; 16];
         id.copy_from_slice(&bytes[..16]);
-        Self { id, place: Some(word(0)).filter(|&place| place != u64::MAX), blocks: word(1), left: word(2), state: word(3) }
+        let state = word(3);
+        let progress = crate::service::Progress {
+            seconds: Some((state >> 32) as u32).filter(|&seconds| seconds != u32::MAX),
+            no_room: state >> 8 & 1 != 0,
+            unread: state >> 16 & 0xffff,
+        };
+        Self { id, place: Some(word(0)).filter(|&place| place != u64::MAX), blocks: word(1), left: word(2), state: state & 0xff, progress }
     }
 }
 

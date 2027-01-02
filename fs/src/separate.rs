@@ -16,6 +16,25 @@ use crate::format::{Geometry, NODE, NODE_BLOCKS, PartEntry, PartState, PartTable
 use crate::fs::Fs;
 use crate::rings::PartId;
 
+/// Why a part does not leave, or stay: every text that [`Error::NotSeparated`]
+/// has, as [`crate::join::REASONS`].
+pub const REASONS: [&str; 3] = [
+    "a partition is leaving already",
+    "it is the only partition of the volume",
+    "the partition is empty already, and leaves",
+];
+const ONE_ALREADY: Error = Error::NotSeparated(REASONS[0]);
+const ONLY: Error = Error::NotSeparated(REASONS[1]);
+const EMPTY_ALREADY: Error = Error::NotSeparated(REASONS[2]);
+
+/// The place in [`REASONS`] of what `error` says, if that is why it was refused.
+pub fn reason(error: &Error) -> Option<usize> {
+    match error {
+        Error::NotSeparated(why) => REASONS.iter().position(|reason| reason == why),
+        _ => None,
+    }
+}
+
 /// Nodes of the pool's tree written anew in one step.
 const NODES: u64 = 32;
 /// Blocks moved, pieces they were cut into, and changed items of the moved
@@ -204,10 +223,10 @@ impl<D: BlockDevice> Fs<D> {
         self.writable()?;
         let part = *self.parts().iter().find(|part| part.id == *id).ok_or(Error::NotFound)?;
         if self.departing().is_some() {
-            return Err(Error::NotSeparated("a partition is leaving already"));
+            return Err(ONE_ALREADY);
         }
         if self.parts().len() < 2 {
-            return Err(Error::NotSeparated("it is the only partition of the volume"));
+            return Err(ONLY);
         }
         // Nothing in memory lies on the part after this, and what waited is
         // free where it can be.
@@ -230,7 +249,7 @@ impl<D: BlockDevice> Fs<D> {
         self.writable()?;
         let part = self.departing().ok_or(Error::NotFound)?;
         if part.state != PartState::Leaving {
-            return Err(Error::NotSeparated("the partition is empty already, and leaves"));
+            return Err(EMPTY_ALREADY);
         }
         self.checkpoint()?;
         if !self.room_for_checkpoint(0)? {

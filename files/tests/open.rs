@@ -377,9 +377,9 @@ fn a_volume_of_two_partitions() {
     assert_eq!(blank, Some(Refusal::Pool(Error::NotFormatted)));
 }
 
-/// A service that is started again while a partition joins is given that one
-/// too, and it may have no label yet, or still that of what was in it
-/// (`docs/design-strands.md` 7.3): the volume opens without it. One that is a
+/// A service that is started again while a partition joins, or just after one
+/// has left, is given that one too, and it may have no label yet, or still that of
+/// what was in it, or none any more (`docs/design-strands.md` 7.3): the volume opens without it. One that is a
 /// part is missed as ever, whatever is given in its place.
 #[test]
 fn a_partition_that_was_only_to_join_is_left_out() {
@@ -394,8 +394,8 @@ fn a_partition_that_was_only_to_join_is_left_out() {
         assert_eq!(fs.devices().count(), 2);
         let missing = open_volume(vec![device(2), stranger()], options()).err();
         assert_eq!(missing, Some(Refusal::Pool(Error::MissingPart([7; 16]))));
-        // The first is the volume's own: nothing is opened in its place.
-        let first = open_volume(vec![blank(), device(2), device(3)], options()).err();
-        assert_eq!(first, Some(Refusal::Pool(Error::NotFormatted)));
     }
+    // The first of them may be the one that left.
+    let (fs, how) = open_volume(vec![blank(), device(2), device(3)], options()).unwrap();
+    assert_eq!((how, fs.parts().len(), fs.info().pool, fs.devices().count()), (Opened::Existing, 2, pool, 2));
 }

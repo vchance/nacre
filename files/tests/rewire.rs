@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use nacre_files::attach::{self, Attachment, Caller, Facts, Verdict};
-use nacre_files::proto::{self, BUFFER, DURABLE, ROOT_HANDLE, kind, op, status};
-use nacre_files::service::{Clock, Config, Joined, RewireError, Service};
+use nacre_files::proto::{self, BUFFER, DURABLE, PartLine, ROOT_HANDLE, kind, op, status};
+use nacre_files::service::{AFTER_OPEN_NS, AT_WORK_NS, BETWEEN_NS, Clock, Config, Joined, RewireError, Separated, Service};
 use nacre_fs::format::{Geometry, Label};
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, FormatOptions, Fs, MemDevice, Moving, OpenOptions, Retention, Rights, Stamp, WallClock};
 
 const BLOCK: usize = 4096;
 
@@ -248,6 +248,11 @@ impl BlockDevice for Driver {
 
     fn lost(&self) -> bool {
         self.lost.get()
+    }
+
+    /// Another number for each partition.
+    fn place(&self) -> Option<u64> {
+        Some(Rc::as_ptr(&self.disk) as usize as u64)
     }
 }
 
@@ -1434,6 +1439,181 @@ fn takes_no_writes() -> Rig {
     rig.driver = Driver { read_only: true, ..rig.driver.replaced() };
     rig.service.rewire(rig.driver.clone(), false).unwrap();
     rig
+}
+
+/// A service on a volume of two partitions, the first with files, and its devices.
+fn to_be_separated() -> (Rig, usize, [Rc<RefCell<Drive>>; 2]) {
+    let (mut rig, slot) = to_be_joined();
+    for n in 0..6u8 {
+        rig.file(slot, &format!("old{n}"), &vec![n + 1; 150_000]);
+    }
+    let two = Drive::new(1400);
+    assert_eq!(rig.service.join(beside(&rig.driver, &two), [9; 16]), Joined::Done);
+    let one = rig.driver.disk.clone();
+    (rig, slot, [one, two])
+}
+
+/// What the program does in a turn of its loop: the step that is due.
+fn turn(rig: &mut Rig) -> Option<Moving> {
+    let due = rig.service.move_due(rig.now)?;
+    if due > rig.now {
+        return None;
+    }
+    let clock = rig.clock();
+    rig.service.tick(&clock);
+    rig.service.move_on(&clock)
+}
+
+/// A part leaves while a session is open: files are written and read all
+/// through it, its handles, an open transaction and the generation stay. While the
+/// session asks, a step is made once in a while, and else one after another. What
+/// is left opens with the other partition alone.
+#[test]
+fn a_part_leaves_while_sessions_are_open() {
+    let (mut rig, slot, [one, two]) = to_be_separated();
+    let given = [rig.driver.clone(), beside(&rig.driver, &two)];
+    let place = given[0].place().unwrap();
+    let old = rig.ok(slot, op::LOOKUP, [ROOT_HANDLE, 0, 4, 0], b"old3").0[0];
+    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let generation = rig.ok(slot, op::INFO, [0; 4], &[]).0[0];
+    let room = rig.service.room_to_separate(place).unwrap();
+    assert!(room.missing == 0 && room.holds > 200 && room.for_programs > 0, "{room:?}");
+    assert_eq!(rig.service.room_to_separate(place + 1), None);
+    assert_eq!((rig.service.separate(place + 1), rig.service.stop_separating()), (Separated::NotFound, Separated::NotFound));
+    assert_eq!(rig.service.move_due(rig.now), None);
+    assert_eq!(rig.service.separate(place), Separated::Done);
+    // Once more, and the other.
+    for place in [place, given[1].place().unwrap()] {
+        assert!(matches!(rig.service.separate(place), Separated::Refused(0)));
+    }
+    // It can stay, and leave after all.
+    assert_eq!(turn(&mut rig), Some(Moving::More));
+    assert_eq!(rig.service.stop_separating(), Separated::Done);
+    assert_eq!(rig.service.move_due(rig.now), None);
+    assert_eq!(rig.service.separate(place), Separated::Done);
+
+    let (mut at_work, mut alone, mut writes) = (0, 0, 0u8);
+    let mut estimated = false;
+    loop {
+        assert!(at_work + alone < 20_000, "it does not end");
+        if at_work < 40 {
+            // The session asks: then the next step is not at once.
+            let name = format!("new{}", writes % 4);
+            rig.file(slot, &format!("{name}-{writes}"), &vec![writes; 9000]);
+            assert_eq!(rig.read(slot, old, 150_000).unwrap(), [4; 150_000]);
+            writes += 1;
+            let moved = turn(&mut rig);
+            assert_eq!(moved, Some(Moving::More));
+            assert_eq!(rig.service.move_due(rig.now), Some(rig.now + BETWEEN_NS));
+            assert_eq!(turn(&mut rig), None);
+            at_work += 1;
+            let (words, lines) = rig.ok(slot, op::PARTS, [0; 4], &[]);
+            let line = PartLine::decode(lines[..words[0] as usize].as_chunks().0.iter().find(|line| PartLine::decode(line).state == 2).unwrap());
+            assert!(line.left <= room.holds && line.place == Some(place) && !line.progress.no_room);
+            estimated |= line.progress.seconds.is_some();
+            continue;
+        }
+        rig.now += if alone == 0 { AT_WORK_NS } else { 1_000_000 };
+        alone += 1;
+        match turn(&mut rig) {
+            Some(Moving::More) => assert_eq!(rig.service.move_due(rig.now), Some(rig.now)),
+            Some(Moving::Done) => break,
+            other => panic!("{other:?} after {alone}"),
+        }
+        assert_eq!(rig.service.not_held(&given), None);
+    }
+    assert!(estimated && alone > 3, "{alone}");
+    assert_eq!(rig.service.move_due(rig.now), None);
+    assert_eq!(rig.service.not_held(&given), Some(0));
+    assert_eq!(rig.service.fs().unwrap().parts().len(), 1);
+    assert_eq!(rig.ok(slot, op::INFO, [0; 4], &[]).0[0], generation);
+    assert_eq!(rig.read(slot, old, 150_000).unwrap(), [4; 150_000]);
+    let made = rig.ok(slot, op::CREATE, [ROOT_HANDLE, txn, 2, kind::FILE], b"in").1;
+    assert!(made.is_empty());
+    rig.ok(slot, op::COMMIT | DURABLE, [txn, 0, 0, 0], &[]);
+    assert!(rig.service.fs().unwrap().check().unwrap().ok());
+    // The partition is blank to whoever looks, and the volume whole without it.
+    for drive in [&one, &two] {
+        drive.borrow_mut().power_cut();
+    }
+    assert!(Fs::open(Driver::on(one), Default::default()).is_err());
+    let mut fs = Fs::open(Driver::on(two), Default::default()).unwrap();
+    let root = fs.root();
+    for (name, byte, size) in (0..6).map(|n| (format!("old{n}"), n + 1, 150_000)).chain((0..writes).map(|n| (format!("new{}-{n}", n % 4), n, 9000))) {
+        let file = fs.lookup(None, &root, &name).unwrap();
+        assert_eq!(fs.read(None, &file, 0, 200_000).unwrap(), vec![byte; size], "{name}");
+    }
+}
+
+/// The driver is lost at calls all through a move, again and again, with a session
+/// that writes. The move goes on by itself once the pool is on a new driver, a
+/// while after; what was confirmed is there, before and after a power cut; and
+/// where the part had left already, the pool opens without it although it is
+/// given.
+#[test]
+fn a_move_goes_on_after_every_loss_of_the_driver() {
+    let (mut losses, mut after_it_left) = (0, 0);
+    // Another number of calls from one loss to the next.
+    for calls in [3, 7, 12, 19, 31, 53, 90] {
+        let (mut rig, slot, [one, two]) = to_be_separated();
+        let place = rig.driver.place().unwrap();
+        assert_eq!(rig.service.separate(place), Separated::Done);
+        let mut confirmed = BTreeMap::new();
+        let mut more = calls;
+        rig.lose_after(more);
+        for n in 0u32.. {
+            assert!(n < 30_000, "{calls}: it does not end: {:?}", rig.service.fs().map(|fs| fs.separation()));
+            rig.now += SECOND;
+            let done = turn(&mut rig) == Some(Moving::Done);
+            let (name, value) = (format!("w{}", n % 5), vec![n as u8; 5000]);
+            if n % 3 == 0 && !rig.service.detached() && !done {
+                let made = rig.call(slot, op::CREATE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name.as_bytes());
+                let file = match made.0 {
+                    status::OK => made.1[0],
+                    _ => rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, name.len() as u64, 0], name.as_bytes()).1[0],
+                };
+                confirmed.remove(&name);
+                if file != 0 && rig.call(slot, op::WRITE | DURABLE, [file, 0, 0, 5000], &value).0 == status::OK {
+                    confirmed.insert(name, value);
+                }
+            }
+            if rig.service.detached() {
+                losses += 1;
+                rig.service.take_interrupted();
+                rig.driver = Driver::on(one.clone());
+                let devices = vec![rig.driver.clone(), beside(&rig.driver, &two)];
+                devices.iter().for_each(|device| device.clone().flush().unwrap());
+                rig.service.rewire_parts(devices.clone(), true).unwrap_or_else(|why| panic!("{calls}, {n}: {why:?}"));
+                // Every time a little further, or the same step is lost for ever.
+                more += 2;
+                rig.lose_after(more);
+                if rig.service.not_held(&devices) == Some(0) {
+                    after_it_left += 1;
+                    break;
+                }
+                let due = rig.service.move_due(rig.now);
+                assert!(due.is_none_or(|due| due == rig.now + AFTER_OPEN_NS), "{due:?}");
+                rig.now += AFTER_OPEN_NS;
+            } else if done {
+                break;
+            }
+        }
+        rig.driver.budget.set(None);
+        assert_eq!(rig.service.fs().unwrap().parts().len(), 1, "{calls}");
+        assert!(rig.service.fs().unwrap().check().unwrap().ok(), "{calls}");
+        for drive in [&one, &two] {
+            drive.borrow_mut().power_cut();
+        }
+        let mut fs = Fs::open(Driver::on(two), Default::default()).unwrap();
+        let root = fs.root();
+        let old = (0..6u8).map(|n| (format!("old{n}"), vec![n + 1; 150_000]));
+        for (name, value) in old.chain(confirmed) {
+            let file = fs.lookup(None, &root, &name).unwrap();
+            assert!(fs.read(None, &file, 0, 200_000).unwrap() == value, "{calls}: {name}");
+        }
+    }
+    println!("{losses} losses, {after_it_left} after the part had left");
+    assert!(losses > 50, "{losses}");
 }
 
 /// A partition that has the volume's label and is no part of it (a joining that

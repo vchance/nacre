@@ -96,12 +96,13 @@ pub struct OpenOptions {
     /// (`docs/filesystem-format.md` 7). It can read the whole device, so the
     /// file service does not set it: a tool on a host does.
     pub search_for_label: bool,
-    /// Of several partitions, one after the first that has no label, or that of
-    /// another pool, is left out, and what is given to the pool is the others.
+    /// Of several partitions, one that has no label, or one after another that
+    /// has a label of another pool, is left out, and what is given to the pool is
+    /// the others.
     /// For the file service, which is started again with a partition that was
-    /// being joined when it ended: that one may not have its label yet
-    /// (`docs/design-strands.md` 7.3). If the root names it all the same, it is
-    /// a part that is missing, and the open says so.
+    /// being joined when it ended, or that had just left: that one may have no
+    /// label yet, or none any more (`docs/design-strands.md` 7.3). If the root
+    /// names it all the same, it is a part that is missing, and the open says so.
     pub leave_out_strangers: bool,
 }
 
@@ -889,9 +890,13 @@ impl<D: BlockDevice> Fs<D> {
         let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
         let mut read_only = options.read_only;
         let mut all = Vec::with_capacity(devices.len());
+        let mut without = false;
         for (seat, dev) in devices.into_iter().enumerate() {
             let part = match Self::part_on(dev, seat, &options, verify) {
-                Err(Error::NotFormatted) if options.leave_out_strangers && seat != 0 => continue,
+                Err(Error::NotFormatted) if options.leave_out_strangers => {
+                    without = true;
+                    continue;
+                }
                 part => part?,
             };
             let first = all.first().map(|first: &PartHere<D>| first.label.pool);
@@ -900,7 +905,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             all.push(part);
         }
-        let label = all.first().ok_or(Error::InvalidArgument)?.label;
+        let label = all.first().ok_or(if without { Error::NotFormatted } else { Error::InvalidArgument })?.label;
         if all.iter().any(|part| part.label.pool != label.pool) {
             return Err(Error::InvalidArgument);
         }

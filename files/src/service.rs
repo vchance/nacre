@@ -201,6 +201,9 @@ mod demand;
 pub const MAPPED_BYTES: usize = demand::LIMIT;
 pub mod group;
 mod ledger;
+mod strand;
+
+pub use strand::{AFTER_OPEN_NS, AGAIN_NS, AT_WORK_NS, BETWEEN_NS, Progress, Separated};
 
 use group::{Flushed, Owed, Parked, Submitted};
 
@@ -406,6 +409,8 @@ pub struct Service<D: BlockDevice + Clone> {
     hold: bool,
     /// A change was made since this service started (held pools only).
     changed: bool,
+    /// The steps of a part that is leaving ([`strand`]).
+    pace: strand::Pace,
     /// The bytes the pool had written when this service started, to tell whether it has written since.
     written_at_start: u64,
 }
@@ -691,6 +696,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             lost_at: None,
             hold: false,
             changed: false,
+            pace: strand::Pace::default(),
             written_at_start: 0,
         }
     }
@@ -1539,6 +1545,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let Some(input) = proto::input_len(label, words) else {
             return fail(status::TOO_LARGE);
         };
+        self.pace.request(clock.monotonic);
         self.tick(clock);
         if self.sessions.get(slot).is_none_or(Option::is_none) {
             return fail(status::NO_SESSION);
@@ -1712,6 +1719,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         let generation = self.generation;
         let flags = self.flags();
         let open = self.open_since(slot, clock.monotonic);
+        let progress = (label & OP_MASK == op::PARTS).then(|| self.progress(clock.monotonic)).flatten().unwrap_or_default();
         let ledger = &mut self.ledger;
         let (derived, derived_made, instance) = (&mut self.derived, &mut self.derived_made, self.instance);
         let (Some(fs), Some(session)) = (self.fs.as_mut(), self.sessions[slot].as_mut()) else {
@@ -1772,8 +1780,9 @@ impl<D: BlockDevice + Clone> Service<D> {
                 let mut end = 0;
                 for ((id, device, state), out) in fs.partitions().zip(buffer.chunks_exact_mut(PART_BYTES)) {
                     let left = leaving.filter(|separation| separation.part == id).map_or(0, |separation| separation.left);
+                    let progress = if leaving.is_some_and(|separation| separation.part == id) { progress } else { Progress::default() };
                     let state = state.map_or(0, |state| state as u64);
-                    out.copy_from_slice(&PartLine { id, place: device.place(), blocks: device.info().blocks, left, state }.encode());
+                    out.copy_from_slice(&PartLine { id, place: device.place(), blocks: device.info().blocks, left, state, progress }.encode());
                     end += PART_BYTES;
                 }
                 let info = fs.info();

@@ -28,7 +28,7 @@ use nacre_files::attach::{self, Attachment, Caller, Verdict};
 use nacre_files::open::{self, Opened};
 use nacre_files::proto::{self, BUFFER, SESSIONS, kind, mark, op, status};
 use nacre_files::service::group::{self, Replies, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Joined, Service, said_of};
+use nacre_files::service::{Clock, Config, Interrupted, Joined, Separated, Service, said_of};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::{FormatOptions, Fs, Retention};
 use user::files::{Error as Refused, Session, wiring};
@@ -1557,6 +1557,7 @@ fn run_service<D: Rewirable>(
         // (`docs/design-restart.md` 7, "Healthy"). Nothing is there if not.
         let _ = user::signal(wiring::SERVING);
     }
+    let mut pauses = Pauses::default();
     loop {
         // While detached nothing touches the pool or the device: no tick, no
         // checkpoint. A pool that failed on the periodic work finds itself
@@ -1604,6 +1605,16 @@ fn run_service<D: Rewirable>(
             // Nothing waits (a group may have emptied through orphans).
             server.drained = 0;
         }
+        // A part that is leaving: one step, between two requests. Then whoever
+        // has asked meanwhile, before the next.
+        let mut moving = server.service.move_due(clock());
+        if moving.is_some_and(|due| due <= clock()) {
+            move_on(&mut server, &current, &mut pauses);
+            if server.service.detached() {
+                continue;
+            }
+            moving = server.service.move_due(clock());
+        }
         // Commits wait for one checkpoint, made at `due`: after the commits
         // already queued are taken (at most `DRAIN_MAX`), or when it is due
         // and nothing is queued. Never while detached: the group waits for
@@ -1619,6 +1630,7 @@ fn run_service<D: Rewirable>(
                 group::Step::Receive { deadline, due } => (deadline, due),
             }
         };
+        let deadline = moving.map_or(deadline, |due| deadline.min(due));
         // One capability may come with a call: the token, at `OPEN`, or the
         // new range, at `REWIRE`, where it is one for each partition of the
         // volume. They need slots in a row: where there are not as many, a
@@ -1678,6 +1690,10 @@ fn run_service<D: Rewirable>(
             #[cfg(feature = "usb-crash-test")]
             JOIN_ENDS.store(words[0], Ordering::Relaxed);
             join(&mut server, &mut current, &mut attachment, answer, &brought);
+            continue;
+        }
+        if supervisor && label == op::SEPARATE {
+            separate(&mut server, &mut current, &mut attachment, answer, words);
             continue;
         }
         if supervisor {
@@ -1966,6 +1982,97 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
     }
 }
 
+/// What the steps of a move took, for the log: who reads it sees how long a
+/// request may have waited for one.
+#[derive(Default)]
+struct Pauses {
+    steps: u64,
+    longest: u64,
+    all: u64,
+    /// What was said last of why it does not go on.
+    told: Option<nacre_fs::Moving>,
+}
+
+/// One step of the move of a part that is leaving, and, once it has left, word to
+/// the supervisor that it may ask for it.
+#[inline(never)]
+fn move_on<D: Rewirable>(server: &mut Server<D>, current: &[D], pauses: &mut Pauses) {
+    use nacre_fs::Moving;
+    let began = clock();
+    let moved = server.service.move_on(&now(server.boot));
+    let took = clock().saturating_sub(began);
+    pauses.steps += 1;
+    pauses.longest = pauses.longest.max(took);
+    pauses.all = pauses.all.saturating_add(took);
+    match moved {
+        Some(Moving::More) => pauses.told = None,
+        Some(Moving::Done) => {
+            println!("files: a partition has left the volume: {} steps, {} ms in all, the longest {} us", pauses.steps, pauses.all / 1_000_000, pauses.longest / 1000);
+            *pauses = Pauses::default();
+            tell_let_go(server, current);
+        }
+        stuck if stuck == pauses.told => {}
+        Some(stuck) => {
+            pauses.told = Some(stuck);
+            println!("files: a partition that is leaving waits: {}", if stuck == Moving::NoRoom { "there are no free blocks to move to" } else { "some of its blocks do not read" });
+        }
+        None => println!("files: a step of a partition that is leaving failed; it is tried again"),
+    }
+}
+
+/// The supervisor learns that a partition it gave this service is not the
+/// volume's, if there is one, and asks for it (`proto::separate::LET_GO`).
+fn tell_let_go<D: Rewirable>(server: &Server<D>, current: &[D]) {
+    if server.service.not_held(current).is_some() {
+        let _ = user::signal(wiring::SERVING);
+    }
+}
+
+/// `SEPARATE`: what the supervisor asks about a part that leaves, between two
+/// requests.
+#[inline(never)]
+fn separate<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: &mut Attachment<Waiting>, answer: u64, words: [u64; 4]) {
+    use proto::separate as ask;
+    let [what, place, ..] = words;
+    let changes = matches!(what, ask::BEGIN | ask::STOP | ask::GIVE_UP);
+    if changes && !attachment.detached() {
+        // The calls that wait for a group checkpoint are answered first.
+        flush_and_watch(server, attachment);
+    }
+    let said = if attachment.detached() {
+        Message::new(status::FAILED, Separated::Failed.words())
+    } else if what == ask::ROOM {
+        match server.service.room_to_separate(place) {
+            Some(room) => Message::new(status::OK, [room.holds, room.free, room.missing, room.for_programs]),
+            None => Message::new(status::NOT_FOUND, [0; 4]),
+        }
+    } else if what == ask::LET_GO {
+        match server.service.not_held(current).filter(|_| current.len() > 1) {
+            Some(at) => {
+                let gone = current.remove(at);
+                let place = gone.place().unwrap_or(0);
+                gone.give_up();
+                println!("files: the partition at {place} is not the volume's and is let go");
+                Message::new(status::OK, [1, place, 0, 0])
+            }
+            None => Message::new(status::OK, [0; 4]),
+        }
+    } else if changes {
+        WORK_UNTIL.store(clock().saturating_add(attach::JOIN_WORK_NS), Ordering::Relaxed);
+        let done = match what {
+            ask::BEGIN => server.service.separate(place),
+            ask::STOP => server.service.stop_separating(),
+            _ => server.service.give_up_unread(),
+        };
+        WORK_UNTIL.store(0, Ordering::Relaxed);
+        println!("files: a partition was to {}: {done:?}", ["leave", "stay", "leave without what does not read"][(what - ask::BEGIN) as usize]);
+        Message::new(if done == Separated::Done { status::OK } else { status::FAILED }, done.words())
+    } else {
+        Message::new(status::UNSUPPORTED, [0; 4])
+    };
+    let _ = reply(answer, &said);
+}
+
 /// This program ends here, if the test names this place.
 #[cfg(feature = "usb-crash-test")]
 fn join_ends_at(place: nacre_supervise::off::Fault) {
@@ -2064,6 +2171,8 @@ fn rewire<D: Rewirable>(
     attachment.rewired();
     println!("files: reattached (driver instance {driver}, generation {:#x})", server.service.generation());
     let _ = reply(answer, &Message::new(status::OK, [0; 4]));
+    // Left before the supervisor asked for it, or found not to have joined.
+    tell_let_go(server, current);
     // The group that waited for a checkpoint when the driver went: every
     // member is answered by what the pool holds now, once, and none is
     // applied again. Before the calls that waited without being run.

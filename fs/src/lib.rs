@@ -34,7 +34,7 @@ mod ops;
 mod paged;
 pub mod rings;
 mod runs;
-mod separate;
+pub mod separate;
 mod store;
 #[cfg(feature = "stick")]
 pub mod stick;
