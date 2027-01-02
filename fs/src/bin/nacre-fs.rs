@@ -397,6 +397,13 @@ fn run(arguments: &[String]) -> Result<bool, String> {
             };
             let newest = info.rolled_back_from.unwrap_or(info.sequence);
             drop(fs);
+            if info.unsure == Some(nacre_fs::rings::Why::TwoNewest) {
+                println!(
+                    "{why}: there are two different newest ones, as when two copies of a drive were both written to and then mixed. \
+                     Nothing was changed, and `rollback` cannot choose between them. The pool can be read (info, ls, export)."
+                );
+                return Ok(false);
+            }
             if !rest.iter().any(|a| a == "--allow-rollback") {
                 println!(
                     "{why}; root {} reads. Nothing was changed. \

@@ -406,8 +406,8 @@ pub struct Service<D: BlockDevice + Clone> {
     hold: bool,
     /// A change was made since this service started (held pools only).
     changed: bool,
-    /// The pool's checkpoints when this service started, to tell a change that was already made durable.
-    checkpoints_at_start: u64,
+    /// The bytes the pool had written when this service started, to tell whether it has written since.
+    written_at_start: u64,
 }
 
 /// A request that was running when the driver went (`docs/restart-w2.md`).
@@ -671,7 +671,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             lost_at: None,
             hold: false,
             changed: false,
-            checkpoints_at_start: 0,
+            written_at_start: 0,
         }
     }
 
@@ -681,25 +681,27 @@ impl<D: BlockDevice + Clone> Service<D> {
     #[must_use]
     pub fn hold_until_change(mut self) -> Self {
         self.hold = true;
-        self.checkpoints_at_start = self.fs.as_ref().map_or(0, |fs| fs.checkpointed());
+        self.written_at_start = self.fs.as_ref().map_or(0, |fs| fs.written().total());
         self
+    }
+
+    /// Whether the pool has a change, or anything was written to its drive since this service started. A request that is refused can write too: what
+    /// waits in the pool is made free for it first, which takes the pool over (`docs/filesystem-format.md` 7.3).
+    fn touched(&self) -> bool {
+        self.fs.as_ref().is_some_and(|fs| fs.unsaved() || fs.written().total() != self.written_at_start)
     }
 
     /// Remembers a change before anything can drop the pool for a reopen: a reopened pool has nothing unsaved and no checkpoints, and would look
     /// as if none was made. Called where a request has run and before its checkpoint is settled, and before a group's.
     fn latch(&mut self) {
-        if self.hold && !self.changed {
-            if let Some(fs) = self.fs.as_ref() {
-                if fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start {
-                    self.changed = true;
-                }
-            }
+        if self.hold && !self.changed && self.touched() {
+            self.changed = true;
         }
     }
 
     /// Whether a held pool has had no change since this service started.
     pub fn untouched(&self) -> bool {
-        self.hold && !self.changed && self.fs.as_ref().is_some_and(|fs| !fs.unsaved() && fs.checkpointed() == self.checkpoints_at_start)
+        self.hold && !self.changed && self.fs.is_some() && !self.touched()
     }
 
     /// This service as instance `instance` (`docs/design-restart.md` 6.2): no
@@ -940,12 +942,10 @@ impl<D: BlockDevice + Clone> Service<D> {
             return;
         }
         let within = self.checkpoint_within();
+        self.latch();
         let Some(fs) = self.fs.as_mut() else { return };
         fs.set_time(clock.stamp);
         fs.set_time_kind(clock.time);
-        if self.hold && !self.changed && (fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start) {
-            self.changed = true;
-        }
         let held = self.hold && !self.changed;
         let before = fs.checkpointed();
         // What parked requests wait for is made and answered by `flush`, no later:
@@ -2205,7 +2205,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                if self.hold && !self.changed && (fs.unsaved() || fs.checkpointed() != self.checkpoints_at_start) {
+                if self.hold && !self.changed && (fs.unsaved() || fs.written().total() != self.written_at_start) {
                     self.changed = true;
                 }
                 // A pool that takes no writes answers as it did (`READ_ONLY`, through the checkpoint below): this short way is for one that does.

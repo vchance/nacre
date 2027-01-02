@@ -2579,6 +2579,9 @@ fn a_held_pool_writes_nothing_until_a_change_is_made() {
     assert_eq!(commits(&mut rig, s), before, "a held pool dropped history");
     // A SYNC from any client is answered and writes nothing.
     rig.ok(s, op::SYNC, [0; 4], &[]);
+    // Nor does a transaction that changed nothing.
+    let (one, _) = rig.ok(s, op::BEGIN, [0; 4], &[]);
+    rig.ok(s, op::COMMIT, [one[0], 0, 0, 0], &[]);
     passes(&mut rig);
     assert!(rig.service.untouched());
     assert_eq!(rig.service.fs().unwrap().device().image(), &image[..], "the device was written by a service that holds until a change");
@@ -2608,6 +2611,41 @@ fn a_held_pool_does_not_make_the_program_wake_every_ten_milliseconds() {
     rig.service.tick(&clock);
     assert!(rig.service.untouched());
     assert!(rig.service.next_deadline(rig.now) > rig.now + SECOND, "a held pool's deadline is past");
+}
+
+/// A request that is refused for want of space may have written: then the pool does not say that it is untouched.
+#[test]
+fn a_held_pool_that_was_written_for_a_refused_request_is_not_untouched() {
+    let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+    let mut full = Fs::format(MemDevice::new(512), options).unwrap();
+    // First with content, then with names, until an opening has no room for
+    // one more name.
+    let mut image = full.device().image().to_vec();
+    let mut bytes = 8192;
+    for n in 0.. {
+        let root = full.root();
+        let mut txn = full.begin();
+        let file = full.create_file(&mut txn, &root, &format!("f{n}")).unwrap();
+        full.write(&mut txn, &file, 0, &vec![1; bytes]).unwrap();
+        let done = full.commit(txn, nacre_fs::Durability::Durable);
+        if done.is_err() && bytes == 0 {
+            break;
+        }
+        if done.is_err() {
+            bytes = 0;
+        } else {
+            image = full.into_device().into_image();
+        }
+        full = Fs::open(MemDevice::from_image(image.clone()), Default::default()).unwrap();
+    }
+    let fs = Fs::open(MemDevice::from_image(image.clone()), Default::default()).unwrap();
+    let mut rig = rig_with_history(1);
+    rig.service = Service::new(fs, Config::F3).hold_until_change();
+    let s = rig.open(Rights::ALL).unwrap();
+    assert_eq!(rig.call(s, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 3, kind::FILE], b"new").0, status::NO_SPACE);
+    let wrote = rig.service.fs().unwrap().device().image() != &image[..];
+    assert!(wrote, "the case was not met");
+    assert!(!rig.service.untouched());
 }
 
 /// A held pool that is read only answers a `SYNC` as it did: `READ_ONLY`, not `OK`.

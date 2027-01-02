@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Durability, Error, FormatOptions, Fs, MemDevice, OpenOptions};
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Durability, Error, FileFlags, FormatOptions, Fs, MemDevice, OpenOptions};
 
 const BLOCK: usize = 4096;
 const SECTOR: usize = 512;
@@ -36,8 +36,9 @@ enum Fault {
     Flush(u64),
 }
 
-/// A drive with a volatile cache. A write that a failed flush gave up is never
-/// on the medium, and reads go on showing it until it is written again.
+/// A drive with a volatile cache. A write that a failed flush gave up is not
+/// known to be on the medium, whatever later flushes say, and reads go on
+/// showing it until it is written again.
 #[derive(Clone, Default)]
 struct Drive {
     medium: Vec<u8>,
@@ -59,9 +60,15 @@ impl Drive {
     }
 
     /// The medium after the power went. Of each cached block everything is
-    /// there, or nothing (`dice` 0), or some sectors.
+    /// there, or nothing (`dice` 0), or some sectors. Of what a failed flush
+    /// gave up some can have arrived all the same, but for `dice` 0.
     fn after_power(&self, dice: u64) -> Vec<u8> {
         let mut image = self.medium.clone();
+        for (&block, data) in &self.given_up {
+            if dice != 0 && mix(dice ^ block << 24 ^ 5) % 3 == 0 {
+                image[block as usize * BLOCK..][..BLOCK].copy_from_slice(data);
+            }
+        }
         for (&block, data) in &self.cache {
             let one = mix(dice ^ block << 20);
             let sectors = match one % 3 {
@@ -313,6 +320,133 @@ fn what_was_answered_outlives_any_number_of_lost_flushes() {
     }
     println!("instances that lost a flush, by which: {lost:?}");
     assert!(lost[0] >= 70 && lost[1] >= 70, "{lost:?}");
+}
+
+/// The names there are, and the first byte of each file.
+type Names = BTreeMap<String, u8>;
+
+fn names<D: BlockDevice>(fs: &mut Fs<D>) -> Names {
+    let root = fs.root();
+    let entries = fs.list(None, &root, None, 1000).unwrap();
+    let mut found = Names::new();
+    for entry in entries {
+        let file = fs.lookup(None, &root, &entry.name).unwrap();
+        found.insert(entry.name, fs.read(None, &file, 0, 1).unwrap()[0]);
+    }
+    found
+}
+
+/// Files made, rewritten, renamed and removed, in commits that do not wait for
+/// the drive, with a `SYNC` now and then. After any cut there is one of the
+/// states that the program went through, whole, and none from before the last
+/// `SYNC` that was answered: never a later commit without an earlier one.
+#[test]
+fn commits_come_back_in_their_order() {
+    let fresh = Fs::format(MemDevice::new(448), FormatOptions::default()).unwrap().into_device().image().to_vec();
+    let mut cuts = 0;
+    for seed in 0..if short() { 3 } else { 12u64 } {
+        let mut complete = false;
+        let mut at = 0;
+        while !complete {
+            let (done, mask) = (mix(at) & 1 == 0, mix(at ^ seed << 40));
+            let fault = Some(Fault::Stop { at, done, mask });
+            let mut drive = Drive { medium: fresh.clone(), fua: seed % 2 == 1, fault, ..Drive::default() };
+            let mut states = vec![Names::new()];
+            let mut durable = 0;
+            {
+                let mut fs = Fs::open(&mut drive, OpenOptions::default()).unwrap();
+                let root = fs.root();
+                complete = true;
+                for n in 0..40u64 {
+                    let dice = mix(seed << 32 ^ n);
+                    let mut now = states.last().unwrap().clone();
+                    let (one, other) = (format!("n{}", dice >> 8 & 7), format!("n{}", dice >> 12 & 7));
+                    let mut txn = fs.begin();
+                    let did = match dice % 4 {
+                        0 if now.contains_key(&one) => {
+                            now.remove(&one);
+                            fs.remove(&mut txn, &root, &one)
+                        }
+                        1 if now.contains_key(&one) && !now.contains_key(&other) => {
+                            let byte = now.remove(&one).unwrap();
+                            now.insert(other.clone(), byte);
+                            fs.rename(&mut txn, &root, &one, &root, &other)
+                        }
+                        _ => {
+                            let file = if now.contains_key(&one) {
+                                fs.lookup(Some(&mut txn), &root, &one)
+                            } else {
+                                fs.create_file(&mut txn, &root, &one)
+                            };
+                            now.insert(one, n as u8 + 1);
+                            file.and_then(|file| fs.write(&mut txn, &file, 0, &vec![n as u8 + 1; 3000]))
+                        }
+                    };
+                    // It may land although the answer does not come.
+                    states.push(now);
+                    let did = did.and_then(|()| fs.commit(txn, Durability::Atomic));
+                    let did = did.and_then(|_| if dice >> 20 & 3 == 0 { fs.checkpoint().map(|_| true) } else { Ok(false) });
+                    match did {
+                        Ok(true) => durable = states.len() - 1,
+                        Ok(false) => {}
+                        Err(e) => {
+                            assert!(fs.device().gone, "{e:?}");
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            for dice in [0, mix(at ^ 9) | 1, mix(at ^ 99) | 1] {
+                let mut fs = Fs::open(MemDevice::from_image(drive.after_power(dice)), OpenOptions::default()).unwrap();
+                let found = names(&mut fs);
+                assert!(states[durable..].contains(&found), "seed {seed}, stopped at {at}, {dice:#x}: {found:?} after state {durable}");
+                sound(&mut fs).unwrap();
+                cuts += 1;
+            }
+            at += 1;
+        }
+    }
+    println!("{cuts} cuts among names");
+    assert!(cuts > 300, "{cuts}");
+}
+
+/// A version of a file marked never to be purged is there when the volume is
+/// full and everything else that is old had to go.
+#[test]
+fn a_full_volume_keeps_every_version_of_a_file_that_must_be_kept() {
+    let mut fs = Fs::format(MemDevice::new(448), FormatOptions::default()).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let deed = fs.create_file_flagged(&mut txn, &root, "deed", 12, FileFlags::NEVER_PURGE).unwrap();
+    fs.write(&mut txn, &deed, 0, &[1; 5000]).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    for byte in 2..=4 {
+        let mut txn = fs.begin();
+        fs.write(&mut txn, &deed, 0, &[byte; 5000]).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+    }
+    let mut made = 0;
+    for n in 0..4000 {
+        let mut txn = fs.begin();
+        let file = fs.create_file(&mut txn, &root, &format!("other{n}")).unwrap();
+        fs.write(&mut txn, &file, 0, &[9; 4000]).unwrap();
+        if fs.commit(txn, Durability::Durable).is_err() {
+            break;
+        }
+        made += 1;
+    }
+    assert!(made > 20 && !fs.info().failed, "{made}");
+    let mut fs = Fs::open(fs.into_device(), OpenOptions::default()).unwrap();
+    let mut kept = BTreeSet::new();
+    for commit in fs.versions(&deed).unwrap().iter().filter_map(|version| version.commit) {
+        let then = fs.open_at(&root, commit).unwrap();
+        let file = fs.lookup(None, &then, "deed").unwrap();
+        let data = fs.read(None, &file, 0, 6000).unwrap();
+        assert!(data.len() == 5000 && data.iter().all(|&byte| byte == data[0]));
+        kept.insert(data[0]);
+    }
+    assert_eq!(kept, BTreeSet::from([1, 2, 3, 4]));
 }
 
 /// A pinned version stays as it was, however much is written after it and

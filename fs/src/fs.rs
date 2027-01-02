@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Bound;
 
-use crate::ops::Handle;
+use crate::ops::{Handle, LOST};
 use crate::paged::Paged;
 use crate::Error;
 use crate::conflict::{ConflictLog, OpenSince};
@@ -797,11 +797,15 @@ impl<D: BlockDevice> Fs<D> {
         let mut decode = |bytes: &[u8]| match RootRecord::decode(bytes, verify) {
             Ok(Some(record)) if record.pool == label.pool => Slot::Record(record),
             Err(Error::Version(version)) => Slot::Version(version),
+            // Its hash was right, and its magic. (The fuzzer does not compare
+            // hashes, and is to get past this.)
+            Err(_) if verify && bytes[16..32] == label.pool => Slot::Refused,
             _ => Slot::Other,
         };
         let found = rings::look(&mut [Part { id: label.part, dev: &mut dev, geometry: geo }], &mut decode);
         let (counts, unsure) = match found.verdict() {
             Verdict::Version(version) => return Err(Error::Version(version)),
+            Verdict::Refused => return Err(Error::Corrupt("a root record that this version does not allow")),
             Verdict::Blank | Verdict::NoRecord | Verdict::Copies => {
                 return Err(found.unread().map_or(Error::NotFormatted, Error::Device));
             }
@@ -1755,9 +1759,9 @@ impl<D: BlockDevice> Fs<D> {
     /// [`Self::commit`], by one of the clients [`Self::log_has_room`] tells
     /// apart.
     pub fn commit_as(&mut self, owner: u64, mut txn: Txn, durability: Durability) -> Result<u64, Error> {
+        self.writable()?;
         self.target = None;
-        // Before anything is promised about space.
-        self.take_over()?;
+        // What changes nothing writes nothing, not even to take the pool over.
         if txn.over.is_empty() {
             return if durability == Durability::Durable {
                 self.target = Some(self.next());
@@ -1769,6 +1773,8 @@ impl<D: BlockDevice> Fs<D> {
         if self.conflicts(owner, &txn) {
             return Err(Error::Conflict);
         }
+        // Before anything is promised about space.
+        self.take_over()?;
         let extra = if txn.grows { self.reserve() } else { 0 };
         let mut needs = self.needs_now(&txn, extra)?;
         if !txn.grows {
@@ -1827,7 +1833,7 @@ impl<D: BlockDevice> Fs<D> {
         // And how many bytes each of them will store: what the head's record
         // says, and the difference that each chunk makes.
         let mut stored: Vec<(u64, u64)> = Vec::new();
-        let mut size = 0;
+        let (mut size, mut whole) = (0, false);
         for (k, change) in txn.changes() {
             let (object, kind, rest) = format::object_key_parts(k)?;
             if kind != item::CHUNK {
@@ -1845,12 +1851,18 @@ impl<D: BlockDevice> Fs<D> {
                 }
                 let before = head.map_or((0, 0), |record| (record.size, record.stored));
                 size = before.0;
+                whole = before.0 == before.1;
                 stored.push((object, before.1));
             }
             // There is no chunk past the size there was.
             let offset = format::chunk_offset(rest)?;
             let old = if offset < size { self.chunk_length(object, offset)? } else { 0 };
             let new = if let Change::Data(bytes) = change { bytes.len() as u64 } else { 0 };
+            // A chunk that was lost is not written over: part of what comes may
+            // be zeros that stand for what it held. The file can be removed.
+            if whole && offset < size && old == 0 && new > 0 {
+                return Err(Error::Corrupt(LOST));
+            }
             if let Some((_, sum)) = stored.last_mut() {
                 *sum = sum.checked_sub(old).ok_or(Error::Corrupt("the bytes a file stores"))? + new;
             }
@@ -1859,8 +1871,12 @@ impl<D: BlockDevice> Fs<D> {
             let at = object_key(object, item::RECORD, &[]);
             match txn.get(&at) {
                 Some(Change::Put(bytes)) => {
-                    let record = ObjectRecord { stored: sum, ..ObjectRecord::decode(bytes)? };
-                    txn.update(at, record.encode());
+                    let record = ObjectRecord::decode(bytes)?;
+                    // Above the size only if the file lost a chunk: the sum
+                    // still has it. A record that says so could not be read
+                    // again, and the file not even be removed.
+                    let stored = sum.min(record.size);
+                    txn.update(at, ObjectRecord { stored, ..record }.encode());
                 }
                 Some(Change::Gone) => {}
                 // Whatever changes a chunk sets the file's stamp.
@@ -2106,9 +2122,10 @@ impl<D: BlockDevice> Fs<D> {
             debug_assert!(fs.st.queue_is_empty(), "writes queued before the pool was taken over");
             fs.st.forget_run();
             let fua = fs.st.dev.info().fua;
-            rings::take_over(&mut fs.here(), &record, &record.encode(), spare).map_err(Error::Device)?;
-            // The spare, and zeros in eight slots, in both rings.
+            // The spare, and zeros in eight slots, in both rings. Counted
+            // first: if it fails, some of it may have been written.
             fs.st.written.root_bytes += 18 * BLOCK as u64;
+            rings::take_over(&mut fs.here(), &record, &record.encode(), spare).map_err(Error::Device)?;
             fs.st.written.flushes += if fua { 1 } else { 3 };
             fs.doubt = None;
             fs.durable(record.sequence)
@@ -2546,6 +2563,80 @@ mod stored_tests {
         assert!(lost(fs.read(Some(&mut txn), &whole, PIECE as u64, 1).err()));
         assert!(lost(fs.write(&mut txn, &whole, PIECE as u64 + 1, b"x").err()));
         assert!(lost(fs.truncate(&mut txn, &whole, PIECE as u64 + 1).err()));
+    }
+
+    /// Whatever is then done to a file that lost a chunk, its record stays one
+    /// that can be read, no zeros take the chunk's place, and it can be removed.
+    #[test]
+    fn a_file_that_lost_a_chunk_is_not_lost_with_it() {
+        const PIECE: u64 = 4096;
+        let damaged = || {
+            let mut fs = Fs::format(MemDevice::new(1024), FormatOptions::default()).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            let file = fs.create_file_with(&mut txn, &root, "f", 12).unwrap();
+            fs.write(&mut txn, &file, 0, &[7; 3 * PIECE as usize]).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+            fs.tree.delete(&mut fs.st, &format::chunk_key(file.id(), PIECE)).unwrap().unwrap();
+            (fs, file)
+        };
+        let readable = |mut fs: Fs<MemDevice>, file: &Handle| {
+            fs.stat(None, file).unwrap();
+            let root = fs.root();
+            let mut txn = fs.begin();
+            fs.remove(&mut txn, &root, "f").unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
+            assert_eq!(fs.stat(None, file), Err(Error::NotFound));
+        };
+        readable(damaged().0, &damaged().1);
+        // The lost chunk written whole; and a part of it, after another change
+        // in the same transaction has changed the record.
+        for (attribute, at, length) in [(false, PIECE, PIECE), (true, PIECE + 1, 5), (true, 0, 2 * PIECE)] {
+            let (mut fs, file) = damaged();
+            let mut txn = fs.begin();
+            if attribute {
+                fs.set_attr(&mut txn, &file, "user.a", Some(b"x")).unwrap();
+            }
+            fs.write(&mut txn, &file, at, &alloc::vec![8; length as usize]).unwrap();
+            assert_eq!(fs.commit(txn, Durability::Atomic), Err(Error::Corrupt(LOST)), "{at}, {length}");
+            assert!(!fs.info().failed);
+            assert_eq!(fs.read(None, &file, 2 * PIECE, 1).unwrap(), [7]);
+            readable(fs, &file);
+        }
+        // Cut before the lost chunk, and behind it.
+        for (size, rest) in [(PIECE, Some(7)), (1, Some(7)), (0, None), (2 * PIECE, Some(7))] {
+            let (mut fs, file) = damaged();
+            let mut txn = fs.begin();
+            fs.truncate(&mut txn, &file, size).unwrap();
+            fs.commit(txn, Durability::Atomic).unwrap();
+            assert_eq!(fs.stat(None, &file).unwrap().size, size);
+            assert_eq!(fs.read(None, &file, 0, 1).unwrap().first().copied(), rest);
+            if size > PIECE {
+                assert!(matches!(fs.read(None, &file, PIECE, 1), Err(Error::Corrupt(_))));
+            }
+            readable(fs, &file);
+        }
+    }
+
+    /// What changes nothing writes nothing to a pool that was only opened.
+    #[test]
+    fn a_transaction_without_a_change_writes_nothing() {
+        let mut fs = Fs::format(MemDevice::new(1024), FormatOptions::default()).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let file = fs.create_file(&mut txn, &root, "f").unwrap();
+        fs.write(&mut txn, &file, 0, b"text").unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        let image = fs.into_device().into_image();
+        let mut fs = Fs::open(MemDevice::from_image(image.clone()), OpenOptions::default()).unwrap();
+        let mut txn = fs.begin();
+        assert_eq!(fs.read(Some(&mut txn), &file, 0, 9).unwrap(), b"text");
+        fs.commit(txn, Durability::Atomic).unwrap();
+        assert!(fs.durable_pending() && fs.written().total() == 0 && fs.device().image() == &image[..]);
+        // And one that says so is counted as written, if it is refused or not.
+        let txn = fs.begin();
+        fs.commit(txn, Durability::Durable).unwrap();
+        assert!(!fs.durable_pending() && fs.written().total() != 0);
     }
 }
 

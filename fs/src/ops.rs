@@ -211,7 +211,7 @@ pub struct DirEntry {
 pub const READ_MAX: usize = 16 << 20;
 
 /// What is said of a hole in a file whose record says that it has none.
-const LOST: &str = "a file lacks a piece of its content";
+pub(crate) const LOST: &str = "a file lacks a piece of its content";
 
 fn utf8(bytes: &[u8]) -> Result<String, Error> {
     core::str::from_utf8(bytes)

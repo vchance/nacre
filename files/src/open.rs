@@ -210,8 +210,10 @@ pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
         for slot in slots.chunks_exact(BLOCK) {
             match RootRecord::decode(slot, true) {
                 Ok(Some(root)) => rooted |= label.is_none_or(|label| label.pool == root.pool),
-                Err(Error::Version(_)) => unknown = true,
-                _ => {}
+                // Of another version, or whole and not allowed: `Fs::open`
+                // refuses either.
+                Err(_) => unknown = true,
+                Ok(None) => {}
             }
         }
     }
