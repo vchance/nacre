@@ -758,8 +758,8 @@ fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
     // About what a leaf names that was filled from one side.
     const APART: u64 = 70;
     let full = gaps_beside_a_long_file(15_500, 360, 0, LEAVES * APART);
-    let (mut all, mut refused) = (0, 0);
-    for gone in (100..=360).step_by(if common::short() { 10 } else { 2 }) {
+    let (mut all, mut refused, mut early) = (0, 0, 0);
+    for gone in (40..=360).step_by(if common::short() { 10 } else { 2 }) {
         let mut fs = again(&full);
         for n in 0..gone {
             remove(&mut fs, &format!("gap{n}")).unwrap();
@@ -772,6 +772,7 @@ fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
         let context = format!("{gone} gaps, {} free", fs.info().free_blocks);
         let root = fs.root();
         let file = fs.lookup(None, &root, "long").unwrap();
+        let before = fs.info().sequence;
         let mut done = 0;
         for n in 0..LEAVES {
             let mut txn = fs.begin();
@@ -782,6 +783,7 @@ fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
                 Err(error) => panic!("{context}: after {done}: {error:?}"),
             }
         }
+        early += u64::from(fs.info().sequence != before);
         fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
         let mut fs = again(&fs);
         let root = fs.root();
@@ -793,8 +795,8 @@ fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
         all += u64::from(done == LEAVES);
         refused += u64::from(done < LEAVES);
     }
-    println!("{all} took all changes, {refused} refused one");
-    assert!(all > 0 && refused > 0, "the edge was not met: {all} took all changes, {refused} refused one");
+    println!("{all} took all changes, {refused} refused one, {early} made a checkpoint before the last");
+    assert!(all > early && early + refused > 0, "{all} took all changes, {refused} refused one, {early} early");
 }
 
 /// Pins, pins removed and the retention set, on a pool with hardly any room and
