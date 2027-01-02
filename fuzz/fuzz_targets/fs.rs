@@ -69,8 +69,10 @@ fn base(two: bool) -> &'static Base {
             fs.write(&mut t, &f, u64::from(round) * 9000, &bytes(round, 7000)).unwrap();
             fs.commit(t, Durability::Durable).unwrap();
         }
-        fs.pin("pin", 3).unwrap();
-        fs.drop_commit(2).unwrap();
+        // By their order: a joining takes a number and makes no commit.
+        let commits = fs.commits().unwrap();
+        fs.pin("pin", commits[2].sequence).unwrap();
+        fs.drop_commit(commits[1].sequence).unwrap();
         let sequence = fs.checkpoint().unwrap();
         assert!(fs.check().unwrap().ok());
         let runs = fs.live_runs().unwrap();
