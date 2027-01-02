@@ -255,6 +255,87 @@ impl Driver {
         answer
     }
 
+    /// Whether process `p` can make a call now.
+    fn ready(&self, p: usize) -> bool {
+        self.scheduler.alive(p)
+            && self.scheduler.state(p) == State::Ready
+            && !self.scheduler.is_working(self.scheduler.id(p))
+            && !self.set_aside(p)
+    }
+
+    /// The lowest slot of `p`'s table that holds nothing.
+    fn free(&self, p: usize) -> Option<u64> {
+        let domain = self.scheduler.domain_of(p);
+        (0..SLOTS as u64).find(|&slot| self.scheduler.capability_of(domain, slot).is_none())
+    }
+
+    /// `p` makes `number`, if it can, and everything is checked: the answer.
+    fn makes(&mut self, p: usize, number: u64, args: [u64; WORDS]) -> Option<[u64; WORDS]> {
+        if !self.ready(p) {
+            return None;
+        }
+        let answer = self.event(p, Event::Syscall { number, args });
+        self.check();
+        answer
+    }
+
+    /// `p` makes an object of `kind`: its slot.
+    fn makes_object(&mut self, p: usize, kind: u64) -> Option<u64> {
+        let slot = self.free(p)?;
+        let answer = self.makes(p, call::CREATE, [BUDGET_SLOT, kind, slot, 0, 0, 0, 0, 0])?;
+        (answer[0] == status::OK).then_some(slot)
+    }
+
+    /// What random calls hardly ever bring together: a thread of `p`'s domain
+    /// waits on an object the domain made, another program has room for a
+    /// capability, and `p` gives the object away, which the other deletes.
+    /// `seed` says what is waited on and how, and where it stops, so that
+    /// the rest is left to other calls.
+    fn meet(&mut self, p: usize, seed: u64) -> Option<()> {
+        const NEVER: u64 = u64::MAX;
+        const NONE: u64 = u64::MAX;
+        let domain = self.scheduler.domain_of(p);
+        let beside = |d: &Driver| {
+            let mut all = d.processes.iter().copied();
+            all.find(|&t| t != p && d.ready(t) && d.scheduler.domain_of(t) == domain)
+        };
+        if beside(self).is_none() {
+            let thread = self.free(p)?;
+            self.makes(p, call::THREAD_CREATE, [BUDGET_SLOT, abi::NO_SLOT, thread, 0, 0, 0, 0, 0])?;
+            let entry = USER_BASE as u64 + 0x40;
+            self.makes(p, call::THREAD_START, [thread, entry, entry + 0x1000, 0, 0, 0, 0, 0])?;
+        }
+        let waiter = beside(self)?;
+        let kind = if seed & 1 == 0 { abi::kind::NOTIFICATION } else { abi::kind::ENDPOINT };
+        let object = self.makes_object(p, kind)?;
+        let (number, target) = match seed & 7 {
+            1 | 3 => (call::RECEIVE, object | self.makes_object(p, abi::kind::REPLY)? << 16),
+            5 | 7 => (call::SEND, object),
+            _ => (call::WAIT, object),
+        };
+        let words = if number == call::WAIT { [0, 0] } else { [0, NONE] };
+        self.makes(waiter, number, [target, words[0], words[1], NEVER, 0, 0, 0, 0]);
+        if seed & 0x18 == 0 {
+            return None;
+        }
+        // The programs' common endpoint is in slot 0, a reply object in 1.
+        let others: Vec<usize> = (self.processes.iter().copied())
+            .filter(|&t| self.ready(t) && self.scheduler.domain_of(t) != domain)
+            .collect();
+        let taker = *others.get((seed >> 8) as usize % others.len().max(1))?;
+        let room = self.free(taker)?;
+        let accept = 1 << abi::ACCEPT_SHIFT | room << abi::RECEIVE_BASE_SHIFT;
+        self.makes(taker, call::RECEIVE, [1 << 16 | accept, 0, NONE, NEVER, 0, 0, 0, 0]);
+        if seed & 0x20 != 0 {
+            return None;
+        }
+        self.makes(p, call::SEND, [0, abi::info::MOVE, object | !0xffff, NEVER, 0, 0, 0, 0]);
+        if seed & 0x40 == 0 {
+            self.makes(taker, call::DELETE, [room, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        Some(())
+    }
+
     fn woken(&mut self, run: Run<FakeContext>) {
         assert_eq!(self.scheduler.state(run.thread), State::Ready);
         let Some(result) = run.context.result else {
@@ -837,7 +918,9 @@ fuzz_target!(|data: &[u8]| {
             d.advance(args[7] % 200_000);
             d.check();
         }
-        if (240..250).contains(&number) {
+        // What of these ranges is not for the devices, which once took all of
+        // them, is below.
+        if (240..243).contains(&number) {
             // A device asks for memory: what it reaches is cached by the
             // IOMMU's model, and checked against the windows from here on.
             let function = FUNCTIONS[args[6] as usize % FUNCTIONS.len()];
@@ -879,7 +962,13 @@ fuzz_target!(|data: &[u8]| {
             d.check();
             continue;
         }
+        if (247..250).contains(&number) {
+            d.meet(p, args[5]);
+            d.check();
+            continue;
+        }
         // Mostly the real numbers (and a few past the end).
+        let fault = number == 243;
         let number = match number {
             0..=200 => number as u64 % 39,
             // Entropy and time (calls 39 to 42), from what were numbers
@@ -891,11 +980,11 @@ fuzz_target!(|data: &[u8]| {
             229..=232 => call::RECOVER,
             // `REPLY_INFO` (67), likewise.
             233..=236 => call::REPLY_INFO,
-            237..=249 => 1000 + number as u64,
-            // `DOMAIN_NOTIFY` (65), likewise.
-            250..=253 => call::DOMAIN_NOTIFY,
-            // `CONSOLE_WRITE` (66), likewise.
-            254 => call::CONSOLE_WRITE,
+            237..=238 => 1000 + number as u64,
+            // `DOMAIN_NOTIFY` (65) and `CONSOLE_WRITE` (66), likewise.
+            244..=245 => call::DOMAIN_NOTIFY,
+            246 => call::CONSOLE_WRITE,
+            // 239 and the fault, which makes no call.
             _ => u64::MAX,
         };
         // The calls on domains get nowhere with random slots: often name a
@@ -915,7 +1004,7 @@ fuzz_target!(|data: &[u8]| {
         if (ends || (number == call::DELETE && args[0] == 31)) && mode & 0x80 == 0 {
             continue;
         }
-        let event = if number == 1000 + 249 {
+        let event = if fault {
             Event::Fault(["write", "read", "illegal"][args[0] as usize % 3])
         } else {
             // A start, as the kernel makes it safe, names an address in program memory.
