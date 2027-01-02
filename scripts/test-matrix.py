@@ -2598,7 +2598,20 @@ def run_strand(machine, name, log, timeout):
     with open(disk, "r+b") as f:
         f.seek(STRAND_FIRST * 512)
         f.write(first[1])
-    unwritten("with an old one", lambda text: check_refused(text, "files: refusing the data partition"))
+
+    def old(text):
+        # Read-only where a state still reads that both partitions hold whole, and not opened where none does.
+        # Which of the two is the volume's history to say. Never written, which `unwritten` sees.
+        found = [f"saw '{PANIC.search(text).group(0)}'"] if PANIC.search(text) else []
+        lines = ("files: the partition does not say for sure which state is the last",
+                 "files: refusing the data partition: the pool on it does not open")
+        if not any(line in text for line in lines):
+            found.append("it was neither opened read-only nor refused")
+        if "files: formatted" in text:
+            found.append("it was formatted")
+        return found + expect_lines(text, ["all programs done, kernel still running"])
+
+    unwritten("with an old one", old)
     os.remove(disk)
     return "".join(texts), problems
 
