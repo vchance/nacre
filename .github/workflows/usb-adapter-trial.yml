@@ -1,0 +1,24 @@
+name: USB adapter trial
+
+# Throwaway: can a hosted runner make an NCM device of its own? Never merged.
+on:
+  push:
+    branches: [usb-adapter-trial]
+
+permissions:
+  contents: read
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: What the kernel has
+        run: |
+          uname -r
+          grep -E 'CONFIG_USB_(GADGET|DUMMY_HCD|CONFIGFS_NCM|F_NCM|CONFIGFS)\b|CONFIG_USB_GADGET=|CONFIG_USBIP' /boot/config-$(uname -r) || echo "no such line"
+          for m in dummy_hcd libcomposite usb_f_ncm usbip_vudc; do
+            if modinfo -n $m; then :; else echo "no module $m"; fi
+          done
+          apt-cache policy linux-modules-extra-$(uname -r) | head -5
+          sudo modprobe dummy_hcd is_super_speed=1 && ls /sys/class/udc || echo "dummy_hcd does not load"
