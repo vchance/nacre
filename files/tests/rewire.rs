@@ -1259,7 +1259,8 @@ fn a_reopening_in_place_never_goes_on_from_an_older_pool() {
 /// put on both of its ranges at once. With one of them missing it is not served.
 #[test]
 fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
-    let (one, two) = (Drive::new(1024), Drive::new(700));
+    // The first is too small for what is written.
+    let (one, two) = (Drive::new(300), Drive::new(1024));
     let options = FormatOptions { pool: *b"file service pl!", retention: Retention::DEFAULT, ..FormatOptions::default() };
     let first = Driver::on(one.clone());
     let second = Driver { lost: first.lost.clone(), budget: first.budget.clone(), ..Driver::on(two.clone()) };
@@ -1297,5 +1298,8 @@ fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
     }
     let fs = rig.service.fs().unwrap();
     let second = fs.parts()[1].first;
-    assert!(fs.check().unwrap().ok() && fs.live_runs().unwrap().iter().any(|run| run.address >= second));
+    let report = fs.check().unwrap();
+    assert!(report.ok(), "{:?}", report.errors);
+    let on_second = fs.live_runs().unwrap().iter().filter(|run| run.address >= second).count();
+    assert!(on_second > 0, "nothing lies on the second");
 }
