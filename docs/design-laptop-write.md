@@ -232,3 +232,38 @@ a place was not written with the bytes it already held. What covers both is sect
 Writing to any other partition; making, moving or formatting partitions; reading Windows files; a build for a drive that
 is not named; a shorter wait between commits (20 ms today, a separate decision); saving from Nacre to a stick
 (`docs/design-stick-write.md`, which waits for this).
+
+*(2027-01-02: the format of version 3 reads no earlier volume, and the owner does not need the files of this partition. The owner approved that it is cleared
+once more and given a new volume, by the stick of `docs/laptop-write-setup.md` 5 and 10, which asks for a typed line. The everyday kernel formats nothing, as before.)*
+
+## 7. The everyday kernel, which also writes Pearl sticks
+
+`full-everyday` (2027-01-02) is `full-nvme-write` and `full-pearl` in one. Until then the two refused each other.
+
+**Why they were kept apart.**
+
+| Reason | What became of it |
+|---|---|
+| `full-pearl` was new, and its first runs were to be on a laptop whose Nacre partition held the owner's files. It should not be able to change the drive, whatever was wrong in it: the boot `x86-full-pearl-nvme` shows that it sends the drive no write | The writing of sticks has its boots since (pulls, kills, exchanged sticks), and the owner asked for one everyday version, on a partition whose files are not needed. `full-pearl` itself stays as it is, for who wants that |
+| It is built on a public runner and handed out, so it must hold no serial number and no gate | `full-everyday` holds both, as `full-nvme-write` does: it is built on the owner's computer alone, by `laptop-stick.py --everyday`, and never published |
+| One image, one writer: the check of an image could refuse every mark of a writer but one | The check names exactly the two and refuses every other, below |
+
+None of these was a part that the two share and would fight over, which is what had to be looked for before joining them:
+
+- **The drive.** The `nvme` driver, its gate, its two ranges and the partition table check are those of `full-nvme-write`, compiled from the same features. It is
+  given the drive's function and nothing of USB.
+- **The stick.** `usbdisk` is that of `pearl-writes`: only the stick's own file service writes, inside the range it is bound to. It is started by `usbroot`,
+  which holds the USB controller and no way to the drive's driver or to its ranges. A wrong block number there reaches a stick, never the drive.
+- **The file service** is one program started twice, each with one range of one disk. What `pearl-writes` changes in it is behind the start for a stick
+  (`serve_stick`); the drive's service does not take that way. Neither formats (`never-format`).
+- **The shell** holds a grant of each, as it does in `full-pearl` and when `full-nvme-write` reads a Pearl stick. What a command changes is decided by the name
+  before the colon; a name that is not there is refused. `run --write` is given folders of the pool alone, as before.
+
+So a fault in one writer does not reach the other's medium; what is new is that one wrong command of the person can now change either.
+
+**What the image must hold** (`check_everyday_image`): the write driver's line once, the report's gate once and no other, the mark of the Pearl writer once beside
+the code that writes a stick, the shell's lines that it writes and formats nothing, the hashes of the two WebAssembly files, the revision. **What it must not:**
+the FAT stick writer, the make program, the table writer, the reading or zeroing driver, a test's hook, compiled-in options. `kernel/build.rs` checks the two
+drivers' lines at the build, and the features refuse every test kernel. `--full`, `--full-pearl` and `--full-write` refuse this image, and `--everyday` refuses theirs.
+
+**Boot:** `x86-everyday-laptop`, in the daily run, with the sticks as `laptop-stick.py` makes them.

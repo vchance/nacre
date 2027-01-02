@@ -667,6 +667,27 @@ name, no gate); the matrix's `x86-nvme-zero` (window zero afterwards, every
 byte outside it unchanged, again over zero, a label at either end, tables one
 block off).
 
+**B2 since 2027-01-02: it asks, and makes the volume.** Until then the stick
+zeroed the window as soon as it was started, and a second stick made the volume.
+Now the kernel carries the `console` program too, which the driver is lent, with
+the generator to read, and nothing else is added. Before the first write the
+driver says the drive, the window and what it holds (`clear::look`) and waits for
+one line, the window's size and `ERASE` (`nacre_nvme::zero::Consent`; three
+tries, ten minutes each); without it nothing is written. What stops it is
+wider than the label's first bytes: any label or root record of the present
+format, or of a later one, and a label that cannot be read. The one exception is
+a label with both root rings all zero, which is a volume whose making was cut and
+which holds no file (`files::open::may_format`). After the read-back it makes an
+empty volume with `Fs::format`, through the same `Controller::write` and gate, and
+opens it. **Why one stick and not two**: it saves a start of the laptop, adds no
+writer and no program that serves, and the format follows a read-back that has
+just seen every block zero; the serving kernel goes on formatting nothing.
+`laptop-stick.py` refuses a revision whose zeroing stick does not ask. Tests:
+`x86-nvme-zero` (the line typed on the PC's keyboard), `x86-clear-stick` (other
+lines, Ctrl-C, another serial number, two Nacre partitions, power cuts while it
+zeroes and while it makes the volume), `x86-everyday-laptop` (20 GiB with a volume
+of the first format).
+
 **S1, Flush.** Flush stays allowed in the write build; the documents that said
 "no Flush" for it now say what is true: the write build sends no Write Zeroes,
 Dataset Management, Format, Sanitize, Security, Firmware or Namespace
