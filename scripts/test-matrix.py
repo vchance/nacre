@@ -20386,6 +20386,204 @@ def run_full_join_kill(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# `separate` while everything runs (docs/design-strands.md 5, stage S6): partitions 2, 3 and 4 of a disk, as (first, sectors).
+LEAVING_PARTS = {2: (POOL_FIRST, POOL_SECTORS), 3: (STRAND_FIRST, STRAND_SECTORS), 4: (STRAND_FIRST + STRAND_SECTORS, 48 * 1024 * 1024 // 512)}
+LEAVING_FILL = 20 << 20
+LEAVING_BEGINS = "Type yes to begin: "
+HAS_LEFT = r"files: a partition has left the volume: \d+ steps, \d+ ms in all, the longest \d+ us$"
+
+
+def full_separate_machines():
+    return [
+        dict(full_nvme_machine("x86-full-shell-separate", "full", "separate",
+                               "a partition leaves the volume at the shell while a program writes and reads: another joins meanwhile, it is "
+                               "told to stay and leaves after all, and after a restart it joins again"),
+             runner=run_full_separate, c=True, libs=False, timeout=900),
+        dict(full_nvme_machine("x86-full-shell-separate-kill", "fullcrash", "separate-kill",
+                               "the file service, the disk's driver and the machine ended while a partition leaves, and `off`: the move goes "
+                               "on by itself, and every file is whole without the partition"),
+             runner=run_full_separate_kill, timeout=900),
+    ]
+
+
+def make_leaving_disk(disk):
+    """`make_join_disk`'s, with a fourth partition, which is blank too."""
+    make_join_disk(disk)
+    last, count = LEAVING_PARTS[4]
+    table = [(ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi")]
+    table += [(NACRE_TYPE, bytes([0x21 + n]) * 16, first, first + size - 1, 0, "data") for n, (first, size) in LEAVING_PARTS.items()]
+    with open(disk, "r+b") as f:
+        f.truncate((last + count + 2048) * 512)
+        # The second copy of the table that was there.
+        f.seek(last * 512)
+        f.write(bytes(2048 * 512))
+        for at, data in gpt_blocks(last + count + 2048, table):
+            f.seek(at)
+            f.write(data)
+
+
+def leaving_host(disk, parts, *what):
+    """Runs `nacre-fs` on copies of the partitions `parts`, as `strand_host`."""
+    images = []
+    with open(disk, "rb") as f:
+        for n in parts:
+            first, count = LEAVING_PARTS[n]
+            images.append(f"{disk}.{n}")
+            f.seek(first * 512)
+            with open(images[-1], "wb") as image:
+                image.write(f.read(count * 512))
+    done = subprocess.run([NACRE_FS, what[0], images[0], *what[1:], *(a for image in images[1:] for a in ("--with", image))], capture_output=True)
+    for image in images:
+        os.remove(image)
+    return done
+
+
+def leaving_checks(disk, parts, step, files):
+    """The volume is whole with `parts` alone, and has `files`."""
+    checked = leaving_host(disk, parts, "check")
+    if checked.returncode != 0:
+        return [f"{step}: nacre-fs check: " + (checked.stdout + checked.stderr).decode(errors="replace").strip().replace("\n", "; ")]
+    return [f"{step}: on the host {path} is not what was written" for path, data in files.items()
+            if leaving_host(disk, parts, "cat", path).stdout != data]
+
+
+def leaves(b, name, number=2):
+    """`separate`, with a yes."""
+    mark = len(b.output())
+    b.serial(f"separate {name} {number}\r")
+    b.wait(lambda: LEAVING_BEGINS in b.output()[mark:], "the question of `separate`")
+    says(b.output()[mark:], "separate", f" move from partition {number} to the others, which have ",
+         "Everything goes on meanwhile. Programs have ", "if they fill that, old versions go sooner", "Stop it with: separate ")
+    said = b.ended(b.start("yes"))
+    says(said, "separate", f"partition {number} is leaving ")
+
+
+def run_full_separate(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, each ended by killing QEMU."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    fill = random.Random(20270103).randbytes(LEAVING_FILL)
+    files = {"LUA": lua_elf(), "LIVE": JOIN_LIVE, "FILL.BIN": fill}
+    texts = []
+
+    def rounds(b):
+        return int(re.search(r"round (\d+)", b.answered("show in/rounds", "round ")).group(1))
+
+    def first(b):
+        called = pool_called(b)
+        b.answered(f"separate {called} 2", "it is the only partition of the volume")
+        b.answered("folder in", "made the folder in")
+        b.answered("write in/keep held", "wrote 5 bytes")
+        for source, target in (("LUA", "lua"), ("LIVE", "live.lua"), ("FILL.BIN", "fill")):
+            long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
+        says(joins(b, called), "join", "partition 3 is part of")
+        b.answered(f"separate {called} stop", "no partition is leaving the pool")
+        b.answered(f"separate {called} 9", "the pool has no partition of that number")
+        b.serial("run --read /live.lua --write /in --space 2G /lua /live.lua\r")
+        b.wait(lambda: said_in("started lua", b.output()), "the program's start")
+        time.sleep(2)
+        b.serial("\x1d")
+        b.until(r"console taken back: \d+ is still running$")
+        mark = len(b.output())
+        b.serial(f"separate {called} 2\r")
+        b.wait(lambda: LEAVING_BEGINS in b.output()[mark:], "the question of `separate`")
+        says(b.ended(b.start("no")), "a refused separate", "nothing was changed")
+        b.answered("parts", "  partition 2   32.0 MiB   in use")
+        before = rounds(b)
+        leaves(b, called)
+        b.answered("parts", "  partition 2   32.0 MiB   leaving: ", "  partition 3   80.0 MiB   in use")
+        b.answered(f"separate {called} 3", "a partition is leaving already")
+        # Another joins while it leaves.
+        join_asked(b, called, 4)
+        says(b.ended(b.start("48.0 MiB JOIN")), "join", "partition 4 is part of")
+        b.answered(f"separate {called} stop", "partition 2 stays part of")
+        b.answered("parts", "  partition 2   32.0 MiB   in use", "  partition 4   48.0 MiB   in use")
+        leaves(b, called)
+        print(f"{name}: {b.until(HAS_LEFT)[-1]}", flush=True)
+        b.until(r"root: partition 2 is in no volume any more$")
+        said = b.answered("parts", "  partition 3   80.0 MiB   in use", "  partition 4   48.0 MiB   in use", "Not used:", "  partition 2   32.0 MiB   in no volume")
+        if "leaving" in said:
+            raise OSError(f"it has left and is leaving: {said!r}")
+        after = rounds(b)
+        b.wait(lambda: rounds(b) > after + 2, "the program's next rounds")
+        print(f"{name}: the program was at round {before} before, {after} after", flush=True)
+        b.answered("write in/stop now", "wrote 4 bytes")
+        for _ in range(60):
+            b.answered("show in/keep", "held")
+            if "lua exited with code" in b.output():
+                break
+            time.sleep(1)
+        if "lua exited with code 0" not in b.output():
+            raise OSError(f"the program that wrote all through it did not end well: {b.output()[-900:]!r}")
+        b.answered("write last whole", "wrote 6 bytes")
+
+    def second(b):
+        b.answered("parts", "  partition 3   80.0 MiB   in use", "  partition 4   48.0 MiB   in use", "Not used:", "  partition 2   32.0 MiB   in no volume")
+        b.answered("show last", "\nwhole")
+        b.answered("show in/keep", "\nheld")
+        called = pool_called(b)
+        join_asked(b, called, 2)
+        says(b.ended(b.start("32.0 MiB JOIN")), "join", "partition 2 is part of")
+        b.answered("write again joined", "wrote 7 bytes")
+
+    make_leaving_disk(disk)
+    there = {"fill": fill, "last": b"whole\n"}
+    problems = join_boot(machine, name, log, timeout, disk, "it leaves", "full", first, texts, more_files=files) or leaving_checks(disk, (3, 4), "it leaves", there)
+    if not problems:
+        problems = join_boot(machine, name, log, timeout, disk, "after a restart", "full", second, texts)
+        problems += leaving_checks(disk, (3, 4, 2), "after a restart", {**there, "again": b"joined\n"})
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def run_full_separate_kill(machine, name, log, timeout):
+    """For each end its own disk: the boot with the end in it, and, where the machine ended, one after it in which the move goes on."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    fill = random.Random(20270104).randbytes(LEAVING_FILL)
+    files = {"FILL.BIN": fill, "END.FS": END_FS + bytes(5000), "END.DRV": END_DRIVER + bytes(5000)}
+    texts, problems = [], []
+    for ends in ("service", "driver", "machine", "off"):
+        def gone(b):
+            b.until(HAS_LEFT)
+            b.until(r"root: partition 2 is in no volume any more$")
+            b.answered("parts", "  partition 3   80.0 MiB   in use", "Not used:", "  partition 2   32.0 MiB   in no volume")
+            b.answered("show keep", "\nheld")
+            b.answered("write later too", "wrote 4 bytes")
+
+        def first(b):
+            called = pool_called(b)
+            b.answered("write keep held", "wrote 5 bytes")
+            long_line(b, "copy VOLUME-0000:FILL.BIN fill", "copied ")
+            says(joins(b, called), "join", "partition 3 is part of")
+            leaves(b, called)
+            if ends == "machine":
+                time.sleep(0.5)
+            elif ends == "off":
+                b.answered("off", OFF_SAFE)
+            else:
+                b.ended(b.start(f"copy VOLUME-0000:{'END.FS' if ends == 'service' else 'END.DRV'} ended"))
+                b.until(r"files: ending, as the test asks$" if ends == "service" else r"root: ended the storage driver, as the test asks$")
+            if b.lines(HAS_LEFT):
+                raise OSError("the partition had left before the end: the case was not met")
+            if ends in ("service", "driver"):
+                gone(b)
+
+        make_leaving_disk(disk)
+        step = f"ended: {ends}"
+        problems = join_boot(machine, name, log, timeout, disk, step, "fullcrash", first, texts, more_files=files)
+        if not problems and ends in ("machine", "off"):
+            problems = leaving_checks(disk, (2, 3), step, {"fill": fill, "keep": b"held\n"})
+            problems = problems or join_boot(machine, name, log, timeout, disk, f"{step}, after a restart", "fullcrash", gone, texts)
+        problems = problems or leaving_checks(disk, (3,), step, {"fill": fill, "keep": b"held\n", "later": b"too\n"})
+        if problems:
+            break
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
 # A pool with room for thousands of files and the history of them.
 UNDO_POOL = 256 * 1024 * 1024 // 512
 
@@ -22046,6 +22244,7 @@ def full_machines():
         full_undo_machine(),
         *full_undo_machines(),
         *full_join_machines(),
+        *full_separate_machines(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
