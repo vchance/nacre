@@ -4,7 +4,7 @@
 
 use crate::line::{LineDiscipline, LineEvent, Read};
 use crate::protocol::{
-    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
+    Chunk, DESK_BADGE, DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
     WINDOW_BADGE,
 };
 
@@ -20,6 +20,8 @@ pub enum Gate {
     Holder(Chunk),
     /// What the mouse did: take it and answer [`Reply::Pointed`].
     Pointer(Pointer),
+    /// What the root task asks of a device on an unnamed port.
+    Device(Device),
     /// Answer this and do nothing else.
     Refused(Reply),
     /// Neither: a client's.
@@ -62,11 +64,12 @@ pub fn gate(badge: u64, message: &Message) -> Gate {
             Gate::Picture { bytes, width, height }
         }
         Ok(Request::Pointer(pointer)) if badge == MOUSE_BADGE => Gate::Pointer(pointer),
+        Ok(Request::Device(device)) if badge == KEYS_BADGE => Gate::Device(device),
         _ if badge == KEYS_BADGE || badge == DESK_BADGE || badge == MOUSE_BADGE => refused(),
         // Whatever is wrong with it, it is not another's to send.
         Err(DecodeError::Protocol) => Gate::Client,
         Ok(Request::Holder(name)) if badge == 0 => Gate::Holder(name),
-        _ if matches!(op_of(message), Some(Op::Keys | Op::Picture | Op::Holder | Op::Pointer)) => refused(),
+        _ if matches!(op_of(message), Some(Op::Keys | Op::Picture | Op::Holder | Op::Pointer | Op::Device)) => refused(),
         _ => Gate::Client,
     }
 }
@@ -218,7 +221,8 @@ impl<W: Copy> Console<W> {
             | Request::Drain { .. }
             | Request::Picture { .. }
             | Request::Holder(_)
-            | Request::Pointer(_) => {
+            | Request::Pointer(_)
+            | Request::Device(_) => {
                 handled.release = cap;
                 Some(Reply::Failed {
                     op: Some(request.op()),

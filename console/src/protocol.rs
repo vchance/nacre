@@ -75,6 +75,42 @@ pub struct Pointer {
     pub gone: bool,
 }
 
+/// What the root task asks and says of a keyboard or a mouse on a port the
+/// boot options do not name (docs/design-usb.md 5.3; [`ask`](crate::ask)). It
+/// is sent with the keys' badge. `what` is one of the numbers of [`device`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    pub what: u8,
+    /// A mouse; else a keyboard.
+    pub mouse: bool,
+    /// Another of the kind is in use, which a `yes` puts aside.
+    pub replaces: bool,
+    /// The port path's word.
+    pub place: u32,
+}
+
+/// The numbers of a [`Device`] and of [`Reply::Device`]'s state.
+pub mod device {
+    /// Is there a keyboard? The state is [`NONE`], [`PENDING`] or [`THERE`].
+    pub const KEYBOARDS: u8 = 0;
+    /// Say that the one at `place` is used, without a question.
+    pub const SAY: u8 = 1;
+    /// Put the question. The state is [`OPEN`].
+    pub const ASK: u8 = 2;
+    /// What became of it: [`NONE`], [`OPEN`], [`YES`] or [`NO`]. An answer is
+    /// given once.
+    pub const POLL: u8 = 3;
+    /// Nobody is to answer it any more: its device has left.
+    pub const WITHDRAW: u8 = 4;
+
+    pub const NONE: u8 = 0;
+    pub const PENDING: u8 = 1;
+    pub const THERE: u8 = 2;
+    pub const OPEN: u8 = 1;
+    pub const YES: u8 = 2;
+    pub const NO: u8 = 3;
+}
+
 /// The bit of every badge of a program's window (docs/design-ui.md 2.3): a
 /// range of their own, so that no window's number is a lent console's badge or
 /// the keys'. Nothing it may ask exists yet: every request is refused.
@@ -108,6 +144,7 @@ pub enum Op {
     Picture = 10,
     Holder = 11,
     Pointer = 12,
+    Device = 13,
 }
 
 impl Op {
@@ -125,6 +162,7 @@ impl Op {
             Op::Picture,
             Op::Holder,
             Op::Pointer,
+            Op::Device,
         ]
         .into_iter()
         .find(|&op| op as u64 == byte)
@@ -326,6 +364,8 @@ pub enum Request {
     Holder(Chunk),
     /// What a mouse that is not the console's own did.
     Pointer(Pointer),
+    /// Of a keyboard or mouse on a port that is not named.
+    Device(Device),
 }
 
 /// What the console answers.
@@ -364,6 +404,12 @@ pub enum Reply {
     Held,
     /// The pointer's report was taken.
     Pointed,
+    /// The state, by [`device`], and how many of the USB keyboard's codes have
+    /// typed something since the console started.
+    Device {
+        state: u8,
+        typed: u32,
+    },
     /// `op` is `None` if the request's operation was not known.
     Failed {
         op: Option<Op>,
@@ -407,6 +453,7 @@ impl Request {
             Request::Picture { .. } => Op::Picture,
             Request::Holder(_) => Op::Holder,
             Request::Pointer(_) => Op::Pointer,
+            Request::Device(_) => Op::Device,
         }
     }
 
@@ -446,6 +493,10 @@ impl Request {
                     | u64::from(p.dy as u16) << 16
                     | u64::from(p.buttons) << 32
                     | u64::from(p.gone) << 40;
+            }
+            Request::Device(d) => {
+                words[0] = u64::from(d.what) | u64::from(d.mouse) << 8 | u64::from(d.replaces) << 9;
+                words[1] = u64::from(d.place);
             }
         }
         Message {
@@ -543,6 +594,19 @@ impl Request {
                     gone: w[0] >> 40 != 0,
                 })
             }
+            Op::Device => {
+                zero(&w[2..])?;
+                let what = w[0] as u8;
+                if w[0] >> 10 != 0 || what > device::WITHDRAW {
+                    return Err(DecodeError::Value);
+                }
+                Request::Device(Device {
+                    what,
+                    mouse: w[0] >> 8 & 1 != 0,
+                    replaces: w[0] >> 9 & 1 != 0,
+                    place: u32::try_from(w[1]).map_err(|_| DecodeError::Value)?,
+                })
+            }
         })
     }
 }
@@ -596,6 +660,11 @@ impl Reply {
             Reply::Pictured => Some(Op::Picture),
             Reply::Held => Some(Op::Holder),
             Reply::Pointed => Some(Op::Pointer),
+            Reply::Device { state, typed } => {
+                words[0] = u64::from(state);
+                words[1] = u64::from(typed);
+                Some(Op::Device)
+            }
             Reply::Failed { op, error: e } => {
                 error = e as u64;
                 op
@@ -698,6 +767,16 @@ impl Reply {
             Op::Pointer => {
                 zero(w)?;
                 Reply::Pointed
+            }
+            Op::Device => {
+                zero(&w[2..])?;
+                if w[0] > u64::from(device::NO) {
+                    return Err(DecodeError::Value);
+                }
+                Reply::Device {
+                    state: w[0] as u8,
+                    typed: u32::try_from(w[1]).map_err(|_| DecodeError::Value)?,
+                }
             }
         })
     }

@@ -66,8 +66,12 @@ pub(super) const MOUSE_ALIVE_BIT: u64 = 1 << 33;
 /// and supervised alike, and what is said of the keyboard below is said of the
 /// mouse too (`usbmouse`, `usb-mouse=`, `POINTER`).
 pub(super) struct KeyboardPort {
-    /// The place `usb-keyboard=` names, as a record names it.
+    /// The place of the device that is served, as a record names it: the one
+    /// `usb-keyboard=` names, or one given without a name (`usbask.rs`); 0 for
+    /// none.
     port: u32,
+    named: u32,
+    expect: Option<u32>,
     /// The console's endpoint with the badge that may send `KEYS`.
     console: u64,
     mouse: bool,
@@ -98,6 +102,8 @@ impl KeyboardPort {
     pub(super) fn new(port: u32, console: u64, mouse: bool) -> Result<KeyboardPort, &'static str> {
         Ok(KeyboardPort {
             port,
+            named: port,
+            expect: None,
             console,
             mouse,
             record: Stick::new().ok_or("no policy")?,
@@ -133,6 +139,32 @@ impl KeyboardPort {
         if self.mouse { MOUSE_ALIVE_BIT } else { ALIVE_BIT }
     }
 
+    /// The port the boot options name; 0 for none.
+    pub(super) fn named(&self) -> u32 {
+        self.named
+    }
+
+    /// The connection a port that is not named was given on, if the port is
+    /// such a one now.
+    pub(super) fn given(&self) -> Option<u32> {
+        self.expect
+    }
+
+    /// The console's endpoint, for what is said and asked of devices.
+    pub(super) fn console(&self) -> u64 {
+        self.console
+    }
+
+    /// Another port from now on (`usbask.rs`): `expect`, the connection it was
+    /// given on, for one that is not named. The driver of the one there was is
+    /// ended.
+    pub(super) fn set(&mut self, xhci: &Xhci, port: u32, expect: Option<u32>) -> Result<(), &'static str> {
+        self.end(xhci)?;
+        (self.port, self.expect) = (port, expect);
+        (self.bind_at, self.again, self.told, self.failed_at) = (0, AGAIN_NS, None, None);
+        Ok(())
+    }
+
     /// The domain of the driver that runs or starts.
     pub(super) fn domain(&self) -> Option<u64> {
         self.running.as_ref().map(|r| r.domain)
@@ -143,6 +175,9 @@ impl KeyboardPort {
         self.record.new_instance();
         self.typed = false;
         self.bind_at = 0;
+        // What was given without a name was given by that controller's
+        // connections: it is decided again.
+        (self.port, self.expect) = (self.named, None);
     }
 
     /// Whether a driver has been bound in this instance of `xhci`.
@@ -193,12 +228,16 @@ impl KeyboardPort {
         records
             .iter()
             .map(|&w| Record::from_words(w))
-            .find(|r| r.place() == self.port && r.verdict == if self.mouse { verdict::MOUSE } else { verdict::KEYBOARD })
+            .find(|r| {
+                r.place() == self.port
+                    && r.verdict == if self.mouse { verdict::MOUSE } else { verdict::KEYBOARD }
+                    && self.expect.is_none_or(|connection| r.connection == connection)
+            })
     }
 
     /// Whether no keyboard is bound and none is in the list to be.
     pub(super) fn awaited(&self, records: &[[u64; 4]]) -> bool {
-        self.running.is_none() && self.wanted(records).is_none()
+        self.port != 0 && self.running.is_none() && self.wanted(records).is_none()
     }
 
     /// When [`KeyboardPort::tick`] is next to be called. `may_start`: no other

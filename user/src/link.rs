@@ -490,6 +490,13 @@ pub mod usb {
     /// `NAME_MOUSE`, unbadged: word 0 is the port path whose mouse the owner
     /// named (`usb-mouse=`). As [`NAME_NET`].
     pub const NAME_MOUSE: u32 = 8;
+    /// `GRANT_HID`, unbadged: the keyboard's port (word 0: 0) or the mouse's
+    /// (1) is the port path of word 1 from now on, 0 for none; word 2 is the
+    /// one it was, 0 for none. The devices on both are enumerated anew, if the
+    /// two differ or the new one is a port. `OK`, or `BAD` for words that name
+    /// neither. The root task alone sends it, by the rule of
+    /// `nacre_usb::ask`.
+    pub const GRANT_HID: u32 = 9;
 
     /// The argument is the BAR's size in pages.
     ///
@@ -750,6 +757,10 @@ pub mod usb {
         /// Listed: storage on the port named for a network adapter.
         pub const ADAPTERS_PORT: u8 = 10;
         pub const MOUSE: u8 = 11;
+        /// Listed: a keyboard, and a mouse, on a port that is not named, which
+        /// the root task may still be told to use.
+        pub const UNNAMED_KEYBOARD: u8 = 12;
+        pub const UNNAMED_MOUSE: u8 = 13;
     }
 
     /// One interface of one device. The device's class triple is given, not

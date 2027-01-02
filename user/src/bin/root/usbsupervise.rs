@@ -48,6 +48,7 @@ use user::{
 
 use nacre_stick::list::{self, Listed as StickListed};
 
+use super::ask::Asking;
 use super::disk::{self, Running, Starting};
 use super::saver::{self, Reports};
 use super::kbd::{self, KeyboardPort};
@@ -199,6 +200,8 @@ struct Held<'a> {
     keyboard: Option<KeyboardPort>,
     /// The named mouse's port, supervised as the keyboard's is.
     mouse: Option<KeyboardPort>,
+    /// What is done with one on a port that is not named.
+    ask: Asking,
     /// There is a console, so a keyboard that types nothing is said.
     typing: bool,
     /// The network adapter on the named port, and the link to the network's
@@ -245,6 +248,7 @@ pub(super) fn run<'a>(
         check: None,
         keyboard,
         mouse,
+        ask: Asking::new(),
         typing,
         adapter,
     };
@@ -411,7 +415,8 @@ impl Held<'_> {
             give(tell, CHANGED, SIGNAL, 0),
             give(stuck, GIVE_UP, SIGNAL, 0),
         ];
-        let port = self.keyboard.as_ref().map_or(0, KeyboardPort::port);
+        // The named one: what was given without a name was another instance's.
+        let port = self.keyboard.as_ref().map_or(0, KeyboardPort::named);
         // `NAME_NET` follows: `xhci` waits for it before it looks at a port.
         let follows = if self.adapter.is_some() { NET_FOLLOWS } else { 0 }
             | if self.mouse.is_some() { MOUSE_FOLLOWS } else { 0 };
@@ -446,6 +451,7 @@ impl Held<'_> {
         }
         self.choice = Choice::default();
         self.drove = None;
+        self.ask.new_instance(self.keyboard.as_ref());
         for hid in [&mut self.keyboard, &mut self.mouse].into_iter().flatten() {
             hid.new_instance();
         }
@@ -664,7 +670,7 @@ impl Held<'_> {
         }
         // The mouse's port, before `xhci` looks at one: it waits for this.
         if let Some(mouse) = &self.mouse {
-            xhci.call(NAME_MOUSE, u64::from(mouse.port()))?;
+            xhci.call(NAME_MOUSE, u64::from(mouse.named()))?;
         }
         for place in self.hub_off.into_iter().chain(self.mouse_off).chain(self.stick_off.iter()) {
             xhci.call(PORT_OFF, u64::from(place))?;
@@ -820,6 +826,9 @@ impl Held<'_> {
             if self.adapter.is_some() {
                 deadline = deadline.min(clock().saturating_add(netlink::LOOK_NS));
             }
+            if !starting(disk) && !self.keyboard_starting() {
+                deadline = deadline.min(self.ask.deadline());
+            }
             // Either may have come during the wait after a driver's end.
             if signals.has(BIT_CHANGED | BIT_DISK) {
                 deadline = 0;
@@ -947,6 +956,7 @@ impl Held<'_> {
                         keyboard_off(&mut self.off, &mut self.mouse_off, mouse.port());
                     }
                     read = true;
+                    self.ask.listed();
                     if let Some(adapter) = &mut self.adapter {
                         adapter.listed(xhci, records)?;
                     }
@@ -1007,6 +1017,12 @@ impl Held<'_> {
                     self.failed_at.get_or_insert(clock());
                     let _ = domain_end(saver.domain());
                 }
+            }
+            // A keyboard or mouse on a port that is not named: not while a
+            // driver starts, as it may end the one of a port.
+            if read && !starting(disk) && !self.keyboard_starting() {
+                let records = &listed.lists.printed[..listed.count];
+                self.ask.tick(xhci, records, &mut self.keyboard, &mut self.mouse)?;
             }
             // One program is started at a time: two would need more places
             // than this program has (`docs/design-one-kernel.md` 4.2). The

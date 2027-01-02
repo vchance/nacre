@@ -339,6 +339,17 @@ pub fn set_up(c: &mut impl Controller) -> Result<(), Absent> {
     Ok(())
 }
 
+/// What a keyboard sends back for an echo.
+pub const ECHO: u8 = 0xee;
+
+/// Asks the keyboard for an echo, which comes as a byte of its own ([`ECHO`]):
+/// a controller alone does not give it. Never waits without bound.
+pub fn echo(c: &mut impl Controller) -> Result<(), Absent> {
+    ready(c)?;
+    c.write_data(ECHO);
+    Ok(())
+}
+
 /// The next byte from the keyboard, if one waits. Bytes from the mouse are
 /// discarded, at most a few per call.
 pub fn read(c: &mut impl Controller) -> Option<u8> {
