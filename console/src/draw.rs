@@ -90,6 +90,8 @@ pub struct Canvas<'a> {
     layout: Layout,
     /// What is drawn is cut to this.
     clip: Rect,
+    /// The pixels that [`Canvas::glaze`] has blended.
+    blended: usize,
 }
 
 impl<'a> Canvas<'a> {
@@ -98,7 +100,12 @@ impl<'a> Canvas<'a> {
         if width.checked_mul(height)? > pixels.len() {
             return None;
         }
-        Some(Canvas { pixels, width, height, layout, clip: Rect::new(0, 0, width, height) })
+        Some(Canvas { pixels, width, height, layout, clip: Rect::new(0, 0, width, height), blended: 0 })
+    }
+
+    /// How many pixels were blended so far: what glass costs.
+    pub fn blended(&self) -> usize {
+        self.blended
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -138,10 +145,11 @@ impl<'a> Canvas<'a> {
     /// Lays glass of the colour `rgb` over `rect`: [`blend`] of it, `alpha` of
     /// 256 parts.
     pub fn glaze(&mut self, rect: Rect, rgb: u32, alpha: u32) {
-        let over = [screen_colour(self.layout, rgb); 64];
         let Some(rect) = rect.intersection(self.clip) else {
             return;
         };
+        self.blended += rect.width * rect.height;
+        let over = [screen_colour(self.layout, rgb); 64];
         for y in rect.y..rect.y + rect.height {
             let at = y * self.width + rect.x;
             for under in self.pixels[at..at + rect.width].chunks_mut(over.len()) {

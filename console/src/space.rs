@@ -14,7 +14,9 @@
 
 use core::fmt::Write;
 
-use crate::draw::{Canvas, Rect};
+mod look;
+
+pub use look::{FAINTEST, Places, Stack, draw};
 
 /// The most slabs.
 pub const SLABS: usize = 12;
@@ -400,6 +402,10 @@ pub struct Space {
     run_count: usize,
     programs: [Option<Program>; PROGRAMS],
     program_count: usize,
+    /// The run and the program named last were past the limit: what is said of
+    /// them next is not of the one that was kept last.
+    run_refused: bool,
+    program_refused: bool,
 }
 
 impl Default for Space {
@@ -451,7 +457,15 @@ impl Space {
             run_count: 0,
             programs: [None; PROGRAMS],
             program_count: 0,
+            run_refused: false,
+            program_refused: false,
         }
+    }
+
+    /// The run named last, if it was kept.
+    fn last_run(&mut self) -> Option<&mut Run> {
+        let last = self.run_count.checked_sub(1).filter(|_| !self.run_refused)?;
+        self.runs[last].as_mut()
     }
 
     /// A folder, as the slab `id`, which is always the same for one path. One
@@ -491,8 +505,10 @@ impl Space {
     }
 
     /// A run that has ended, the oldest first; `others` if something else may
-    /// have written there too. False if there are [`RUNS`] already.
+    /// have written there too. False if there are [`RUNS`] already: what is then
+    /// said of it is dropped.
     pub fn run(&mut self, number: u32, program: &[u8], others: bool) -> bool {
+        self.run_refused = self.run_count == RUNS;
         let Some(run) = self.runs.get_mut(self.run_count) else {
             return false;
         };
@@ -517,7 +533,7 @@ impl Space {
         let Some(index) = self.index_of(slab) else {
             return;
         };
-        let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) else {
+        let Some(run) = self.last_run() else {
             return;
         };
         run.total[index] = run.total[index].saturating_add(1);
@@ -530,13 +546,15 @@ impl Space {
 
     /// The run added last made changes that were not looked at.
     pub fn run_unfinished(&mut self) {
-        if let Some(run) = self.run_count.checked_sub(1).and_then(|last| self.runs[last].as_mut()) {
+        if let Some(run) = self.last_run() {
             run.unfinished = true;
         }
     }
 
-    /// A running program. False if there are [`PROGRAMS`] already.
+    /// A running program. False if there are [`PROGRAMS`] already: what is then
+    /// said of it is dropped.
     pub fn program(&mut self, number: u32, name: &[u8]) -> bool {
+        self.program_refused = self.program_count == PROGRAMS;
         let Some(program) = self.programs.get_mut(self.program_count) else {
             return false;
         };
@@ -558,7 +576,8 @@ impl Space {
     /// what is in no slab has none, and is counted too.
     pub fn holds(&mut self, path: &str, how: How, slab: u64) {
         let index = self.index_of(slab);
-        let Some(program) = self.program_count.checked_sub(1).and_then(|last| self.programs[last].as_mut()) else {
+        let last = self.program_count.checked_sub(1).filter(|_| !self.program_refused);
+        let Some(program) = last.and_then(|last| self.programs[last].as_mut()) else {
             return;
         };
         match index {
@@ -678,13 +697,17 @@ impl Space {
                 };
                 let _ = write!(out, "folder ");
                 slab.path.write(out, NAME);
-                match self.panes(id).count() {
-                    0 if self.runs.iter().flatten().any(|run| run.unfinished) => {
-                        write!(out, ": no change is known; of some runs not all changes are")
-                    }
+                let runs = self.panes(id).count();
+                // A run whose changes are not all known may have changed this
+                // folder too.
+                let all = self.runs.iter().flatten().filter(|run| run.unfinished).count()
+                    == self.panes(id).filter(|run| run.unfinished).count();
+                let least = if all { "" } else { "at least " };
+                match runs {
+                    0 if !all => write!(out, ": no change is known; of some runs not all changes are"),
                     0 => write!(out, ": no remembered run changed it"),
-                    1 => write!(out, ": one remembered run changed it"),
-                    runs => write!(out, ": {runs} remembered runs changed it"),
+                    1 => write!(out, ": {least}one remembered run changed it"),
+                    runs => write!(out, ": {least}{runs} remembered runs changed it"),
                 }
             }
             Some(At::Pane { run, .. }) => {
@@ -716,441 +739,3 @@ impl Space {
     }
 }
 
-// The sizes below are in dots of the font.
-
-/// The heights of the words over the slabs and of the words about what the
-/// person is at, under everything.
-const TOP: usize = 24;
-const FOOT: usize = 20;
-/// The height of the programs' blocks.
-const BLOCK: usize = 56;
-/// Between two threads that run side by side.
-const LANE: usize = 4;
-/// What the threads of all programs take side by side: the gap between the
-/// slabs and the programs, and the one left of each column of slabs.
-const GAP: usize = PROGRAMS * LANE + 4;
-/// The least of a slab with all that belongs to it.
-const LEAST: (usize, usize) = (GAP + 124, 120);
-/// The height of a pane's tab.
-const TAB: usize = font::HEIGHT + 2;
-/// The thickness of the frame round what the person is at.
-const FRAME: usize = 3;
-/// The slab's own side, seen under its face.
-const SIDE: usize = 4;
-
-/// Where everything lies in a picture `width` by `height` pixels, with text of
-/// `dot` pixels a dot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Places {
-    width: usize,
-    height: usize,
-    dot: usize,
-    columns: usize,
-    rows: usize,
-    /// The slabs that fit, the first of them.
-    pub shown: usize,
-    programs: usize,
-}
-
-/// A slab and the sheets on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stack {
-    /// The slab itself.
-    pub body: Rect,
-    /// The tabs' row.
-    tabs: Rect,
-    /// How far each sheet lies up and left of the one under it.
-    step: usize,
-    /// The sheets, and the pixels of a dot.
-    panes: usize,
-    dot: usize,
-}
-
-impl Stack {
-    /// Where the words are: on the part that the slab and all its sheets
-    /// share, clear of the frame round any of them.
-    pub fn words(&self) -> Rect {
-        let edge = (FRAME + 3) * self.dot;
-        // The newest sheet ends first, at the right and at the bottom.
-        let off = self.panes * self.step;
-        Rect::new(
-            self.body.x + edge,
-            self.body.y + edge,
-            self.body.width.saturating_sub(2 * edge + off),
-            self.body.height.saturating_sub(2 * edge + off),
-        )
-    }
-
-    /// The sheet of pane `index`, the oldest being 0 and the lowest.
-    pub fn sheet(&self, index: usize) -> Rect {
-        let off = (index + 1) * self.step;
-        Rect { x: self.body.x.saturating_sub(off), y: self.body.y.saturating_sub(off), ..self.body }
-    }
-}
-
-impl Places {
-    pub fn of(space: &Space, width: usize, height: usize, dot: usize) -> Places {
-        let dot = dot.max(1);
-        let wanted = match space.slab_count {
-            0 | 1 => 1,
-            n @ 2..=4 => n,
-            5 | 6 => 3,
-            _ => 4,
-        };
-        let mut places = Places { width, height, dot, columns: 1, rows: 1, shown: 0, programs: space.program_count };
-        places.columns = wanted.min(width / (LEAST.0 * dot)).max(1);
-        // Fewer columns than wanted are more rows, if they fit.
-        let rows = space.slab_count.div_ceil(places.columns);
-        places.rows = rows.min(places.slabs_height() / (LEAST.1 * dot)).max(1);
-        places.shown = space.slab_count.min(places.columns * places.rows);
-        places
-    }
-
-    /// The height of the part the slabs are in.
-    fn slabs_height(&self) -> usize {
-        let programs = if self.programs == 0 { 0 } else { BLOCK + GAP };
-        self.height.saturating_sub((TOP + FOOT + programs) * self.dot)
-    }
-
-    /// All that belongs to slab `index`: itself, its panes and their tabs.
-    pub fn slab(&self, index: usize) -> Rect {
-        let (wide, high) = (self.width / self.columns, self.slabs_height() / self.rows);
-        Rect::new(
-            index % self.columns * wide + GAP * self.dot,
-            TOP * self.dot + index / self.columns * high,
-            wide.saturating_sub((GAP + 4) * self.dot),
-            high.saturating_sub(8 * self.dot),
-        )
-    }
-
-    /// Slab `index` with `panes` of them on it.
-    pub fn stack(&self, index: usize, panes: usize) -> Stack {
-        let all = self.slab(index);
-        let step = if panes > 4 { 3 } else { 6 } * self.dot;
-        let (tab, off) = (if panes == 0 { 0 } else { TAB * self.dot }, panes * step);
-        Stack {
-            body: Rect::new(
-                all.x + off,
-                all.y + tab + off,
-                all.width.saturating_sub(off),
-                all.height.saturating_sub(tab + off),
-            ),
-            tabs: Rect::new(all.x, all.y, all.width, tab),
-            step,
-            panes,
-            dot: self.dot,
-        }
-    }
-
-    /// The block of program `index`.
-    pub fn program(&self, index: usize) -> Rect {
-        let wide = (self.width / self.programs.max(1)).min(280 * self.dot);
-        let y = self.height.saturating_sub((FOOT + BLOCK) * self.dot);
-        Rect::new(index * wide + 4 * self.dot, y, wide.saturating_sub(8 * self.dot), BLOCK * self.dot)
-    }
-}
-
-/// The ground, at the top and at the bottom.
-const GROUND: (u32, u32) = (0x12_353c, 0x07_181d);
-const SLAB: u32 = 0x1f_4d57;
-const SLAB_SIDE: u32 = 0x10_2c33;
-/// Glass, and of 256 parts how much of it is seen over what is under it.
-const GLASS: u32 = 0x8f_d6d6;
-const CLEAR: u32 = 38;
-const EDGE: u32 = 0x9f_d8d0;
-const WORDS: u32 = 0xe8_f4f2;
-/// What words are written on: never on glass.
-const PATCH: u32 = 0x0d_262c;
-/// A row of a name that a run changed.
-const MARKED: u32 = 0x1c_4c54;
-const THREAD: u32 = 0xc8_b6ff;
-/// The frame round what the person is at, and nothing else.
-const FOCUS: u32 = 0xff_c040;
-
-/// Draws with sizes in dots of the text where it says so.
-struct Pen<'a, 'b> {
-    canvas: &'a mut Canvas<'b>,
-    dot: usize,
-}
-
-impl Pen<'_, '_> {
-    /// The thinnest line: finer than a dot where the picture is.
-    fn hair(&self) -> usize {
-        self.dot.div_ceil(2)
-    }
-
-    fn outline(&mut self, r: Rect, thick: usize, colour: u32) {
-        let (wide, high) = (thick.min(r.width), thick.min(r.height));
-        self.canvas.fill(Rect::new(r.x, r.y, r.width, high), colour);
-        self.canvas.fill(Rect::new(r.x, r.y + r.height - high, r.width, high), colour);
-        self.canvas.fill(Rect::new(r.x, r.y, wide, r.height), colour);
-        self.canvas.fill(Rect::new(r.x + r.width - wide, r.y, wide, r.height), colour);
-    }
-
-    fn columns(&self, wide: usize) -> usize {
-        wide / (font::WIDTH * self.dot)
-    }
-
-    /// The part of a patch `r` that its words are in: not at its very edge.
-    fn inside(&self, r: Rect) -> Rect {
-        let margin = 4 * self.dot;
-        Rect { x: r.x + margin, width: r.width.saturating_sub(2 * margin), ..r }
-    }
-
-    /// The height of a line of text.
-    fn high(&self) -> usize {
-        font::HEIGHT * self.dot
-    }
-
-    /// Writes `line`, cut to `wide` pixels.
-    fn write(&mut self, x: usize, y: usize, wide: usize, line: &Line, colour: u32) {
-        let text = line.first(self.columns(wide));
-        self.canvas.text(x, y, text, self.dot, colour);
-    }
-
-    /// Writes `line` at the top of `r`, on a patch as wide as `r`.
-    fn patch(&mut self, r: Rect, line: &Line, colour: u32) {
-        let high = self.high().min(r.height);
-        self.canvas.fill(Rect { height: high, ..r }, PATCH);
-        if high == self.high() {
-            let words = self.inside(r);
-            self.write(words.x, r.y, words.width, line, colour);
-        }
-    }
-
-    /// One name of a list across the top of `r`: the name, and at the right
-    /// what was done to it, `with_run` also by which run.
-    fn row(&mut self, r: Rect, row: &Row, with_run: bool) {
-        let words = self.inside(r);
-        let columns = self.columns(words.width);
-        let mut mark = Line::new();
-        if let Some((did, run)) = row.mark {
-            let _ = match with_run {
-                true => write!(mark, "{} {run}", did.word()),
-                false => write!(mark, "{}", did.word()),
-            };
-            // The name keeps eight columns at least: a star then stands for
-            // the word, which the pane itself says.
-            if mark.len + 9 > columns {
-                mark = Line::new();
-                let _ = write!(mark, "*");
-            }
-        }
-        let mut line = Line::new();
-        let slash = usize::from(row.folder);
-        row.label.write(&mut line, columns.saturating_sub(mark.len + usize::from(mark.len != 0) + slash));
-        if row.folder {
-            let _ = write!(line, "/");
-        }
-        let ground = if row.mark.is_some() { MARKED } else { PATCH };
-        self.canvas.fill(Rect { height: self.high(), ..r }, ground);
-        self.write(words.x, r.y, words.width, &line, WORDS);
-        let from = words.width.saturating_sub(mark.len * font::WIDTH * self.dot);
-        self.write(words.x + from, r.y, words.width - from, &mark, WORDS);
-    }
-
-    /// Writes `names` down `r`, as many as fit, and how many do not.
-    fn list(&mut self, r: Rect, names: List<'_>, with_run: bool) {
-        let high = self.high();
-        let lines = r.height / high;
-        let all = names.count <= lines && names.more.is_none();
-        let fit = if all { names.count } else { lines.saturating_sub(1).min(names.count) };
-        let at = |n: usize| Rect { y: r.y + n * high, height: high, ..r };
-        for (n, row) in names.iter().take(fit).enumerate() {
-            self.row(at(n), row, with_run);
-        }
-        if !all && lines > 0 {
-            let mut line = Line::new();
-            names.more.plus(names.count - fit).write(&mut line);
-            self.patch(at(fit), &line, EDGE);
-        }
-    }
-}
-
-/// Draws the whole of it into `canvas`, with text of `dot` pixels a dot and a
-/// frame round `at`.
-pub fn draw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize) {
-    let (width, height) = canvas.size();
-    let places = Places::of(space, width, height, dot);
-    let dot = places.dot;
-    let at = space.settle(at, &places);
-    ground(canvas);
-    let pen = &mut Pen { canvas, dot };
-    let mut line = Line::new();
-    let _ = match places.shown {
-        0 => write!(line, "no folder to show"),
-        1 => write!(line, "one folder"),
-        n => write!(line, "{n} folders"),
-    };
-    let more = space.slabs_more.plus(space.slab_count - places.shown);
-    if !more.is_none() {
-        let _ = write!(line, " ");
-        more.write(&mut line);
-        let _ = write!(line, " not shown");
-    }
-    let wide = width.saturating_sub(16 * dot);
-    pen.write(8 * dot, 4 * dot, wide, &line, WORDS);
-
-    for index in 0..places.shown {
-        if let Some(slab) = space.slab_at(index) {
-            draw_slab(pen, space, slab, &places, index, at);
-        }
-    }
-    for (index, program) in space.programs.iter().flatten().enumerate() {
-        draw_threads(pen, space, program, &places, index);
-    }
-    for (index, program) in space.programs.iter().flatten().enumerate() {
-        draw_program(pen, program, places.program(index), at == Some(At::Program(program.number)));
-    }
-    let mut line = Line::new();
-    space.say(at, &mut line);
-    pen.write(8 * dot, height.saturating_sub((FOOT - 2) * dot), wide, &line, WORDS);
-}
-
-/// The ground, darker towards the bottom: of a line's height alone, so that a
-/// part drawn again is the same.
-fn ground(canvas: &mut Canvas<'_>) {
-    let (width, height) = canvas.size();
-    for y in 0..height {
-        let mix = |shift: u32| {
-            let of = |colour: u32| (colour >> shift & 0xff) as usize;
-            ((of(GROUND.0) * (height - y) + of(GROUND.1) * y) / height) as u32
-        };
-        canvas.fill(Rect::new(0, y, width, 1), mix(16) << 16 | mix(8) << 8 | mix(0));
-    }
-}
-
-fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places, index: usize, at: Option<At>) {
-    let (dot, hair) = (pen.dot, pen.hair());
-    let count = space.panes(slab.id).count();
-    let stack = places.stack(index, count);
-    let body = stack.body;
-    let side = (SIDE * dot).min(body.height);
-    pen.canvas.fill(body, SLAB);
-    pen.canvas.fill(Rect::new(body.x, body.y + body.height - side, body.width, side), SLAB_SIDE);
-    pen.outline(body, hair, EDGE);
-    for n in 0..count {
-        let sheet = stack.sheet(n);
-        pen.canvas.glaze(sheet, GLASS, CLEAR);
-        pen.outline(sheet, hair, EDGE);
-    }
-    let chosen = match at {
-        Some(At::Pane { slab: id, run }) if id == slab.id => space.panes(id).enumerate().find(|(_, r)| r.number == run),
-        _ => None,
-    };
-    draw_tabs(pen, space, slab.id, &stack, chosen.map(|(n, _)| n));
-
-    let inner = stack.words();
-    let mut title = Line::new();
-    slab.path.write(&mut title, pen.columns(pen.inside(inner).width));
-    pen.patch(inner, &title, EDGE);
-    let under = pen.high();
-    let rest = Rect { y: inner.y + under, height: inner.height.saturating_sub(under), ..inner };
-    let words = match (chosen, &slab.listing) {
-        (Some((_, run)), _) => {
-            pen.list(rest, run.list(index), false);
-            ""
-        }
-        (None, Listing::Waiting) => "reading",
-        (None, Listing::Silent) => "no answer from the file system",
-        (None, Listing::Refused) => "cannot be read",
-        (None, Listing::There(names)) if names.is_empty() => "empty",
-        (None, Listing::There(names)) => {
-            pen.list(rest, names.list(), true);
-            ""
-        }
-    };
-    if !words.is_empty() {
-        let mut line = Line::new();
-        let _ = write!(line, "{words}");
-        pen.patch(rest, &line, WORDS);
-    }
-    match (at, chosen) {
-        (_, Some((n, _))) => pen.outline(stack.sheet(n), FRAME * dot, FOCUS),
-        (Some(At::Slab(id)), _) if id == slab.id => pen.outline(body, FRAME * dot, FOCUS),
-        _ => {}
-    }
-}
-
-/// The tabs with the runs' numbers, the newest at the right; where not all
-/// fit, those up to the newest, or from the one the person is at.
-fn draw_tabs(pen: &mut Pen<'_, '_>, space: &Space, slab: u64, stack: &Stack, chosen: Option<usize>) {
-    let (dot, hair) = (pen.dot, pen.hair());
-    let (count, most) = space.panes(slab).fold((0usize, 0), |(n, most), run| (n + 1, run.number.max(most)));
-    let digits = most.checked_ilog10().unwrap_or(0) as usize + 1;
-    let wide = ((digits + 1) * font::WIDTH + 2) * dot;
-    let fit = (stack.tabs.width / wide).max(1);
-    let first = count.saturating_sub(fit).min(chosen.unwrap_or(count));
-    for (n, run) in space.panes(slab).enumerate().skip(first).take(fit) {
-        let tab = Rect::new(stack.tabs.x + (n - first) * wide, stack.tabs.y, wide - 2 * dot, TAB * dot);
-        pen.canvas.fill(tab, PATCH);
-        pen.outline(tab, hair, EDGE);
-        if chosen == Some(n) {
-            pen.outline(tab, dot, FOCUS);
-        }
-        let mut line = Line::new();
-        let _ = write!(line, "{}", run.number);
-        pen.write(tab.x + 3 * dot, tab.y + dot, tab.width, &line, WORDS);
-    }
-}
-
-/// From the program's block to each slab it holds something of, in a lane of
-/// the program's own: thin to read, thick to change.
-fn draw_threads(pen: &mut Pen<'_, '_>, space: &Space, program: &Program, places: &Places, index: usize) {
-    let dot = pen.dot;
-    let block = places.program(index);
-    let lane = block.y.saturating_sub((GAP - 4 - index * LANE) * dot);
-    let from = block.x + 12 * dot;
-    for (slab, how) in program.threads.iter().enumerate().take(places.shown) {
-        // A thing handed over twice, or two things in one folder, are one
-        // thread: thick if any of them may be changed.
-        let (Some(how), Some(id)) = (how, space.slab_at(slab).map(|slab| slab.id)) else {
-            continue;
-        };
-        let thick = if *how == How::Change { 3 * dot } else { dot };
-        let body = places.stack(slab, space.panes(id).count()).body;
-        let across = places.slab(slab).x.saturating_sub((GAP - 2 - index * LANE) * dot);
-        let to = (body.y + body.height).saturating_sub((SIDE + 4 + index * LANE) * dot);
-        let (left, right) = (from.min(across), from.max(across));
-        for part in [
-            Rect::new(from, lane, thick, block.y.saturating_sub(lane)),
-            Rect::new(left, lane, right - left + thick, thick),
-            Rect::new(across, to, thick, lane.saturating_sub(to)),
-            Rect::new(across, to, (body.x + 4 * dot).saturating_sub(across), thick),
-        ] {
-            pen.canvas.fill(part, THREAD);
-        }
-    }
-}
-
-fn draw_program(pen: &mut Pen<'_, '_>, program: &Program, block: Rect, chosen: bool) {
-    let (dot, hair, high) = (pen.dot, pen.hair(), pen.high());
-    pen.canvas.fill(block, PATCH);
-    pen.outline(block, hair, THREAD);
-    if chosen {
-        pen.outline(block, FRAME * dot, FOCUS);
-    }
-    let at = |n: usize| {
-        Rect::new(block.x + 4 * dot, block.y + 4 * dot + n * high, block.width.saturating_sub(8 * dot), high)
-    };
-    let columns = pen.columns(pen.inside(at(0)).width);
-    let mut line = Line::new();
-    let _ = write!(line, "{} ", program.number);
-    let room = line.room(columns);
-    program.name.write(&mut line, room);
-    pen.patch(at(0), &line, EDGE);
-    let all = program.count + program.more;
-    for (n, hold) in program.holds.iter().take(2).enumerate() {
-        let mut line = Line::new();
-        if all == 0 && n == 0 {
-            let _ = write!(line, "holds no folder");
-        } else if n == 1 && all > 2 {
-            More { least: all - 1, exact: true }.write(&mut line);
-        } else if let Some(hold) = hold {
-            let _ = write!(line, "{} ", if hold.how == How::Read { "reads" } else { "changes" });
-            let room = line.room(columns);
-            hold.path.write(&mut line, room);
-        }
-        pen.patch(at(n + 1), &line, WORDS);
-    }
-}
