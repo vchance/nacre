@@ -39,6 +39,7 @@ mod store;
 #[cfg(feature = "stick")]
 pub mod stick;
 mod tree;
+pub mod unread;
 
 pub use check::{CheckReport, Unread,ExportCounts, ExportSink, LiveRun, ScrubError, ScrubReport};
 pub use conflict::{LOG_BYTES, OWNER_BYTES, OWNER_KEYS, OWNERS, OpenSince};
