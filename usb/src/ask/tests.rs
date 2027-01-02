@@ -289,6 +289,13 @@ impl Model {
         if action == Action::Nothing {
             action = self.asking.step(&w);
         }
+        // A named keyboard that was restored is in use again.
+        if let Some((place, _)) = self.awaited
+            && let Some(served) = self.served_keyboard()
+            && served.0 == place
+        {
+            (self.in_use, self.awaited) = (Some(served), None);
+        }
         match action {
             Action::Ask { kind, place, .. } => {
                 assert!(
@@ -331,13 +338,6 @@ impl Model {
                 }
             }
             Action::Nothing | Action::Wait | Action::Withdraw { .. } => {}
-        }
-        // A named keyboard that was restored is in use again.
-        if let Some((place, _)) = self.awaited
-            && let Some(served) = self.served_keyboard()
-            && served.0 == place
-        {
-            (self.in_use, self.awaited) = (Some(served), None);
         }
         action
     }
