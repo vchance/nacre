@@ -1351,7 +1351,7 @@ fn to_be_joined() -> (Rig, usize) {
 /// whole, before and after a power cut.
 #[test]
 fn a_partition_joins_while_sessions_are_open_and_the_driver_is_lost_at_every_call() {
-    let (mut failed, mut unknown, mut unknown_joined) = (0, 0, 0);
+    let (mut failed, mut unknown, mut unknown_joined, mut again) = (0, 0, 0, 0);
     for n in 0.. {
         let (mut rig, slot) = to_be_joined();
         let kept = rig.file(slot, "kept", &[1; 50_000]);
@@ -1394,8 +1394,8 @@ fn a_partition_joins_while_sessions_are_open_and_the_driver_is_lost_at_every_cal
         for device in &mut devices {
             device.flush().unwrap();
         }
-        rig.service.rewire_parts(devices, true).unwrap_or_else(|why| panic!("{n}: {said:?}: {why:?}"));
-        let parts = rig.service.fs().unwrap().parts().len();
+        rig.service.rewire_parts(devices.clone(), true).unwrap_or_else(|why| panic!("{n}: {said:?}: {why:?}"));
+        let mut parts = rig.service.fs().unwrap().parts().len();
         if noted {
             unknown += 1;
             unknown_joined += usize::from(parts == 2);
@@ -1408,6 +1408,14 @@ fn a_partition_joins_while_sessions_are_open_and_the_driver_is_lost_at_every_cal
         // What was written before is durable before the partition is a part.
         if parts == 2 {
             assert_eq!(rig.read(slot, late, 5).unwrap(), b"later", "{n}");
+        }
+        // One that did not join is let go of, whatever was written to it, and can
+        // be tried again at once. Not each time, so that both ends are seen.
+        assert_eq!(rig.service.not_held(&devices), (noted && parts == 1).then_some(1), "{n}");
+        if parts == 1 && n % 2 == 0 {
+            rig.service.fs().unwrap().set_smallest_part(256);
+            assert_eq!(rig.service.join(beside(&rig.driver, &two), [8; 16]), Joined::Done, "{n}");
+            (parts, again) = (2, again + 1);
         }
         rig.file(slot, "after", &[2; 50_000]);
         assert!(rig.service.fs().unwrap().check().unwrap().ok(), "{n}");
@@ -1428,7 +1436,7 @@ fn a_partition_joins_while_sessions_are_open_and_the_driver_is_lost_at_every_cal
             assert_eq!(fs.read(None, &file, 0, 60_000).unwrap(), [byte; 50_000], "{n}: {name}");
         }
     }
-    assert!(failed > 0 && unknown > unknown_joined && unknown_joined > 0, "{failed} {unknown} {unknown_joined}");
+    assert!(failed > 0 && unknown > unknown_joined && unknown_joined > 0 && again > 2, "{failed} {unknown} {unknown_joined} {again}");
 }
 
 /// What the file system refuses is said as its reason; a pool that takes no

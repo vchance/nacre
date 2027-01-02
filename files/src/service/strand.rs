@@ -247,8 +247,17 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// Of the partitions `given` to the pool, the first that it does not have: it
     /// has left, or was to join and did not. Nothing is said while the pool is
     /// not open.
-    pub fn not_held(&self, given: &[D]) -> Option<usize> {
-        let fs = self.fs.as_ref().filter(|_| !self.detached)?;
+    ///
+    /// One that has its label already, and that no root names, is let go of as
+    /// well, or it could not be tried again ([`Fs::aside`]). Not where the pool
+    /// takes no writes: a newer root may be there that did not read, and name it.
+    pub fn not_held(&mut self, given: &[D]) -> Option<usize> {
+        let fs = self.fs.as_mut().filter(|_| !self.detached)?;
+        if !fs.info().read_only {
+            for id in fs.aside() {
+                drop(fs.take_aside(&id));
+            }
+        }
         given.iter().position(|one| one.place().is_some() && fs.partitions().all(|(_, device, _)| device.place() != one.place()))
     }
 }

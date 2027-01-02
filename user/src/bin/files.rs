@@ -1550,7 +1550,7 @@ fn run_service<D: Rewirable>(
         let (here, aside) = (fs.parts().len(), fs.aside().len());
         println!("files: the volume has {here} partitions");
         if aside != 0 {
-            println!("files: {aside} partitions more have its label and are no part of it: left as they are");
+            println!("files: {aside} partitions more have its label and are no part of it");
         }
     }
     if let Some(why) = fs.info().unsure {
@@ -2002,6 +2002,10 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
         Joined::ReadOnly => refuse(status::READ_ONLY, 0),
         Joined::Failed => refuse(status::FAILED, 0),
     }
+    if joined == Joined::Unknown {
+        // The pool may be open again already, and say that it is none.
+        tell_let_go(server, current);
+    }
 }
 
 /// What the steps of a move took, for the log: who reads it sees how long a
@@ -2044,7 +2048,7 @@ fn move_on<D: Rewirable>(server: &mut Server<D>, current: &[D], pauses: &mut Pau
 
 /// The supervisor learns that a partition it gave this service is not the
 /// volume's, if there is one, and asks for it (`proto::separate::LET_GO`).
-fn tell_let_go<D: Rewirable>(server: &Server<D>, current: &[D]) {
+fn tell_let_go<D: Rewirable>(server: &mut Server<D>, current: &[D]) {
     if server.service.not_held(current).is_some() {
         let _ = user::signal(wiring::SERVING);
     }
