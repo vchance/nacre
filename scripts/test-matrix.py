@@ -4960,7 +4960,7 @@ def run_usb_save(machine, name, log, timeout):
         # The report hashes the recovery partition whole: 128 MiB of it, not the
         # laptop's 1.3 GiB, which brought a slow runner to the driver's limit.
         laptop_disk(drive, recovery=128 * 2048)
-        make_old_pool(drive, {"old.txt": b"written before\n"})
+        make_laptop_pool(drive, {"old.txt": b"written before\n"})
         drive_was = sparse_digest(drive)
 
     paths = {k: os.path.join(OUT, f"usbsave-{name}-{k}.img") for k in ("boot", "data", "other")}
@@ -6085,8 +6085,10 @@ def nvme_machines():
         nvme_machine("x86-nvme-laptop", "a disk laid out like the laptop's, its window the gate, kills",
                      kernel="laptop", layout=LAPTOP, crash=True),
         # The same disk, with a Nacre partition of 32 MiB full of old data and
-        # the zeroing stick: it zeroes the window and nothing else.
-        nvme_machine("x86-nvme-zero", "the zeroing stick on a laptop-like disk",
+        # the clearing stick: once the line is typed it zeroes the window and
+        # nothing else, and makes a volume in it. What else it may meet is
+        # `x86-clear-stick`, which has its own line in the daily run.
+        nvme_machine("x86-nvme-zero", "the clearing stick on a laptop-like disk, the line typed on the PC's keyboard",
                      kernel="zero", layout=ZERO, runner=run_zero),
         # The gate and the partition table disagree by one block.
         nvme_machine("x86-nvme-offbyone", "write build, a partition table one block off the gate: read-only",
@@ -6165,14 +6167,15 @@ def content_digest(path, skip=None):
     return digest.digest()
 
 
-def make_disk(path, layout=SMALL, window=None, fill=None, partition=None):
+def make_disk(path, layout=SMALL, window=None, fill=None, partition=None, second=False):
     """The test disk of `layout` at `path`. The sparse ones are laid out like
     the owner's laptop's: an EFI system partition, the reserved partition, C:,
     the Nacre partition (`partition`: first and last block, or the layout's
     window), the recovery partition, the backup table, with bytes in the gaps
     and at the ends of each so that a stray write shows. `fill`: bytes the
     window starts with (random old data, as Windows left it, when it is
-    `"old"`)."""
+    `"old"`). `second`: a small partition of the Nacre type more, after the
+    last."""
     if not layout.huge:
         with open(path, "wb") as f:
             f.write(virtio_gpt())
@@ -6187,7 +6190,7 @@ def make_disk(path, layout=SMALL, window=None, fill=None, partition=None):
         (BASIC_DATA_TYPE, 567296, 1955739647, "Basic data", 0),
         (NACRE_TYPE, first, last, "nacre", 0),
         (uuid.UUID("de94bba4-06d1-4d40-a16a-bfd50179d6ac"), 1997682688, 2000408575, "Windows RE", 1 << 63 | 1),
-    ]
+    ] + ([(NACRE_TYPE, 2000408576, 2000408700, "nacre", 0)] if second else [])
     with open(path, "wb") as f:
         f.truncate(layout.sectors * 512)
 
@@ -6353,11 +6356,121 @@ def run_offbyone(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+CLEAR_ASKS = r"nvz: To erase it, type exactly this line and press Enter:  (.+)$"
+CLEAR_SAFE = "nvz: the drive reports shutdown complete: safe to power off"
+CLEAR_POOL_THERE = "nvz: STOPPED: the window holds a formatted pool; nothing was written"
+
+
+def clear_boot(command, log, timeout, script, trace=None):
+    """One start of the clearing stick, typed at by `script`, and the machine killed after it: what it said, and what went
+    wrong. `trace`: a file for QEMU's trace of the commands the drive took."""
+    command = list(command)
+    for event in NVME_TRACE_EVENTS if trace else ():
+        command += ["-trace", f"enable={event}"]
+    wrong = []
+    with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
+        path = os.path.join(sockets, "monitor")
+        # The trace goes to the standard error, which QEMU does not buffer.
+        errors = open(trace, "wb") if trace else subprocess.STDOUT
+        process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
+                                   stdin=subprocess.PIPE, stdout=out, stderr=errors)
+        try:
+            b = Boot(process, Monitor(path, process), log, time.monotonic() + timeout, {})
+            b.unnamed = False
+            script(b)
+        except OSError as error:
+            wrong.append(str(error))
+        finally:
+            process.kill()
+            process.wait()
+            if trace:
+                errors.close()
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", log_text(log)), wrong
+
+
+def clear_consent(b, keys=False, expected=None):
+    """Waits for the question and types the line it asks for: with `keys` on the PC's own keyboard, as on the laptop."""
+    said = b.until(CLEAR_ASKS)[-1].rsplit(":  ", 1)[-1]
+    if expected is not None and said != expected:
+        raise OSError(f"the question asks for {said!r}, not {expected!r}")
+    if keys:
+        b.type_text(said + "\n")
+    else:
+        b.serial(said + "\r")
+    b.until(r"nvz: erasing: leave the computer on until it says safe to power off$")
+
+
+def clear_all(b, **how):
+    clear_consent(b, **how)
+    b.until(r"nvz: end$")
+
+
+def cleared_volume(disk, layout):
+    """What is wrong unless the window of `disk` holds a new, empty volume of the present format and nothing of what it held: every other
+    block is zero."""
+    image = disk + ".window"
+    data = window_bytes(disk, layout)
+    with open(image, "wb") as f:
+        f.write(data)
+    problems = []
+    checked = subprocess.run([NACRE_FS, "check", image], capture_output=True, text=True)
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).strip().replace("\n", "; "))
+    listed = subprocess.run([NACRE_FS, "ls", image], capture_output=True, text=True)
+    if listed.returncode != 0 or listed.stdout.strip():
+        problems.append(f"the new volume is not empty: {(listed.stdout + listed.stderr).strip()[:300]!r}")
+    os.remove(image)
+    held = sum(data.count(0, at, at + 4096) != 4096 for at in range(0, len(data), 4096))
+    if not 4 <= held <= 64:
+        problems.append(f"{held} blocks of the new volume are not zero: an empty one has a few")
+    return problems
+
+
+def clear_lines(layout, held, size):
+    """What the clearing stick says from its start to its end."""
+    return (
+        "nvz: driver build: zero (a Write command exists in this build; it zeroes the window once, when a line is typed, and serves nothing)",
+        f"nvz: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
+        f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} ({layout.count >> 11} MiB)",
+        "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
+        "nvz: no Pearl label at either end of the window",
+        "nvz: THIS STICK ERASES ONE PARTITION OF THIS COMPUTER'S DRIVE.",
+        "nvz:   the drive:      QEMU NVMe Ctrl, 953.9 GiB",
+        f"nvz:   the partition:  the Nacre partition, {size}, blocks {layout.first} to {layout.first + layout.count - 1}",
+        f"nvz:   it holds:       {held}",
+        f"nvz: zeroed {layout.count} of {layout.count} blocks",
+        f"nvz: verified {layout.count} of {layout.count} blocks",
+        "nvz: flushed, and every block of the window read back as zero",
+        f"nvz: a new, empty Nacre volume of format version 3 was made and opened: {layout.count // 8} blocks of 4096 bytes",
+        "nvz: complete",
+        CLEAR_SAFE,
+        "nvz: end",
+    )
+
+
+CLEAR_HELD_DATA = "data that is no Nacre volume: all of it is erased"
+# Said only where something was written, and by the programs that are not in this kernel.
+CLEAR_WROTE = ("nvz: complete", "nvz: erasing", "nvz: zeroed", "nvz: a new, empty")
+CLEAR_NEVER = ("nvme: serving", "store: ", "files: ", "bound: ", "esp: ", "nacre shell")
+
+
+def clear_untouched(command, disk, log, timeout, step, expect, script, ram):
+    """One start that is to write nothing: its text and what is wrong."""
+    before = content_digest(disk)
+    text, found = clear_boot(command, log, timeout, script)
+    found += expect_lines(text, expect)
+    found += [f"saw '{line}'" for line in CLEAR_NEVER + CLEAR_WROTE if line in text]
+    if content_digest(disk) != before:
+        found.append("THE DISK CHANGED")
+    return f"===== {step} =====\n{text}", [f"{step}: {p}" for p in found + check_memory(text, ram)]
+
+
 def run_zero(machine, name, log, timeout):
-    """The zeroing stick on the laptop-sized disk with a window of 32 MiB of
-    old data: it zeroes the window and nothing else, again if run again, and
-    does nothing when the window holds a Pearl label at either end or the
-    partition table is one block off the window."""
+    """The clearing stick on the laptop-sized disk with a window of 32 MiB of
+    old data: when the line was typed, on the PC's keyboard, it zeroes the window
+    and nothing else and makes a new volume in it; run again it finds that
+    volume and writes nothing. It does nothing when the window holds a Pearl
+    label at either end or the partition table is one block off the window."""
     layout = machine["layout"]
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
@@ -6365,72 +6478,149 @@ def run_zero(machine, name, log, timeout):
     window = (layout.first, layout.first + layout.count - 1)
     magic = b"PearlLB\0"
 
-    def boot(step, expect, fill="old", partition=None, label_at=None, zeroed=False):
-        make_disk(disk, layout, fill=fill, partition=partition)
-        if label_at is not None:
-            with open(disk, "r+b") as f:
-                f.seek((layout.first + label_at) * 512)
-                f.write(magic)
-        before = content_digest(disk)
-        outside = content_digest(disk, (layout.first, layout.count))
-        text = boot_once(command, log, timeout)
-        texts.append(f"===== {step} =====\n{text}")
-        found = expect_lines(text, expect)
-        # It serves nobody and starts no other program; and it is complete
-        # only where it zeroed.
-        for line in ("nvme: serving", "store: ", "files: ", "bound: ", "esp: ") + (
-                () if zeroed else ("nvz: complete", "nvz: zeroed")):
-            if line in text:
-                found.append(f"saw '{line}'")
-        if zeroed:
-            if window_bytes(disk, layout).count(0) != layout.count * 512:
-                found.append("THE WINDOW IS NOT ZERO")
-            if content_digest(disk, (layout.first, layout.count)) != outside:
-                found.append("THE DISK CHANGED outside the window")
-        elif content_digest(disk) != before:
-            found.append("THE DISK CHANGED")
-        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
-        return text
+    make_disk(disk, layout, fill="old")
+    outside = content_digest(disk, window_of(layout))
+    text, found = clear_boot(command, log, timeout, functools.partial(clear_all, keys=True, expected="32.0 MiB ERASE"))
+    texts.append(f"===== old data =====\n{text}")
+    found += expect_lines(text, clear_lines(layout, CLEAR_HELD_DATA, "32.0 MiB")) + cleared_volume(disk, layout)
+    # It serves nobody and starts no other program.
+    found += [f"saw '{line}'" for line in CLEAR_NEVER if line in text]
+    if content_digest(disk, window_of(layout)) != outside:
+        found.append("THE DISK CHANGED outside the window")
+    problems.extend(f"old data: {p}" for p in found + check_memory(text, machine["ram"]))
 
-    zeroing = (
-        "nvz: driver build: zero (a Write command exists in this build; it zeroes the window once and serves nothing)",
-        f"nvz: nacre-gate: serial={NVME_SERIAL} nsid=1 block=512 first={layout.first} count={layout.count};",
-        f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} (32 MiB)",
-        "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
-        "nvz: no Pearl label at either end of the window",
-        "nvz: a volume from before format version 3 is not known as one, and is zeroed like anything else",
-        f"nvz: zeroed {layout.count} of {layout.count} blocks",
-        f"nvz: verified {layout.count} of {layout.count} blocks",
-        "nvz: flushed, and every block of the window read back as zero",
-        "nvz: complete",
-        "nvz: the drive reports shutdown complete: safe to power off",
-        "nvz: end",
-        "[kernel] root exited",
-        "all programs done, kernel still running",
-    )
-    boot("old data", zeroing, zeroed=True)
-    # Run again over what is now zero: the same, since nothing is kept.
-    again = content_digest(disk)
-    text = boot_once(command, log, timeout)
-    texts.append(f"===== the same stick again =====\n{text}")
-    found = expect_lines(text, zeroing)
-    if content_digest(disk) != again:
-        found.append("THE DISK CHANGED the second time")
-    problems.extend(f"again: {p}" for p in found)
-    refused = lambda why: (  # noqa: E731
-        why, "nvz: end", "[kernel] root exited", "all programs done, kernel still running",
-        "nvz: the drive reports shutdown complete: safe to power off")
-    boot("a label at the start of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
-         label_at=0)
-    boot("a label at the end of the window", refused("nvz: STOPPED: the window holds a formatted pool; nothing was written"),
-         label_at=layout.count - 8)
-    boot("a partition table one block short",
-         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
-         partition=(window[0], window[1] - 1))
-    boot("a partition table one block late",
-         refused("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names"),
-         partition=(window[0] + 1, window[1]))
+    def stopped(step, expect):
+        text, found = clear_untouched(command, disk, log, timeout, step, expect + (CLEAR_SAFE, "nvz: end"),
+                                      lambda b: b.until(r"nvz: end$"), machine["ram"])
+        texts.append(text)
+        problems.extend(found)
+
+    stopped("the same stick again", (CLEAR_POOL_THERE, "nvz: if this stick has just made that volume, its work is done"))
+    for step, at in (("a label at the start of the window", 0), ("a label at the end of the window", layout.count - 8)):
+        make_disk(disk, layout, fill="old")
+        with open(disk, "r+b") as f:
+            f.seek((layout.first + at) * 512)
+            f.write(magic)
+        stopped(step, (CLEAR_POOL_THERE,))
+    for step, partition in (("a partition table one block short", (window[0], window[1] - 1)),
+                            ("a partition table one block late", (window[0] + 1, window[1]))):
+        make_disk(disk, layout, fill="old", partition=partition)
+        stopped(step, ("nvz: the partition table does not say this is the window: the Nacre partition is not the window this build names",))
     os.remove(disk)
+    return "".join(texts), problems
+
+
+def window_of(layout):
+    return layout.first, layout.count
+
+
+def clear_stick_machine():
+    machine = nvme_machine("x86-clear-stick", "", kernel="zero", layout=ZERO)
+    return dict(machine, runner=run_clear_stick, timeout=900,
+                note="the clearing stick: without the typed line, on another drive and beside a second Nacre partition nothing is written; "
+                     "power cut while it zeroes and while it makes the volume, and started again")
+
+
+# The drive's writes and flushes, counted from the end of the read-back, after which the machine is killed while the volume is made.
+CLEAR_FORMAT_CUTS = (1, 4, 8, 12)
+
+
+def run_clear_stick(machine, name, log, timeout):
+    """What `run_zero` does not do: the question's other ends, other drives, and power cuts."""
+    layout = machine["layout"]
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    slow = [a + ",throttling.iops-write=10" if a.endswith(f"file={disk}") else a for a in command]
+    assert slow != command
+    texts, problems, ends = [], [], []
+    make_disk(disk, layout, fill="old")
+    outside = content_digest(disk, window_of(layout))
+
+    def untouched(step, expect, script, command=command):
+        text, found = clear_untouched(command, disk, log, timeout, step, expect + ("nvz: end",), script, machine["ram"])
+        texts.append(text)
+        problems.extend(found)
+
+    def wrong_lines(b):
+        for n, line in enumerate(("yes", "32.0 MiB erase", "20.0 GiB ERASE"), 1):
+            b.until(CLEAR_ASKS, n)
+            b.serial(line + "\r")
+            b.until(r"nvz: that is not the line; nothing was written$", n)
+        b.until(r"nvz: end$")
+
+    def interrupted(b):
+        b.until(CLEAR_ASKS)
+        b.serial("32.0 MiB ERASE\x03")
+        b.until(r"nvz: end$")
+
+    untouched("three other lines", ("nvz: STOPPED: the line was not typed; nothing was written", CLEAR_SAFE), wrong_lines)
+    untouched("the line, and Ctrl-C in place of Enter", ("nvz: STOPPED: the question was ended with a key; nothing was written", CLEAR_SAFE), interrupted)
+    other = [a.replace(f"serial={NVME_SERIAL}", "serial=NACRE-QEMU-0002") for a in command]
+    assert other != command
+    untouched("a drive of another serial number", ("nvz: nothing was written: its serial number is not the one this build names",),
+              lambda b: b.until(r"nvz: end$"), other)
+    make_disk(disk, layout, fill="old", second=True)
+    untouched("a drive with two Nacre partitions",
+              ("nvz: the partition table does not say this is the window: more than one partition has the Nacre type", CLEAR_SAFE),
+              lambda b: b.until(r"nvz: end$"))
+
+    def cut(after, since):
+        """Types the line and has the power go once the drive has completed `after` writes and flushes more than when `since` was said."""
+        def script(b):
+            clear_consent(b)
+            b.until(since)
+            base = drive_writes(b.monitor)
+            b.wait(lambda: drive_writes(b.monitor) - base >= after, f"write {after} of the drive")
+            b.process.kill()
+            b.process.wait()
+        return script
+
+    def killed(step, script):
+        text, found = clear_boot(slow, log, timeout, script)
+        texts.append(f"===== {step} =====\n{text}")
+        if "nvz: complete" in text:
+            found.append("the power was to go before the end")
+        if content_digest(disk, window_of(layout)) != outside:
+            found.append("THE DISK CHANGED outside the window")
+        problems.extend(f"{step}: {p}" for p in found)
+
+    def finished(step):
+        """The next start: it asks and does all of it, or finds the volume whole."""
+        def script(b):
+            b.wait(lambda: b.lines(CLEAR_ASKS) or b.lines(r"nvz: end$"), "a question or an end")
+            if b.lines(CLEAR_ASKS):
+                clear_all(b)
+        before = content_digest(disk)
+        text, found = clear_boot(command, log, timeout, script)
+        texts.append(f"===== {step} =====\n{text}")
+        asked = "nvz: complete" in text
+        found += expect_lines(text, ("nvz: complete" if asked else CLEAR_POOL_THERE, CLEAR_SAFE, "nvz: end")) + cleared_volume(disk, layout)
+        if not asked and content_digest(disk) != before:
+            found.append("THE DISK CHANGED")
+        if content_digest(disk, window_of(layout)) != outside:
+            found.append("THE DISK CHANGED outside the window")
+        problems.extend(f"{step}: {p}" for p in found)
+        return "asked again" if asked else "volume whole"
+
+    make_disk(disk, layout, fill="old")
+    erasing = r"nvz: erasing: leave the computer on until it says safe to power off$"
+    killed("cut after the first write", cut(1, erasing))
+    killed("cut again, in the middle", cut(30, erasing))
+    # The window's beginning is zero by then, and its end is not.
+    left = window_bytes(disk, layout)
+    if any(left[:4 << 20]) or not any(left[-(4 << 20):]):
+        problems.append("the cuts did not fall in the middle of the zeroing: they show nothing")
+    if finished("the start after the cuts") != "asked again":
+        problems.append("the start after the cuts did not ask")
+    for after in CLEAR_FORMAT_CUTS:
+        make_disk(disk, layout, fill="old")
+        killed(f"cut after write {after} of the new volume", cut(after, rf"nvz: verified {layout.count} of {layout.count} blocks$"))
+        ends.append((after, finished(f"the start after the cut at {after}")))
+    if all(end != "asked again" for _, end in ends):
+        problems.append(f"no cut fell while the volume was made: {ends}")
+    os.remove(disk)
+    machine["bench_note"] = f"cuts while the volume was made, and what the next start found: {ends}"
+    print(f"{name}: {machine['bench_note']}", flush=True)
     return "".join(texts), problems
 
 
@@ -7898,7 +8088,7 @@ def run_desk_laptop(machine, name, log, timeout, size):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     laptop_disk(disk)
-    make_old_pool(disk, {"old.txt": LAPTOP_OLD_FILES["old.txt"], "panes": panes_elf()})
+    make_laptop_pool(disk, {"old.txt": LAPTOP_OLD_FILES["old.txt"], "panes": panes_elf()})
     before = laptop_digest(disk)
     trace = os.path.join(OUT, name + "-trace.txt")
     command = machine["command"] + ["-drive", f"if=none,id=disk,format=raw,file={disk}",
@@ -9685,7 +9875,7 @@ def run_pearl_nvme(machine, name, log, timeout):
     problems = []
     began = time.monotonic()
     laptop_disk(disk)
-    make_old_pool(disk, dict(LAPTOP_OLD_FILES))
+    make_laptop_pool(disk, dict(LAPTOP_OLD_FILES))
     print(f"{name}: the drive and its pool were made in {time.monotonic() - began:.0f} s", flush=True)
     before = laptop_digest(disk)
     trace = os.path.join(OUT, name + "-trace.txt")
@@ -16278,7 +16468,7 @@ class Boot:
 
     def type_text(self, text):
         for c in text:
-            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or c} 20")
+            self.monitor.command(f"sendkey {TYPED_KEYS.get(c) or (f'shift-{c.lower()}' if c.isupper() else c)} 20")
             time.sleep(0.12)
 
     def idle(self):
@@ -17738,8 +17928,10 @@ def run_full_off(machine, name, log, timeout):
 
 # docs/design-laptop-write.md stage 3: `full-nvme-write` on a drive laid out as
 # the laptop's is, at its real size, a sparse file. The names, identifiers and
-# serial are made up. The pool is one that build be7c76c would have made, the
-# build whose test sticks wrote to the laptop's partition first.
+# serial are made up. The pool is made by this tree's `nacre-fs`; the one of a
+# drive that is to be cleared (`x86-everyday-laptop`) is one that build be7c76c
+# would have made, the build whose test sticks wrote to the laptop's partition
+# first, and no kernel of this tree reads it.
 OLD_POOL_COMMIT = "be7c76ccfb7f63ffd5be04b1d5cb4bf2fc6dfae9"
 OLD_POOL_DIR = os.path.join(ROOT, "target", "old-pool")
 # What is written outside the Nacre partition before the first boot (first
@@ -17880,19 +18072,46 @@ def laptop_digest(disk):
     return digest.hexdigest()
 
 
+@functools.cache
+def host_tool():
+    """This tree's `nacre-fs`. Called under `OLD_POOL_LOCK`, as `old_pool_maker`."""
+    subprocess.run(["cargo", "build", "-q", "--locked", "-p", "nacre-fs", "--bin", "nacre-fs"], cwd=ROOT, check=True)
+    return NACRE_FS
+
+
+def make_laptop_pool(disk, files):
+    """A volume of the present format, with `files` in it, in the Nacre partition of `disk`."""
+    with OLD_POOL_LOCK:
+        tool = host_tool()
+
+    def make(image, sources):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(image)
+        subprocess.run([tool, "mkfs", image, str(LAPTOP_WRITE_WINDOW[1] * 512 >> 20)], check=True, capture_output=True)
+        for path, source in sources:
+            subprocess.run([tool, "put", image, path, source], check=True, capture_output=True)
+
+    put_laptop_pool(disk, files, make)
+
+
 def make_old_pool(disk, files):
-    """The pool, with `files` in it, in the Nacre partition of `disk`."""
+    """A volume of the first format, which this tree cannot read, with `files` in it, in the Nacre partition of `disk`."""
     with OLD_POOL_LOCK:
         maker = old_pool_maker()
+    put_laptop_pool(disk, files, lambda image, sources: subprocess.run(
+        [maker, image, str(LAPTOP_WRITE_WINDOW[1] // 8), *(f"{path}={source}" for path, source in sources)], check=True))
+
+
+def put_laptop_pool(disk, files, make):
+    """Has `make` make an image of the Nacre partition out of files of the host, (path, file) each, and puts it on `disk`."""
     image = disk + ".pool"
     with tempfile.TemporaryDirectory() as held:
-        arguments = []
+        sources = []
         for i, (path, data) in enumerate(files.items()):
-            source = os.path.join(held, str(i))
-            with open(source, "wb") as f:
+            sources.append((path, os.path.join(held, str(i))))
+            with open(sources[-1][1], "wb") as f:
                 f.write(data)
-            arguments.append(f"{path}={source}")
-        subprocess.run([maker, image, str(LAPTOP_WRITE_WINDOW[1] // 8), *arguments], check=True)
+        make(image, sources)
     with open(image, "rb") as source, open(disk, "r+b") as to:
         for start, stop in data_extents(image, 0, LAPTOP_WRITE_WINDOW[1]):
             source.seek(start)
@@ -18122,7 +18341,7 @@ def run_laptop_write(machine, name, log, timeout):
     texts, problems, notes = [], [], []
     laptop_disk(disk)
     wanted = dict(LAPTOP_OLD_FILES)
-    make_old_pool(disk, wanted)
+    make_laptop_pool(disk, wanted)
     before, extents = laptop_outside(disk), outside_extents(disk)
     trace = os.path.join(OUT, name + "-trace.txt")
     traced = {"admin": 0, "read": 0, "write": 0, "flush": 0, "shutdown": 0}
@@ -18407,6 +18626,244 @@ def run_laptop_write(machine, name, log, timeout):
         for path in (disk, trace):
             if os.path.exists(path):
                 os.remove(path)
+    return text, problems
+
+
+# The laptop's change to format version 3, from the old volume to the everyday version (docs/laptop-write-setup.md): the two sticks are made by
+# `laptop-stick.py` itself, as the owner's are, from a made-up report of a drive laid out as the laptop's, whose Nacre partition holds a volume of the
+# first format.
+EVERYDAY_OUT = os.path.join(ROOT, "target", "everyday")
+EVERYDAY_PEARL = r"root: usb: port [\d.]+: a Pearl partition, blocks \d+ to \d+, writable, has a file service$"
+
+
+def everyday_machine():
+    # No kernel of this script's own is booted: `readonly` has the least built.
+    machine = nvme_machine("x86-everyday-laptop", "", write=False)
+    return dict(machine, runner=run_everyday, cores=4, ram=1024, timeout=1500, wasm=True,
+                note="the sticks that `laptop-stick.py` makes, on a drive laid out as the laptop's with a volume of the first format: the everyday kernel "
+                     "leaves it alone, the clearing stick is cut twice and then makes the partition new, the everyday kernel writes it, `undo`, a Pearl "
+                     "stick and `off`, and again after a start; every block outside the partition compared")
+
+
+def everyday_sticks(name):
+    """The two sticks of the owner's, built from a report of this drive: (the image of the clearing one, the folder of the everyday one)."""
+    spec = importlib.util.spec_from_file_location("write_stick_tests", os.path.join(ROOT, "scripts", "test-write-stick.py"))
+    tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tests)
+    os.makedirs(EVERYDAY_OUT, exist_ok=True)
+    runner, translator = wasm_tool_files()
+    paths = {}
+    for what, data in (("report", tests.report(serial=NVME_SERIAL, extra=("pearl: formatted pool",)).encode()), ("runner", runner),
+                       ("translator", translator)):
+        paths[what] = os.path.join(EVERYDAY_OUT, what)
+        with open(paths[what], "wb") as f:
+            f.write(data)
+    revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True, capture_output=True, text=True).stdout[:7]
+    for arguments in (["--nvme-zero", paths["report"]], ["--everyday", paths["runner"], paths["translator"], paths["report"]]):
+        began = time.monotonic()
+        # (Its build takes no NACRE_* variable of this script's, the time servers' among them: the machines have no way out to them.)
+        made = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "laptop-stick.py"), *arguments, "HEAD"], cwd=ROOT,
+                              env=dict(os.environ, NACRE_LAPTOP_OUT=EVERYDAY_OUT), capture_output=True, text=True)
+        if made.returncode != 0:
+            raise OSError(f"laptop-stick.py {arguments[0]}: {(made.stdout + made.stderr).strip()[-1500:]!r}")
+        print(f"{name}: laptop-stick.py {arguments[0]} took {time.monotonic() - began:.0f} s", flush=True)
+    return os.path.join(EVERYDAY_OUT, f"nacre-nvmezero-{revision}.img"), os.path.join(EVERYDAY_OUT, f"everyday-{revision}")
+
+
+def run_everyday(machine, name, log, timeout):
+    if not slirp_present():
+        return "", ["this QEMU has no user network (-netdev user, libslirp)"]
+    os.makedirs(OUT, exist_ok=True)
+    disk, pearl, boot_stick, trace = (os.path.join(OUT, f"{name}-{what}") for what in ("disk.img", "pearl.img", "boot.img", "trace.txt"))
+    texts, problems, notes = [], [], []
+    wasm = translate_inputs()["CLI.WSM"][0]
+    try:
+        clearing, folder = everyday_sticks(name)
+        kernel = os.path.join(folder, "EFI", "BOOT", "BOOTX64.EFI")
+        on_stick = {"CLI.WSM": wasm}
+        for file in ("WASMRUN.BIN", "TRANSLAT.BIN", "STARTCHK"):
+            with open(os.path.join(folder, file), "rb") as f:
+                on_stick[file] = f.read()
+        with open(kernel, "rb") as f:
+            efi = {"BOOT": {"BOOTX64.EFI": f.read()}}
+        with open(boot_stick, "wb") as f:
+            f.write(stick_disk(usb_volume({**on_stick, "EFI": efi})))
+        laptop_disk(disk)
+        make_old_pool(disk, dict(LAPTOP_OLD_FILES))
+        pearl_at = pearl_eject_image(kernel, pearl)
+    except OSError as error:
+        return "", [str(error)]
+    before, extents = laptop_outside(disk), outside_extents(disk)
+
+    def drive(step, text, killed=False, off=False, writes=True):
+        """What is wrong with what a start did to the drive: the commands it was sent, and every block outside the partition."""
+        commands = log_text(trace) if os.path.exists(trace) else ""
+        wrong, seen = nvme_trace(commands, LAPTOP_WRITE_WINDOW, killed)
+        wrong = wrong[:8]
+        if not (seen["admin"] and seen["read"]):
+            wrong.append(f"QEMU's trace holds no commands: {seen}")
+        if bool(seen["write"]) != writes:
+            wrong.append(f"the drive was sent {seen['write']} writes")
+        if off:
+            wrong += nvme_ended_by_off(commands)
+        if changed := changed_blocks(before, laptop_outside(disk)):
+            wrong.append(f"THE DRIVE CHANGED OUTSIDE THE NACRE PARTITION: {len(changed)} blocks, from {changed[:8]}")
+        if new := new_extents(extents, outside_extents(disk)):
+            wrong.append(f"THE DRIVE WAS WRITTEN OUTSIDE THE NACRE PARTITION, blocks (first, end): {[(a // 512, b // 512) for a, b in new[:8]]}")
+        if found := PANIC.search(text) or re.search(r"(?:root|shell|console|files): WRONG[^\n]*", text):
+            wrong.append(f"saw '{found.group(0)}'")
+        texts.append(f"===== {step} =====\n{text}")
+        problems.extend(f"{step}: {one}" for one in wrong)
+        notes.append(f"{step}: {seen}")
+
+    # The clearing stick, as the laptop is started: 20 GiB of zeros are written, which the host keeps as holes.
+    base = nvme_machine(name, "", write=False)
+    clear = [a.replace(block_file(STICK), clearing) + (",discard=unmap,detect-zeroes=unmap" if a.endswith(f"file={disk}") else "")
+             for a in on_disk(base, disk)]
+    assert any(clearing in a for a in clear)
+
+    def clearing_start(step, script, killed=False):
+        text, wrong = clear_boot(clear, log, timeout, script, trace)
+        problems.extend(f"{step}: {one}" for one in wrong)
+        drive(step, text, killed)
+        return text
+
+    def power_cut(b):
+        clear_consent(b, expected="20.0 GiB ERASE")
+        start = drive_writes(b.monitor)
+        b.wait(lambda: drive_writes(b.monitor) - start >= 300, "write 300 of the drive")
+        b.process.kill()
+        b.process.wait()
+
+    # And the everyday one, as `full_nvme_boot` has the stick the laptop is started from: on the controller that Nacre drives.
+    full = [a + ",restrict=on" if a.startswith("user,id=") else a for a in with_memory(full_nvme_machine(name, "full", "", ""), "1G")["command"]]
+    assert any(a.endswith("restrict=on") for a in full)
+    full += ["-drive", f"if=none,id=stick,format=raw,snapshot=on,file={boot_stick}",
+             "-device", "usb-storage,id=main,bus=usb.0,port=1,drive=stick,removable=on,bootindex=0",
+             "-blockdev", f"driver=file,node-name=pearlfile,filename={pearl}", "-blockdev", "driver=raw,node-name=pearl,file=pearlfile",
+             "-drive", f"if=none,id=disk,format=raw,file={disk}", "-device", f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11"]
+    for event in NVME_TRACE_EVENTS:
+        full += ["-trace", f"enable={event}"]
+
+    def everyday_start(step, script, **how):
+        began = time.monotonic()
+        with open(log, "wb") as out, open(trace, "wb") as errors, tempfile.TemporaryDirectory() as sockets:
+            path = os.path.join(sockets, "monitor")
+            process = subprocess.Popen(full + ["-monitor", f"unix:{path},server=on,wait=off"], stdin=subprocess.PIPE, stdout=out, stderr=errors)
+            try:
+                b = Boot(process, Monitor(path, process), log, time.monotonic() + timeout, {})
+                b.wait(lambda: any(said_in(line, b.output()) for line in ("nacre shell; type help", "slots are free beside the shell")), "a shell")
+                b.until(FULL_NVME_SERVED)
+                time.sleep(3.5)
+                b.idle()
+                script(b)
+            except OSError as error:
+                problems.append(f"{step}: {error}")
+            finally:
+                process.kill()
+                process.wait()
+        drive(step, log_text(log), **how)
+        print(f"{name}: {step}: {time.monotonic() - began:.0f} s", flush=True)
+
+    def ready(b):
+        b.until(r"files: opened a pool .* sessions at most.*$")
+        b.until(r"nvme: partition table: both GPTs agree, and the one Nacre partition is the window$")
+        shell_said(b, "files: on the NVMe drive; files on it can be written")
+
+    def pearl_in(b):
+        """The stick it was started from is pulled and the Pearl stick put in its place: the volume's name."""
+        b.monitor.command("device_del main")
+        time.sleep(4)
+        said = b.monitor.command("device_add usb-storage,id=pearl,drive=pearl,bus=usb.0,port=1,removable=on")
+        if "Error" in said:
+            raise OSError(f"the Pearl stick was not plugged in: {said!r}")
+        b.until(EVERYDAY_PEARL)
+        time.sleep(3.5)
+        listed = unmarked(b.answered("volumes", "Pearl, USB stick", "read and write"))
+        return next(line.split()[0] for line in listed.splitlines() if "Pearl, USB stick" in line).rstrip(":")
+
+    def ended(b, stick):
+        said = b.ended(b.start(f"eject {stick}"))
+        if "safe to remove" not in said or "lost" in said:
+            raise OSError(f"`eject` did not say that the stick is safe: {said[-600:]!r}")
+        b.monitor.command("device_del pearl")
+        said = b.answered("off", "the files are finished", "the drive is flushed and shut down", OFF_SAFE)
+        if "NOT " in said or "LOST" in said:
+            raise OSError(f"`off` did not confirm: {said[-600:]!r}")
+
+    note = b"written on the new volume\n"
+
+    def first(b):
+        ready(b)
+        b.answered("files", "nothing there")
+        b.answered("write note.txt written on the new volume", f"wrote {len(note)} bytes to note.txt")
+        b.answered("folder in", "made the folder in")
+        b.answered("write in/a original", "wrote 9 bytes to in/a")
+        b.answered("copy VOLUME-0000:STARTCHK check", f"copied {len(on_stick['STARTCHK'])} bytes")
+        # A program is given a folder of the pool, changes a file in it, and that is taken back.
+        number = run_number(b.ended(b.start("run --write /in /check change 0 a")))
+        b.answered("show in/a", "changedl")
+        undo_asked(b, number)
+        says(b.ended(b.start("yes")), "the undo", "put back 1")
+        b.answered("show in/a", "original")
+        b.answered("wasm setup", "the runner of this Nacre (", "the translator of this Nacre (")
+        b.answered("copy VOLUME-0000:CLI.WSM cli.wsm", f"copied {len(wasm)} bytes")
+        said = b.ended(b.start("run /cli.wsm hello"))
+        for want in ("first start of this file", "and kept", "cli: argument 1: [hello]", "exited with code 0"):
+            if not said_in(want, said):
+                raise OSError(f"'run /cli.wsm hello' did not say {want!r}: {said[-600:]!r}")
+        stick = pearl_in(b)
+        b.answered(f"copy note.txt {stick}:from-pool.txt", f"copied {len(note)} bytes")
+        b.answered(f"folder {stick}:made")
+        b.answered(f"files {stick}:", "from-pool.txt", "hello.txt", "made")
+        # As in `full-pearl`: a program is given folders of the pool alone to write.
+        b.answered(f"run --write {stick}:data /check exit 4", "a program is not given a Pearl stick to write")
+        ended(b, stick)
+
+    def second(b):
+        ready(b)
+        b.answered("files", "note.txt", "in/", "check", "cli.wsm")
+        b.answered("show note.txt", "written on the new volume")
+        b.answered("show in/a", "original")
+        stick = pearl_in(b)
+        b.answered(f"copy {stick}:from-pool.txt back.txt", f"copied {len(note)} bytes")
+        b.answered("show back.txt", "written on the new volume")
+        ended(b, stick)
+
+    whole = laptop_digest(disk)
+    everyday_start("the everyday kernel on the old volume", lambda b: b.until(r"files: refusing the data partition: .*$"), writes=False)
+    if laptop_digest(disk) != whole:
+        problems.append("the everyday kernel on the old volume: THE DRIVE CHANGED")
+    held = "nvz:   it holds:       a Nacre volume of an earlier format, which this Nacre cannot read: every file on it is erased"
+    for step in ("cleared, and the power cut", "cleared again, and cut again"):
+        text = clearing_start(step, power_cut, killed=True)
+        if held not in text or "nvz: complete" in text:
+            problems.append(f"{step}: it did not say what the partition holds, or came to its end")
+    text = clearing_start("cleared", functools.partial(clear_all, expected="20.0 GiB ERASE"))
+    window = Layout("everyday", *LAPTOP_WRITE_WINDOW, LAPTOP_SECTORS, huge=True)
+    problems += [f"cleared: {one}" for one in expect_lines(text, clear_lines(window, held.split(":       ")[1], "20.0 GiB"))]
+    found, wrong = laptop_pool(disk)
+    left = len(nonzero_blocks(disk, ((window.first, window.first + window.count),)))
+    notes.append(f"{left} blocks of 512 bytes of the cleared partition are not zero")
+    problems += [f"cleared: {one}" for one in wrong] + ([f"cleared: files are left: {sorted(found)}"] if found else [])
+    if not 0 < left <= 64 * 8:
+        problems.append(f"cleared: {left} blocks are not zero: a new volume has a few")
+    if not problems:
+        everyday_start("the everyday kernel on the new volume", first, off=True)
+        everyday_start("the everyday kernel again", second, off=True)
+        found, wrong = laptop_pool(disk)
+        problems += [f"at the end: {one}" for one in wrong + pool_differs(
+            {path: data for path, data in found.items() if not path.startswith(".nacre/")},
+            {"note.txt": note, "back.txt": note, "in/a": b"original\n", "check": on_stick["STARTCHK"], "cli.wsm": wasm})]
+        problems += [f"the Pearl stick: {one}" for one in made_stick_check(pearl, pearl_at)]
+    text = "\n".join(texts + [f"everyday: {one}" for one in notes]) + "\n"
+    with open(log, "w") as f:
+        f.write(text)
+    for one in notes:
+        print(f"{name}: {one}", flush=True)
+    if not problems:
+        for path in (disk, pearl, boot_stick, trace):
+            os.remove(path)
     return text, problems
 
 
@@ -23445,6 +23902,8 @@ def main():
         pearl_crash_machine(),
         pearl_boot_machine(),
         pearl_nvme_machine(),
+        clear_stick_machine(),
+        everyday_machine(),
         pearl_cycles_machine(),
         wasm1_machine(),
         wasm1_machine(smash=True),
