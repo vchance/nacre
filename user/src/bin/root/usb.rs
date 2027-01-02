@@ -57,6 +57,22 @@ pub(super) use saver::{sender, SENDER};
 const CLASS: u32 = 0x0c_0330;
 /// The most pages of a controller's BAR: 1 MiB.
 const BAR_PAGES_MOST: usize = 256;
+/// What the shell is told of the stick that is served, when it asks for the way to it (`docs/plan-more-programs.md` 5.2).
+#[cfg_attr(feature = "usb-report", allow(dead_code))]
+#[derive(Clone, Copy)]
+pub(super) enum Served {
+    /// There is none, or none that is read now.
+    None,
+    /// Its reader has not said yet what it holds: the question waits.
+    Later,
+    /// Its reader, with the capability to call it.
+    Reader(u64),
+    /// A Pearl volume, with the capability the shell's grants on its file service come from.
+    Pearl(u64),
+    /// A Pearl partition that is not served, and why.
+    Refused(nacre_stick::Status),
+}
+
 /// `xhci`'s budget: its image, its stack, 672 KiB of rings and contexts, up to
 /// 4 MiB of scratchpads, the sessions' pools (256 KiB each, and those of an
 /// ended one that its class driver still holds) and the tables for all of it.
