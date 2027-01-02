@@ -916,6 +916,9 @@ pub struct Global<H: Host> {
     /// cores may still use; the shootdown is owed (`flush_shootdowns`). All
     /// zero between holds.
     unflushed: [u32; MAX_DOMAINS],
+    /// The domains whose count there is not zero, a bit for each, so that a
+    /// hold looks at those alone.
+    owing: u64,
     /// How many cores take work, for spreading new domains.
     cores: usize,
     /// The core the next thread started by `THREAD_START` goes to.
@@ -1207,6 +1210,7 @@ macro_rules! scheduler_body {
                 heads: [[None; 2]; PLACES],
                 domain_generation: [0; MAX_DOMAINS],
                 unflushed: [0; MAX_DOMAINS],
+                owing: 0,
                 cores: 1,
                 next_core: 0,
                 limits: crate::admit::Limits {
@@ -3577,12 +3581,16 @@ impl<H: Host> Locked<'_, '_, H> {
     /// anything that lets go of what was unmapped: a frame freed, a notice
     /// that a mapping has gone, or the lock.
     fn flush_shootdowns(&mut self) {
-        for d in every_domain() {
+        // Lowest first, as a loop over all would.
+        while self.g.owing != 0 {
+            let d = self.g.owing.trailing_zeros() as usize;
+            tally::domains(1);
+            self.g.owing &= self.g.owing - 1;
             let pages = core::mem::take(&mut self.g.unflushed[d]);
-            if pages != 0 {
-                H::unmapped(d, self.current, pages as usize);
-            }
+            H::unmapped(d, self.current, pages as usize);
         }
+        #[cfg(any(test, feature = "fake"))]
+        assert_eq!(self.g.unflushed, [0; MAX_DOMAINS], "a domain that owes is marked");
     }
 
     /// The capability in `slot`, if it names the right kind of object and has

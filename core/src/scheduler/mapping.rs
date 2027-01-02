@@ -566,6 +566,7 @@ impl<H: Host> Locked<'_, '_, H> {
             // Before the pages can be freed, or the addresses used again, no
             // core may still reach them: owed until `flush_shootdowns`.
             g.unflushed[d] += take as u32;
+            g.owing |= 1 << d;
         }
         if take < mapped {
             return false;
