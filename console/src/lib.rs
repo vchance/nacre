@@ -22,6 +22,9 @@
 pub mod bar;
 pub mod date;
 pub mod draw;
+pub mod panes;
+pub mod scene;
+pub mod window;
 pub mod keyboard;
 mod line;
 pub mod pace;

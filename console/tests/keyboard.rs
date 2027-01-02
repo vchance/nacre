@@ -2,7 +2,7 @@
 
 mod common;
 
-use console::keyboard::{Absent, Controller, Keyboard, read, set_up};
+use console::keyboard::{Absent, Chord, Controller, Keyboard, read, set_up};
 use console::terminal::Scroll;
 use proptest::prelude::*;
 
@@ -251,4 +251,22 @@ proptest! {
     fn any_codes(script in proptest::collection::vec(any::<u8>(), 0..300)) {
         common::invariants::keyboard(&script);
     }
+}
+
+#[test]
+fn alt_tab_is_a_chord_and_no_bytes() {
+    let chords = |codes: &[u8]| {
+        let mut keyboard = Keyboard::new();
+        codes.iter().filter_map(|&code| keyboard.code(code).chord()).collect::<Vec<_>>()
+    };
+    // Left Alt, and the right one with Shift.
+    let next = [0x38, 0x0f, 0x8f, 0xb8];
+    let before = [0x2a, 0xe0, 0x38, 0x0f, 0x8f, 0xe0, 0xb8, 0xaa];
+    assert_eq!(chords(&next), [Chord::Next]);
+    assert_eq!(chords(&before), [Chord::Before]);
+    assert_eq!(typed(&next), b"");
+    assert_eq!(typed(&before), b"");
+    // Alt released, Tab is Tab again.
+    assert_eq!(typed(&[0x38, 0xb8, 0x0f, 0x8f]), b"\t");
+    assert_eq!(chords(&[0x38, 0xb8, 0x0f]), []);
 }

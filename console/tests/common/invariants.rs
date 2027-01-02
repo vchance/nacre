@@ -278,3 +278,49 @@ pub fn picture(data: &[u8]) {
     }
     assert!(area <= width * height);
 }
+
+/// A window's page that the program writes anything into, between what the
+/// console sends, and messages as a server of windows gets them.
+pub fn windows(data: &[u8]) {
+    use console::stream::{Lost, Shared};
+    use console::window::{Event, PAGE, Receiver, Sender, Server, gate};
+    use core::cell::Cell;
+    struct Page([Cell<u32>; PAGE / 4]);
+    impl Shared for Page {
+        fn load(&self, at: usize) -> Result<u32, Lost> {
+            self.0.get(at / 4).map(Cell::get).ok_or(Lost)
+        }
+        fn store(&self, at: usize, value: u32) -> Result<(), Lost> {
+            self.0.get(at / 4).map(|c| c.set(value)).ok_or(Lost)
+        }
+        fn fence(&self) {}
+        fn read(&self, _: usize, _: &mut [u8]) -> Result<(), Lost> {
+            Err(Lost)
+        }
+        fn write(&self, _: usize, _: &[u8]) -> Result<(), Lost> {
+            Err(Lost)
+        }
+    }
+    let page = Page([const { Cell::new(0) }; PAGE / 4]);
+    let (mut console, mut program) = (Sender::default(), Receiver::default());
+    for chunk in data.chunks(8) {
+        let mut bytes = [0; 8];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        let at = usize::from(u16::from_le_bytes([bytes[0], bytes[1]])) % (PAGE / 4);
+        let value = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        page.0[at].set(value);
+        if bytes[6] & 1 != 0 {
+            assert!(console.send(&page, Event::key(&bytes)).is_ok());
+        }
+        if bytes[6] & 2 != 0 {
+            assert!(program.next(&page).is_ok());
+        }
+    }
+    let message = message(data);
+    let badge = data.get(40..48).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+    for server in [Server::Console, Server::Desk] {
+        if let Some(request) = gate(server, badge, &message) {
+            assert_eq!(request.caps(), message.caps);
+        }
+    }
+}

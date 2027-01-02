@@ -15,4 +15,5 @@ fuzz_target!(|data: &[u8]| {
     invariants::keyboard(data);
     invariants::terminal(data);
     invariants::picture(data);
+    invariants::windows(data);
 });

@@ -8,12 +8,22 @@
 
 use crate::terminal::Scroll;
 
-/// What one scan code stands for: bytes, or a scroll, or nothing.
+/// A chord for the windows of a desktop (docs/design-ui.md 4.4): kept by the
+/// console and given to no program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chord {
+    /// Alt-Tab, and with Shift.
+    Next,
+    Before,
+}
+
+/// What one scan code stands for: bytes, or a scroll, or a chord, or nothing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Keys {
     bytes: [u8; 4],
     len: u8,
     scroll: Option<Scroll>,
+    chord: Option<Chord>,
 }
 
 impl Keys {
@@ -25,11 +35,15 @@ impl Keys {
         self.scroll
     }
 
+    pub fn chord(&self) -> Option<Chord> {
+        self.chord
+    }
+
     fn one(byte: u8) -> Keys {
         Keys {
             bytes: [byte, 0, 0, 0],
             len: 1,
-            scroll: None,
+            ..Keys::default()
         }
     }
 
@@ -62,6 +76,8 @@ const LEFT_SHIFT: u8 = 0x2a;
 const RIGHT_SHIFT: u8 = 0x36;
 const CONTROL: u8 = 0x1d;
 const CAPS_LOCK: u8 = 0x3a;
+const ALT: u8 = 0x38;
+const TAB: u8 = 0x0f;
 
 /// The modifiers held and what a prefix said of the next code.
 #[derive(Clone, Copy, Debug, Default)]
@@ -69,6 +85,7 @@ pub struct Keyboard {
     /// Left and right shift, left and right control.
     shift: [bool; 2],
     control: [bool; 2],
+    alt: [bool; 2],
     caps_lock: bool,
     /// Caps lock is down, so a repeat of it does not toggle again.
     caps_held: bool,
@@ -82,6 +99,7 @@ impl Keyboard {
         Keyboard {
             shift: [false; 2],
             control: [false; 2],
+            alt: [false; 2],
             caps_lock: false,
             caps_held: false,
             extended: false,
@@ -100,6 +118,7 @@ impl Keyboard {
             0x00 | 0xff => {
                 self.shift = [false; 2];
                 self.control = [false; 2];
+                self.alt = [false; 2];
                 self.caps_held = false;
                 self.extended = false;
                 self.skip = 0;
@@ -128,6 +147,8 @@ impl Keyboard {
             (false, RIGHT_SHIFT) => self.shift[1] = down,
             (false, CONTROL) => self.control[0] = down,
             (true, CONTROL) => self.control[1] = down,
+            (false, ALT) => self.alt[0] = down,
+            (true, ALT) => self.alt[1] = down,
             (false, CAPS_LOCK) => {
                 if down && !self.caps_held {
                     self.caps_lock = !self.caps_lock;
@@ -161,6 +182,11 @@ impl Keyboard {
                 0x53 => Keys::one(0x7f),
                 _ => Keys::default(),
             };
+        }
+        if key == TAB && (self.alt[0] || self.alt[1]) {
+            let shift = self.shift[0] || self.shift[1];
+            let chord = if shift { Chord::Before } else { Chord::Next };
+            return Keys { chord: Some(chord), ..Keys::default() };
         }
         match key {
             0x01 => return Keys::one(0x1b),
