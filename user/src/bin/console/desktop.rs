@@ -288,7 +288,8 @@ impl Desktop {
 
     /// Where things are, for the pointer.
     pub fn layout<'a>(&self, windows: &'a [u32]) -> pointer::Layout<'a> {
-        pointer::Layout { width: self.width, area: self.area, line: bar::height(self.width), windows }
+        let space = self.face == Face::Space;
+        pointer::Layout { width: self.width, area: self.area, line: bar::height(self.width), windows, space }
     }
 
     /// A press chose the window or the pane: whether another has the keys now.
@@ -336,15 +337,20 @@ impl Desktop {
         if rect.y < above {
             self.line_on(surface);
         }
-        let limit = above + self.copied_height();
+        let (shown, limit) = match self.face {
+            Face::Space => (&self.space, above + self.area),
+            _ => (&self.desk, above + self.copied_height()),
+        };
         let mut pixels = [0u32; pointer::ARROW_SPAN];
         for y in rect.y.max(above)..(rect.y + rect.height).min(limit) {
             let count = pixels.len().min(rect.width).min(self.width.saturating_sub(rect.x));
-            if self.desk.read(rect.x, y - above, &mut pixels[..count]) {
+            if shown.read_shown(rect.x, y - above, &mut pixels[..count]) {
                 surface.write(y * self.format.stride + rect.x, &pixels[..count]);
             }
         }
-        self.frame_focus_on(surface);
+        if self.face == Face::Work {
+            self.frame_focus_on(surface);
+        }
     }
 
     /// The list of windows or the focus changed: the line says so, a window

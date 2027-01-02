@@ -106,6 +106,8 @@ pub struct Layout<'a> {
     pub line: usize,
     /// The windows, in the order of their tiles.
     pub windows: &'a [u32],
+    /// The space is shown, and no window.
+    pub space: bool,
 }
 
 /// What is under a place.
@@ -118,6 +120,8 @@ pub enum Hit {
     Title(u32),
     /// The shell's pane and the strip over it.
     Pane,
+    /// The picture of the space.
+    Space,
 }
 
 impl Layout<'_> {
@@ -139,6 +143,9 @@ impl Layout<'_> {
         let Some(y) = y.checked_sub(self.line) else {
             return Hit::Nothing;
         };
+        if self.space {
+            return Hit::Space;
+        }
         if self.windows.is_empty() {
             return Hit::Nothing;
         }
@@ -186,6 +193,9 @@ pub enum Action {
     Pane { x: usize, y: usize, buttons: u8, pressed: bool },
     /// A title was dragged onto another window: the two change places.
     Swap(u32, u32),
+    /// The left button went down in the space, at this pixel below the line.
+    /// The shell hears of nothing else the mouse does there.
+    Space { x: u16, y: u16 },
 }
 
 /// Where a button that is held went down.
@@ -288,6 +298,12 @@ impl Mouse {
                 Hit::Pane => {
                     act(Action::Focus(Focus::Shell));
                     Grab::Pane
+                }
+                Hit::Space => {
+                    if buttons & LEFT != 0 {
+                        act(Action::Space { x: x as u16, y: y.saturating_sub(layout.line) as u16 });
+                    }
+                    Grab::Nobody
                 }
                 Hit::Nothing => Grab::Nobody,
             };

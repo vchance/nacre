@@ -116,6 +116,12 @@ fn lines(names: List<'_>) -> usize {
 /// run's, so that going from one to the other moves nothing.
 fn need(space: &Space, index: usize, slab: &Slab, title: usize) -> usize {
     let own = if let Listing::There(names) = &slab.listing { lines(names.list()) } else { 1 };
+    // And of what it was, while a pane is lifted, with the line that says so.
+    let own = match space.lifted.as_ref().filter(|lifted| lifted.slab == slab.id).map(|lifted| &lifted.was) {
+        Some(Listing::There(names)) => own.max(lines(names.list()) + 1),
+        Some(_) => own.max(2),
+        None => own,
+    };
     let (panes, most) =
         space.panes(slab.id).fold((0, own), |(n, most), run| (n + 1, most.max(lines(run.list(index)))));
     need_empty(panes) + title + most * font::HEIGHT
@@ -239,6 +245,32 @@ impl Places {
         }
     }
 
+    /// What is at `x`, `y` of the picture, drawn with the person at `at`: a
+    /// pane by its tab or by what is seen of its sheet, the folder by its
+    /// words, which show through them all, or a program's block.
+    pub fn under(&self, space: &Space, at: Option<At>, x: usize, y: usize) -> Option<At> {
+        let inside = |rect: Rect| rect.intersection(Rect::new(x, y, 1, 1)).is_some();
+        for (index, program) in space.programs.iter().flatten().enumerate() {
+            if inside(self.program(index)) {
+                return Some(At::Program(program.number));
+            }
+        }
+        let index = (0..self.shown).find(|&index| inside(self.slab(index)))?;
+        let id = space.slab_at(index)?.id;
+        let stack = self.stack(index, space.panes(id).count());
+        let tabs = Tabs::of(space, id, &stack, space.chosen(id, at), self.dot);
+        let pane = |run: &Run| At::Pane { slab: id, run: run.number };
+        if let Some((_, run)) = tabs.shown(space, id).find(|(n, _)| inside(tabs.tab(*n))) {
+            return Some(pane(run));
+        }
+        if inside(stack.words()) {
+            return Some(At::Slab(id));
+        }
+        // The newest lies on top.
+        let sheet = space.panes(id).enumerate().filter(|(n, _)| inside(stack.sheet(*n))).last();
+        sheet.map(|(_, run)| pane(run)).or(inside(stack.body).then_some(At::Slab(id)))
+    }
+
     /// The block of program `index`.
     pub fn program(&self, index: usize) -> Rect {
         let wide = (self.width.saturating_sub(2 * (MARGIN - 4) * self.dot) / self.programs.max(1)).min(280 * self.dot);
@@ -256,6 +288,8 @@ const SLAB_EDGE: u32 = 0x4c_8088;
 /// much of it is seen over what is under it.
 const GLASS: (u32, u32) = (0x16_3c4c, 0x25_4c66);
 const TINT: u32 = 150;
+/// How bright, of 256 parts, the edge of a pane is that is lifted.
+const LIFTED: u32 = 130;
 /// What falls on the glass's upper edge.
 const SHEEN: u32 = 0xff_ffff;
 const WORDS: u32 = 0xf0_f8f6;
@@ -583,13 +617,20 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     let face = (body.y + body.height).saturating_sub(SIDE * dot);
     pen.rows(body, |canvas, line| canvas.fill(line, if line.y < face { SLAB } else { SLAB_SIDE }));
     pen.outline(body, dot.div_ceil(2), SLAB_EDGE);
-    for n in 0..count {
-        pen.glass(stack.sheet(n), n, count);
-    }
     let chosen = match at {
         Some(At::Pane { slab: id, run }) if id == slab.id => space.panes(id).enumerate().find(|(_, r)| r.number == run),
         _ => None,
     };
+    // A lifted pane and those above it are off the slab: their edges are left,
+    // where they were, and no glass.
+    let was = space.was(slab.id, at);
+    let lying = chosen.as_ref().filter(|_| was.is_some()).map_or(count, |(n, _)| *n);
+    for n in 0..count {
+        match n < lying {
+            true => pen.glass(stack.sheet(n), n, count),
+            false => pen.pearl(stack.sheet(n), dot, LIFTED),
+        }
+    }
     draw_tabs(pen, space, slab.id, &stack, chosen.map(|(n, _)| n));
     match (at, chosen) {
         (_, Some((n, _))) => pen.outline(stack.sheet(n), FRAME * dot, FOCUS),
@@ -605,13 +646,27 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
         pen.write((inner.x, inner.y), inner.width, &title, size);
     }
     let rest = Rect { y: inner.y + under, height: inner.height.saturating_sub(under), ..inner };
-    let words = match (chosen, &slab.listing) {
-        (Some((_, run)), _) => return pen.list(rest, run.list(index), false),
-        (None, Listing::Waiting) => "reading",
-        (None, Listing::Silent) => "no answer",
-        (None, Listing::Refused) => "cannot be read",
-        (None, Listing::There(names)) if names.is_empty() => "empty",
-        (None, Listing::There(names)) => return pen.list(rest, names.list(), true),
+    let (rest, listing) = match (chosen, was) {
+        (Some((_, run)), Some(was)) => {
+            let mut line = Line::new();
+            let _ = write!(line, "before run {}:", run.number);
+            if rest.height >= pen.high() {
+                pen.write((rest.x, rest.y), rest.width, &line, 1);
+            }
+            let high = pen.high();
+            (Rect { y: rest.y + high, height: rest.height.saturating_sub(high), ..rest }, was)
+        }
+        (Some((_, run)), None) => return pen.list(rest, run.list(index), false),
+        (None, _) => (rest, &slab.listing),
+    };
+    let words = match listing {
+        Listing::Waiting => "reading",
+        Listing::Silent => "no answer",
+        Listing::Refused => "cannot be read",
+        Listing::NotKept => "no longer kept",
+        Listing::WasNot => "was not there",
+        Listing::There(names) if names.is_empty() => "empty",
+        Listing::There(names) => return pen.list(rest, names.list(), true),
     };
     if rest.height >= pen.high() {
         let mut line = Line::new();
@@ -620,17 +675,42 @@ fn draw_slab(pen: &mut Pen<'_, '_>, space: &Space, slab: &Slab, places: &Places,
     }
 }
 
-/// The tabs with the runs' numbers, the newest at the right; where not all
-/// fit, those up to the newest, or from the one the person is at.
+/// The tabs of a slab with the runs' numbers, the newest at the right; where
+/// not all fit, those up to the newest, or from the one the person is at.
+struct Tabs {
+    row: Rect,
+    wide: usize,
+    fit: usize,
+    first: usize,
+    dot: usize,
+}
+
+impl Tabs {
+    fn of(space: &Space, slab: u64, stack: &Stack, chosen: Option<usize>, dot: usize) -> Tabs {
+        let (count, most) = space.panes(slab).fold((0usize, 0), |(n, most), run| (n + 1, run.number.max(most)));
+        let digits = most.checked_ilog10().unwrap_or(0) as usize + 1;
+        let wide = ((digits + 1) * font::WIDTH + 4) * dot;
+        let fit = stack.tabs.width / wide;
+        let first = count.saturating_sub(fit).min(chosen.unwrap_or(count));
+        Tabs { row: stack.tabs, wide, fit, first, dot }
+    }
+
+    /// The runs that have one, by the places of their panes.
+    fn shown<'a>(&self, space: &'a Space, slab: u64) -> impl Iterator<Item = (usize, &'a Run)> {
+        space.panes(slab).enumerate().skip(self.first).take(self.fit)
+    }
+
+    /// That of pane `n`, which has one.
+    fn tab(&self, n: usize) -> Rect {
+        Rect::new(self.row.x + (n - self.first) * self.wide, self.row.y, self.wide - 3 * self.dot, TAB * self.dot)
+    }
+}
+
 fn draw_tabs(pen: &mut Pen<'_, '_>, space: &Space, slab: u64, stack: &Stack, chosen: Option<usize>) {
     let dot = pen.dot;
-    let (count, most) = space.panes(slab).fold((0usize, 0), |(n, most), run| (n + 1, run.number.max(most)));
-    let digits = most.checked_ilog10().unwrap_or(0) as usize + 1;
-    let wide = ((digits + 1) * font::WIDTH + 4) * dot;
-    let fit = stack.tabs.width / wide;
-    let first = count.saturating_sub(fit).min(chosen.unwrap_or(count));
-    for (n, run) in space.panes(slab).enumerate().skip(first).take(fit) {
-        let tab = Rect::new(stack.tabs.x + (n - first) * wide, stack.tabs.y, wide - 3 * dot, TAB * dot);
+    let tabs = Tabs::of(space, slab, stack, chosen, dot);
+    for (n, run) in tabs.shown(space, slab) {
+        let tab = tabs.tab(n);
         pen.canvas.fill(Rect { y: tab.y + dot, height: tab.height - dot, ..tab }, GLASS.1);
         let top = Rect { height: dot, ..tab };
         pen.canvas.glaze(top, pearl((tab.x + 2 * tab.y) / dot), 250);
