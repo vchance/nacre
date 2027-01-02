@@ -729,7 +729,7 @@ mod tests {
     /// A part with 4,800 blocks to move, and another whose free space is mostly
     /// single blocks, 6,000 of them: the free table has many leaves.
     fn scattered() -> Vec<Vec<u8>> {
-        let mut fs = Fs::format(MemDevice::new(5400), FormatOptions { retention: Retention::NONE, ..FormatOptions::default() }).unwrap();
+        let mut fs = Fs::format(MemDevice::new(6800),FormatOptions { retention: Retention::NONE, ..FormatOptions::default() }).unwrap();
         let root = fs.root();
         let chunks = |fs: &mut Fs<MemDevice>, name: &str, chunks: &mut dyn Iterator<Item = u64>, byte: u8| {
             let mut left = true;
@@ -739,8 +739,8 @@ mod tests {
                     Ok(file) => file,
                     Err(_) => fs.create_file_flagged(&mut txn, &root, name, 12, FileFlags::NO_HISTORY).unwrap(),
                 };
-                let some: Vec<u64> = chunks.take(400).collect();
-                left = some.len() == 400;
+                let some: Vec<u64> = chunks.take(100).collect();
+                left = some.len() == 100;
                 for n in some {
                     fs.write(&mut txn, &file, n * PIECE, &[byte; BLOCK]).unwrap();
                 }
