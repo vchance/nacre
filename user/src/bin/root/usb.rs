@@ -393,6 +393,8 @@ struct List<'a> {
     lost: u64,
     /// There is a console: a keyboard that types nothing is said.
     typing: bool,
+    /// The kernel carries `usbmouse`.
+    mice: bool,
     /// The kernel carries `usbdisk`.
     disks: bool,
     /// A stick on any port is served, one at a time, but for this one, the
@@ -505,7 +507,13 @@ impl List<'_> {
                         _ => {}
                     }
                 }
-                if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
+                if record.verdict == verdict::PORT_NOT_NAMED && self.typing && self.mice {
+                    // Short, and said last: the strip under the screen is all a person has to read it from.
+                    println!(
+                        "root: usb: port {0} is not named: a mouse there needs usb-mouse={0}, a keyboard usb-keyboard={0}",
+                        record.path()
+                    );
+                } else if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
                     println!(
                         "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
                          (usb-keyboard={0} in the boot options names a keyboard's port)",
