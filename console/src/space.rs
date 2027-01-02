@@ -14,6 +14,8 @@
 
 use core::fmt::Write;
 
+use crate::pointer::ARROW_SPAN;
+
 mod look;
 
 pub use look::{FAINTEST, Places, Stack, draw};
@@ -42,6 +44,35 @@ const DOTS: usize = 2;
 pub const fn enlarged(width: usize) -> usize {
     let scale = font::scale(width);
     if scale.is_multiple_of(DOTS) { scale / DOTS } else { 1 }
+}
+
+/// The pixels from `x` of line `y` on of a picture of `size` (width, height)
+/// enlarged `by` times, as they lie on the screen, at most [`ARROW_SPAN`] of
+/// them: black where it does not reach. `read` gives the picture's own pixels
+/// from a place in it on, all of one line, or false, which is answered then.
+pub fn read_enlarged(
+    by: usize,
+    size: (usize, usize),
+    (x, y): (usize, usize),
+    pixels: &mut [u32],
+    read: impl FnOnce(usize, usize, &mut [u32]) -> bool,
+) -> bool {
+    pixels.fill(0);
+    let by = by.max(1);
+    let (from, line) = (x / by, y / by);
+    if line >= size.1 || from >= size.0 {
+        return true;
+    }
+    let mut own = [0; ARROW_SPAN];
+    let count = (x % by + pixels.len()).div_ceil(by).min(size.0 - from).min(own.len());
+    let own = &mut own[..count];
+    if !read(from, line, own) {
+        return false;
+    }
+    for (n, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = own.get((x + n) / by - from).copied().unwrap_or(0);
+    }
+    true
 }
 
 /// The size of the text in that picture, in pixels a dot: so that on the

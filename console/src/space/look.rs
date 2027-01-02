@@ -246,8 +246,9 @@ impl Places {
     }
 
     /// What is at `x`, `y` of the picture, drawn with the person at `at`: a
-    /// pane by its tab or by what is seen of its sheet, the folder by its
-    /// words, which show through them all, or a program's block.
+    /// pane by its tab or by its sheet where no newer one lies on it, also one
+    /// that is lifted, as far as its edge goes round; the folder by its words,
+    /// which show through them all; or a program's block.
     pub fn under(&self, space: &Space, at: Option<At>, x: usize, y: usize) -> Option<At> {
         let inside = |rect: Rect| rect.intersection(Rect::new(x, y, 1, 1)).is_some();
         for (index, program) in space.programs.iter().flatten().enumerate() {
