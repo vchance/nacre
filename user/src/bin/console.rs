@@ -1242,6 +1242,8 @@ impl State {
                 }
                 _ => false,
             },
+            // The copier looks, as for everything that is done.
+            (Some(WindowRequest::Drawn), Some(desktop)) => desktop.face() == Face::Space,
             (Some(WindowRequest::Bare), Some(desktop)) => {
                 if desktop.no_space() {
                     self.text_again();

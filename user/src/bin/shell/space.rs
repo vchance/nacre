@@ -325,7 +325,7 @@ fn look(before: impl Fn(Folders)) -> Folders {
 
     let deadline = clock().saturating_add(PATIENCE);
     let mut buffer = alloc::vec![0; nacre_files::proto::BUFFER];
-    let mut session = match Session::open_by(FILES, deadline) {
+    let mut session = match Session::open_apart(FILES, deadline) {
         Ok(session) => Some(session),
         Err(error) => {
             held.iter().chain(&handed).for_each(|path| once(&mut folders.paths, path));
@@ -678,13 +678,16 @@ extern "C" fn drawer(packed: usize) -> ! {
             match hand_ring(note) {
                 Ok(page) => ring = Some((page, Receiver::default())),
                 // The space is not on the screen.
-                Err(Error::Refused) => {}
-                Err(_) => bare(),
+                Err(Error::Refused) => shown = false,
+                Err(_) => {
+                    bare();
+                    shown = false;
+                }
             }
         }
         // All that is there is taken before anything is done for it: only the
         // last face counts.
-        let (mut came, mut arrows) = (false, Vec::new());
+        let (mut came, mut lost, mut arrows) = (false, false, Vec::new());
         if let Some((_, keys)) = &mut ring {
             // SAFETY: the page is mapped there for as long as there is a ring.
             let page: Mapped<Plain> = unsafe { Mapped::new(RING_AT.here()) };
@@ -695,15 +698,20 @@ extern "C" fn drawer(packed: usize) -> ! {
                         shown = now;
                     }
                     // What was lost may have been the face: a new ring begins
-                    // with it.
+                    // with it. The picture stays meanwhile.
                     Event::Lost => {
-                        shown = false;
+                        lost = true;
                         break;
                     }
                     Event::Key { len, bytes } => arrows.extend(arrow(&bytes[..usize::from(len).min(bytes.len())])),
                     _ => {}
                 }
             }
+        }
+        if lost && let Some((page, _)) = ring.take() {
+            drop_ring(page);
+            again = true;
+            continue;
         }
         SEEN.store(u32::from(shown), SeqCst);
         if !shown {
@@ -734,7 +742,7 @@ extern "C" fn drawer(packed: usize) -> ! {
             SEEN.store(0, SeqCst);
             continue;
         };
-        SPACE.with_first_bit(note, |space| {
+        let drawn = SPACE.with_first_bit(note, |space| {
             let other = FRESH.swap(0, SeqCst) != 0 || fresh;
             if other {
                 SHARED.with_first_bit(note, |shared| build(space, shared, &mut numbers));
@@ -745,9 +753,11 @@ extern "C" fn drawer(packed: usize) -> ! {
             for arrow in &arrows {
                 at = space.moved(at, *arrow, &places);
             }
-            if other || at != was {
+            let draw = other || at != was;
+            if draw {
                 picture.draw(space, at, layout, *dot);
             }
+            draw
         });
         let now = clock();
         if now >= beat {
@@ -758,8 +768,34 @@ extern "C" fn drawer(packed: usize) -> ! {
         // is heard of.
         if came {
             picture.hand();
+        } else if drawn {
+            // Without it the console would find the frame at its next look,
+            // a quarter of a second later.
+            let _ = ask(CONSOLE, Request::Drawn, [None, None], clock().saturating_add(CONSOLE_PATIENCE));
         }
     }
+}
+
+/// For `stats`: the bytes of the drawing and of the reading thread's stack
+/// that were never used.
+pub fn stacks_free() -> Option<[usize; 2]> {
+    if NOTE.load(SeqCst) == 0 {
+        return None;
+    }
+    // From `from` on, the bytes before the first word that is not 0, as all of
+    // them were at the start.
+    let untouched = |from: usize, to: usize| {
+        let used = |at: &usize| {
+            // SAFETY: a word of the stacks, which stay mapped. Their threads
+            // may be writing it: it is read once, and only compared with 0.
+            unsafe { (*at as *const u64).read_volatile() != 0 }
+        };
+        let (from, to) = (STACKS.here() + from * 4096, STACKS.here() + to * 4096);
+        (from..to).step_by(8).find(used).unwrap_or(to) - from
+    };
+    // What lies under the reading thread's is looked at with it.
+    let reader = untouched(DRAW_PAGES, STACK_PAGES).saturating_sub(APART * 4096);
+    Some([untouched(0, DRAW_PAGES), reader])
 }
 
 /// Starts both threads, with a desktop on the screen.
@@ -772,7 +808,8 @@ pub fn start() -> Result<(), Error> {
     TELLS.store(derive(note, rights::SIGNAL, NEWS | LOOK)?, SeqCst);
     map(allocate(STACK_PAGES)?, STACKS.at(STACK_PAGES * 4096))?;
     // That there is a space: the console keeps the signal. Before the threads,
-    // which have the ring's place from then on.
+    // which have the ring's place from then on. If one of them then does not
+    // start, the line offers a space that the console leaves after 2 s.
     drop_ring(hand_ring(note)?);
     NOTE.store(note, SeqCst);
     for (top, entry, argument) in [

@@ -7546,8 +7546,9 @@ def ppm_pixels(picture):
 
 
 def run_desk(machine, name, log, timeout):
-    """Two boots: in the first the screen program is made to hang while its
-    picture is shown, in the second to end."""
+    """Three boots: in the first the screen program is made to hang while its
+    picture is shown, in the second to end, in the third to end while the text
+    is shown."""
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
@@ -7557,7 +7558,7 @@ def run_desk(machine, name, log, timeout):
     big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
     host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
     texts, problems, seen_size = [], [], {"name": name}
-    for boot, ending in enumerate(("f11", "f12"), 1):
+    for boot, ending in enumerate(("f11", "f12", "f12"), 1):
         deadline = time.monotonic() + timeout / 2
         with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
             path = os.path.join(sockets, "monitor")
@@ -8639,6 +8640,20 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         monitor.key(ending)
         gone()
         return
+    if boot == 3:
+        # It ends while the text is shown, where nothing looks at its beat. The key finds that out, and leads to the space at once.
+        silent = "the screen program does not answer"
+        monitor.key("ctrl-backslash")
+        text_face()
+        monitor.key(ending)
+        time.sleep(2)
+        text_face()
+        monitor.key("ctrl-bracket_right")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        monitor.key("ctrl-bracket_right")
+        text_face(f"text   keys: Nacre   {silent}")
+        command("list", "running:")
+        return
 
     # A frame of one small rectangle is copied.
     monitor.key("f10")
@@ -8698,6 +8713,13 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
         raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
     # The service is back: the change was made.
     time.sleep(max(0, 45 - (time.monotonic() - stalled)))
+    # The space asks it again although no command was typed since the one that gave up.
+    monitor.key("ctrl-bracket_right")
+    window("+mark")
+    monitor.key("ctrl-bracket_right")
+    screen.space(["slab|", "name|big", "program|1|panes"], "", "|windows")
+    monitor.key("ctrl-backslash")
+    text_face()
     command("remove big", "is kept")
 
     # The program hangs while its picture is shown.

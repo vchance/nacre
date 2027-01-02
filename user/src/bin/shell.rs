@@ -3752,6 +3752,9 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             if let Some((us, blended)) = space::drawn() {
                 writeln!(self, "console: the space drawn in {us} us, {blended} pixels blended; copied whole in {space} us")?;
             }
+            if let Some([draws, reads]) = space::stacks_free() {
+                writeln!(self, "console: the space's stacks: {draws} bytes of the drawing one never used, {reads} of the reading one")?;
+            }
             if picture != 0 {
                 writeln!(self, "console: screen program's picture copied whole in {picture} us")?;
             }
