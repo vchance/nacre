@@ -845,7 +845,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 ..capability
             };
             if !self.tables[d].is_deleting(slot) {
-                self.g.uncount_capability(&capability);
+                self.g.uncount_capability(d, &capability);
             }
             self.g.leave_holders(place, id);
             self.tables[d].replace(slot, dead);

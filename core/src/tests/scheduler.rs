@@ -1713,18 +1713,22 @@ fn fuzz(steps: &[(u8, u8, u8, u8, u8)]) {
     let other = rig.endpoint();
     let signals = rig.notification();
     let memory = rig.memory(3);
-    let (reply_a, reply_b) = (rig.reply(), rig.reply());
-    let caps = [
-        (channel, rights::SEND | rights::RECEIVE | rights::GRANT),
-        (other, rights::ALL),
-        (signals, rights::ALL),
-        (memory, rights::READ | rights::WRITE),
-        (memory, rights::READ),
-        (channel, rights::SEND),
-        (reply_a, 0),
-        (reply_b, 0),
-    ];
-    let processes: Vec<usize> = (0..4).map(|_| rig.spawn(&caps, root)).collect();
+    // Reply objects of its own for each: no two can have one.
+    let mut process = || {
+        let (reply_a, reply_b) = (rig.reply(), rig.reply());
+        let caps = [
+            (channel, rights::SEND | rights::RECEIVE | rights::GRANT),
+            (other, rights::ALL),
+            (signals, rights::ALL),
+            (memory, rights::READ | rights::WRITE),
+            (memory, rights::READ),
+            (channel, rights::SEND),
+            (reply_a, 0),
+            (reply_b, 0),
+        ];
+        rig.spawn(&caps, root)
+    };
+    let processes: Vec<usize> = (0..4).map(|_| process()).collect();
     for &(who, number, a, b, c) in steps {
         let ready: Vec<usize> = processes
             .iter()

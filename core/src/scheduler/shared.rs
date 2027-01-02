@@ -14,7 +14,7 @@
 //! | the new object's place in a chunk | the budget's lock; the place's bit is set after it is written | readers find only places whose bit is set, and an id reaches only the holder of a counted capability |
 //! | a new chunk, a frame of the pool | claimed from the lock-free allocator; tagged after it is written | nobody has its number until it is tagged |
 //! | the derivation tree: one new root node | an atomic bitmap claims the node; the location is the caller's table's | every other node and link is changed only exclusively (`&mut Tree`) |
-//! | a new endpoint, notification or reply's slot, and its count of receivers | an atomic bitmap claims the slot; the slot is nobody's until the capability is in the table | the IPC path, which reaches a slot through a capability; exclusive `DELETE`s, which are kept out |
+//! | a new endpoint, notification or reply's slot, its count of receivers, and who receives there or holds it (`answerers`) | an atomic bitmap claims the slot; the slot is nobody's until the capability is in the table | the IPC path, which reaches a slot through a capability; exclusive `DELETE`s, which are kept out |
 //! | the thread's `making` | its own lock | the thread's core, and exclusive cancellations |
 //! | the thread's `work` and the `working` bit | the thread's lock; an atomic | read by the core of the thread |
 //! | a domain's address space, regions, charge and its attachments' bindings (`REGION_MAP`, `REGION_UNMAP`, a region fault) | the domain's memory lock (`memory`) | other shared holders; exclusive ones take it too |
@@ -169,7 +169,7 @@ impl<H: Host> Scheduler<H> {
         capability: Capability,
     ) -> Result<(), u64> {
         table.insert_at(slot, capability).map_err(status_of)?;
-        g.count_capability(&capability);
+        g.count_capability(d, &capability);
         g.tree.insert_root(slot_place(d, slot));
         // The object is new, and this is the first capability to it: no other
         // core can reach its list of holders.
@@ -237,7 +237,8 @@ impl<H: Host> Scheduler<H> {
 
     /// Takes the slot of an endpoint, notification or reply object that is
     /// gone, or never was, back.
-    pub(super) fn free_ipc_slot(&self, kind: Kind, slot: Slot) {
+    pub(super) fn free_ipc_slot(&self, g: &Global<H>, kind: Kind, slot: Slot) {
+        g.answerers.check_unused(kind, slot);
         match kind {
             Kind::Endpoint => {
                 let mut endpoint = self.endpoint(slot);
@@ -340,7 +341,7 @@ impl<H: Host> Scheduler<H> {
             Ok(object) => object,
             Err(ChargeError::NoMemory) => {
                 if matches!(ipc.0, Kind::Endpoint | Kind::Notification | Kind::Reply) {
-                    self.free_ipc_slot(ipc.0, ipc.1);
+                    self.free_ipc_slot(g, ipc.0, ipc.1);
                 }
                 return Err(status::NO_MEMORY);
             }
