@@ -7881,7 +7881,7 @@ def desk_laptop_machine(suffix, width, height):
     at = next(i for i, a in enumerate(command) if a.startswith("virtio-blk-pci"))
     del command[at - 3:at + 1]
     command[command.index("-smp") + 1] = "4"
-    # With 512 MiB free or more the shell has 64 MiB, as on the laptop.
+    # Enough that the shell's programs have room: it has about half of what is free.
     command[command.index("-m") + 1] = "1G"
     command += ["-vga", "none", "-device", f"VGA,edid=on,xres={width},yres={height},vgamem_mb=64",
                 # Without this OVMF puts the drive's 64-bit BAR above 4 GiB (`nvme_machine`).

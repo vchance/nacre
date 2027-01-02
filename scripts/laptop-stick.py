@@ -680,7 +680,7 @@ def check_pearl_image(image, matrix):
 
 
 # A line of the screen program `desk` (user/src/bin/desk.rs), which only a desktop kernel embeds.
-DESK_MARK = b"no memory for the picture"
+DESK_MARK = b"the console refused the picture"
 
 
 def check_desk_image(image, matrix, revision):

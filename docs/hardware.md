@@ -237,27 +237,36 @@ copy of the laptop's drive layout, at 1280x800, 1920x1080 and 2560x1600), never 
 
 **What does not work:** no USB keyboard (the built-in PS/2 one only), no mouse or touchpad, no network, no USB sticks once it has started, and no
 change to any file. A program starts from the drive only if its file was put there earlier, by a stick that writes the drive: `files` lists what is
-there. WebAssembly programs do not start.
+there. A `.wasm` does not start; a compiled `.cwasm` only if `/bin/wasm-run` is on the drive too. "It writes nothing" is meant of a PC: the image
+also holds the virtio disk driver, for a virtual machine's disk. Switching off by the power button may add one to the drive's count of unsafe
+shutdowns.
 
 **The stick.** The workflow `pearl-stick.yml`, run by hand, makes the file (artifact `desk-stick-kernel`), or
-`scripts/laptop-stick.py --full-desk REVISION` does. Copy `BOOTX64.EFI` to `EFI/BOOT/BOOTX64.EFI` on a FAT32 stick. Secure Boot off, as above.
+`scripts/laptop-stick.py --full-desk REVISION` does. Copy `BOOTX64.EFI` to `EFI/BOOT/BOOTX64.EFI` on a FAT32 stick. A file of that name already
+there is replaced: keep it under another name, or use another stick. There must be no `EFI/BOOT/NACRE.CFG` on the stick (one left with `nvme=off`
+would hide the drive).
+
+**Before you start:** save the BitLocker recovery key, then turn **Secure Boot off**. Turn it back on afterwards.
 
 **What to type**, and what to look for:
 
 1. Start from the stick. White text, `nacre shell; type help`, `built from revision ...`, a line saying the files are on the NVMe drive, read-only,
-   and a `>` prompt. The line at the top says `text`.
-2. `stats`. Note the lines beginning `console:`.
+   and a `>` prompt. The line at the top says `text`. If it says `files: none` instead, the drive's Nacre pool was not found or not opened: note it
+   and go on, steps 2 to 7 need no drive.
+2. `stats`. Photograph or note the lines beginning `console:`.
 3. `run --term panes talk`, then the same again. Each says `started`.
 4. **Ctrl-]**. Two windows side by side with coloured words and numbered lines, and the shell's text below them. Is anything cut off, too small, or slow
    to appear?
 5. Type `hi` and Enter: the window with the bright frame answers `heard [hi]`.
 6. **Alt-C**, then **Alt-Tab** twice (the other window gets the bright frame), then **Alt-V** and Enter: `heard [heard [hi]]` there.
-7. **Ctrl-\\**: back to the text. `stats` again, and note the `console:` lines.
-8. `files`. If a program of yours is listed, `run --term /NAME` opens it in a window (Ctrl-] to see it).
-9. `end 1`, `end 2`, then `off`. At `safe to power off`, hold the power button.
+7. **Ctrl-\\**: back to the text. `stats` again, and photograph or note the `console:` lines.
+8. `files`, which lists the top folder, and `files /bin`. If a program of yours is listed, `run --term /NAME` (or `run --term /bin/NAME`) opens it
+   in a window (Ctrl-] to see it).
+9. `end 1`, `end 2` (and `end 3` if step 8 started one), then `off`. At `safe to power off`, hold the power button.
 
-**Send back:** the `console:` lines of the second `stats` (the screen's size, the times and the MiB/s, and the time to copy the picture), whether
-every key above did what is said, and anything that looked wrong. If it does not start or freezes, the last lines on the screen.
+**Send back** (nothing is saved on the laptop, so photographs are easiest): the `console:` lines of both `stats` (the screen's size, the times and
+the MiB/s; only the second has the time to copy the picture), whether every key above did what is said, and anything that looked wrong. If it does
+not start or freezes, the last lines on the screen.
 
 ## What to report
 
