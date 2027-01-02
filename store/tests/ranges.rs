@@ -88,7 +88,7 @@ fn image(parts: &[(u64, u64, u64)]) -> Vec<u8> {
 }
 
 fn part(type_guid: [u8; 16], start: u64, write: bool) -> Partition {
-    Partition { range: Range { start, blocks: 8, write }, type_guid, name: String::new() }
+    Partition { number: 1, range: Range { start, blocks: 8, write }, type_guid, name: String::new() }
 }
 
 #[test]

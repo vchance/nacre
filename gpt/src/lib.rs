@@ -58,6 +58,9 @@ pub type Reader<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), Error> + 'a;
 /// One used partition. `end` is inclusive, in logical blocks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
+    /// The number of its entry in the table, from one, which is the
+    /// partition's number in other systems too. Not its place on the disk.
+    pub number: u32,
     /// The type, in on-disk GUID order.
     pub type_guid: [u8; 16],
     /// The partition's own GUID, in on-disk order.
@@ -162,11 +165,12 @@ pub fn partitions_capped(
     let mut at = 0;
     while at + primary.entry_bytes <= primary_array.len() {
         let entry = &primary_array[at..at + primary.entry_bytes];
+        let number = (at / primary.entry_bytes) as u32 + 1;
         at += primary.entry_bytes;
         if entry[..16].iter().all(|&b| b == 0) {
             continue;
         }
-        found.push(partition(entry, primary.first, primary.last)?);
+        found.push(partition(entry, number, primary.first, primary.last)?);
     }
     found.sort_by_key(|part| part.start);
     for pair in found.windows(2) {
@@ -273,7 +277,7 @@ fn array(read: &mut Reader<'_>, block: usize, blocks: u64, header: &Header) -> R
     Ok(array)
 }
 
-fn partition(entry: &[u8], first: u64, last: u64) -> Result<Partition, Error> {
+fn partition(entry: &[u8], number: u32, first: u64, last: u64) -> Result<Partition, Error> {
     let mut type_guid = [0u8; 16];
     let mut unique_guid = [0u8; 16];
     type_guid.copy_from_slice(&entry[..16]);
@@ -285,6 +289,7 @@ fn partition(entry: &[u8], first: u64, last: u64) -> Result<Partition, Error> {
         return Err(Error::Range);
     }
     Ok(Partition {
+        number,
         type_guid,
         unique_guid,
         start,

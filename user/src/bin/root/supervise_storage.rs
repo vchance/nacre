@@ -507,7 +507,7 @@ fn ended(domain: u64) -> bool {
 }
 
 /// What the driver says of itself: the four words of `INFO`.
-fn driver_info(driver_ep: u64) -> Option<[u64; 4]> {
+pub fn driver_info(driver_ep: u64) -> Option<[u64; 4]> {
     let answer = call(driver_ep, &Message::new(op::INFO, [0; 4]), 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)).ok()?;
     (answer.label == answer::OK).then_some(answer.words)
 }
@@ -571,6 +571,9 @@ struct State<'a> {
     events: u64,
     /// Of each partition of the volume; as many are used as there are ranges.
     extents: [Extent; PARTS_MOST],
+    /// The partitions of the drive that are in no volume, which `join` may
+    /// take (`docs/design-strands.md` 7.1).
+    free: nacre_store::free::Record,
     /// The ranges given to the current files instance.
     ranges: Ranges,
     latch: Latch,
@@ -633,6 +636,7 @@ pub fn run(
     function: Option<u64>,
     first: Driver,
     ranges: Ranges,
+    free: nacre_store::free::Record,
     terminal: &Cell<Option<Terminal>>,
 ) -> (Result<(), &'static str>, Outcome) {
     let events = match create_notification(BUDGET) {
@@ -648,6 +652,7 @@ pub fn run(
         function,
         events,
         extents: [Extent { start: 0, blocks: 0, write: false }; PARTS_MOST],
+        free,
         ranges,
         latch: Latch::new(),
         flushes: None,
@@ -1244,7 +1249,11 @@ fn driver_died(
                 println!("root: driver restarted (instance {instance})");
                 let before = st.latch.is_set();
                 // No answer counts as a refusal: read-only for the rest of the boot.
-                st.observe(driver_info(st.driver_ep));
+                let said = driver_info(st.driver_ep);
+                st.observe(said);
+                if !st.free.all().is_empty() && !st.free.driver_restarted(said.map(|words| words[1])) {
+                    println!("root: the new driver does not say the same size of the drive: no partition can be joined until the next start");
+                }
                 if st.latch.is_set() && !before {
                     println!("root: the driver takes no writes, or did not say: read-only for the rest of the boot");
                 }

@@ -43,8 +43,8 @@ fn a_512_byte_disk_is_read_back_as_it_was_written() {
     assert_eq!(
         found,
         vec![
-            Partition { type_guid: ESP, unique_guid: [1; 16], start: 34, end: 9_999, attributes: 0, name: "NACRE".into() },
-            Partition { type_guid: POOL, unique_guid: [2; 16], start: 10_000, end: last, attributes: 0, name: "PEARL".into() },
+            Partition { number: 1, type_guid: ESP, unique_guid: [1; 16], start: 34, end: 9_999, attributes: 0, name: "NACRE".into() },
+            Partition { number: 2, type_guid: POOL, unique_guid: [2; 16], start: 10_000, end: last, attributes: 0, name: "PEARL".into() },
         ]
     );
 }
