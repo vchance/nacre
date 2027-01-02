@@ -54,6 +54,7 @@ PARTS = {
 # and `rest`, every pull request has.
 HOST = {
     "fs": ["fs"],
+    "fs-cuts": ["fs"],
     "files": ["files"],
     "usb": ["xhci", "usb", "usbstor", "usbnic"],
 }
@@ -148,7 +149,7 @@ def self_test():
     assert on("core/src/elf.rs") == set()
     assert on("kernel/src/arch/x86_64/options.rs") == on("report/src/nvme.rs") == set()
     assert host("docs/a.md", "kernel/src/main.rs", "console/src/shell.rs", "core/src/elf.rs") == set()
-    assert host("fs/src/fs.rs") == {"fs", "files"}
+    assert host("fs/src/fs.rs") == {"fs", "fs-cuts", "files"}
     assert host("files/src/service.rs") == host("user/src/bin/root.rs") == host("rt/src/blocks.rs") == {"files"}
     assert host("usb/src/lib.rs") == host("xhci/src/tests.rs") == {"usb"}
     assert host("Cargo.lock") == host(".cargo/config.toml") == host("scripts/ci-parts.py") == set(HOST)

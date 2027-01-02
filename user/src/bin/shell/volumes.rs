@@ -27,8 +27,6 @@ pub struct Sources {
     /// `off` was typed: nothing more is asked of the files.
     pub off: bool,
     pub stick: Option<u64>,
-    /// The capability to ask which sticks are there (`nacre_stick::list`); `None` where there is no USB supervisor.
-    pub list: Option<u64>,
     /// What the shell was started with.
     pub argument: u64,
 }
@@ -910,7 +908,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
     }
     // The sticks that are there and are not the served one: said, with what is known of each without reading any more. Where the supervisor does not
     // answer, nothing more is known and nothing more is said.
-    if let Some(list) = sources.list {
+    if let Some(list) = sources.stick {
         stopped(interrupt)?;
         let (found, whole, cut) = user::stick::which(list);
         waiting(out, &found, in_use.as_ref())?;

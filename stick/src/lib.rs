@@ -9,6 +9,13 @@
 //!
 //! # The messages
 //!
+//! **There are two kinds of endpoint** (`docs/plan-more-programs.md` 5.2). The
+//! stick endpoint is one for the whole boot and the USB supervisor alone
+//! receives on it: the shell asks it which sticks are there ([`list`]), asks it
+//! for the way to one ([`op::TAKE`]) and for an eject ([`op::EJECT`]). Each
+//! stick's reader has an endpoint of its own, which ends with it: every other
+//! call below is on it, through the capability `TAKE` gave.
+//!
 //! One `CALL` each, on an endpoint that the shell holds with badge 0, and on
 //! which a program holds what the shell made for it (below). The answer's
 //! label is a [`Status`]; on any but [`Status::Ok`] its words are 0,
@@ -31,6 +38,8 @@
 //! | [`op::PUT`] | number, offset, bytes, which file, from 0 | the bytes | where to go on | |
 //! | [`op::COMMIT`] | number, bytes of the file, which file | | the same bytes | |
 //! | [`op::QUIT`] | | | | |
+//! | [`op::EJECT`] | 1 to ask again | | 1 if changes were lost | |
+//! | [`op::TAKE`] | the stick's number, 0 | | | a capability comes with `Ok` and `Pearl` |
 //!
 //! # Saving files (`docs/design-stick-write.md`)
 //!
@@ -82,9 +91,11 @@
 //!
 //! The buffer is [`BUFFER`] bytes of the **caller's** memory. A session number
 //! is one `usbread`'s: the next one refuses it ([`Status::NoSession`]). A
-//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`.
-//! While no `usbread` runs, whoever stands for it answers **every** call
-//! [`Status::NoStick`].
+//! client of another [`VERSION`] is answered [`Status::Invalid`] at `OPEN`
+//! (`ATTACH` takes those from [`ATTACH_OLDEST`] on). A reader's endpoint ends
+//! with it: a call on it then brings no answer, and the shell asks the
+//! supervisor for the way to the stick again (`TAKE`), which answers why there
+//! is none.
 //!
 //! # Paths
 //!
@@ -123,7 +134,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The version `OPEN` names.
-pub const VERSION: u64 = 4;
+pub const VERSION: u64 = 5;
+
+/// The oldest version `ATTACH` takes. A program carries the client it was built with, and its calls (`ATTACH`, `LIST`, `FILE`, `READ`,
+/// `CLOSE`) have not changed since this one: what version 5 changed is the shell's.
+pub const ATTACH_OLDEST: u64 = 4;
 /// The most grants there are at once.
 pub const GRANTS: usize = 4;
 /// The most folders of one grant.
@@ -289,6 +304,9 @@ pub mod op {
     /// The shell asks for the Pearl stick to be made safe to remove, and asks again until it is answered otherwise than `Working`
     /// (`docs/design-pearl-sticks.md` 7.1, (b) 2). No buffer.
     pub const EJECT: u32 = 14;
+    /// The shell asks the USB supervisor for the way to the stick of this number (from 0; there is one for now). The answer brings the
+    /// capability to call its reader (`Ok`), or the grant on a Pearl volume's file service (`Pearl`), or says why there is neither. No buffer.
+    pub const TAKE: u32 = 15;
 }
 
 /// Bits of `OPEN`'s second word.

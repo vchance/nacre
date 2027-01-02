@@ -569,6 +569,14 @@ pub struct Memory<H: Host> {
     pub(crate) regions: crate::pager::Regions<H>,
 }
 
+#[cfg(any(test, feature = "fake"))]
+impl<H: Host> Memory<H> {
+    /// The frames `charged` counts for its regions. For the fuzzer's books.
+    pub fn region_frames(&self) -> usize {
+        self.regions.frames()
+    }
+}
+
 /// How a step of freeing a domain left it (`Locked::free_domain_step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Freed {
@@ -4042,6 +4050,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let mut thread = s.thread(t);
             if thread.alive && thread.domain == d {
                 thread.dying = true;
+                self.g.tree.stop_closing(t);
             }
         }
         // A thread that waits leaves what it waits in, and lets go of the
@@ -4215,6 +4224,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 thread.dying = true;
                 thread.running
             };
+            self.g.tree.stop_closing(t);
             if running {
                 held = true;
             } else {
@@ -4368,6 +4378,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // A mapping it was making stays as far as it got; memory it was
         // freeing stays being freed, for whoever comes next (`mapping`).
         self.forget_mapping(work);
+        self.g.tree.stop_closing(t);
         s.working.fetch_and(!(1 << t), Relaxed);
         self.s.faulted.fetch_and(!(1 << t), Relaxed);
         self.g.pending[t] = None;
@@ -4583,6 +4594,18 @@ impl<H: Host> Locked<'_, '_, H> {
         });
         match goes_with {
             Some(budget) if self.g.objects.doomed(budget) => Err(status::GONE),
+            _ => Ok(()),
+        }
+    }
+
+    /// `GONE` if a `REVOKE` in progress has reached the capability in `slot` of
+    /// domain `d`, which is there: nothing is derived from it, mapped or
+    /// attached through it, or passed on with it any more
+    /// (`docs/revocation.md` section 9). In every call that adds something
+    /// below a capability or to its mappings, or the `REVOKE` might not end.
+    fn refuse_closed(&self, d: usize, slot: u64) -> Result<(), u64> {
+        match self.g.tree.node(slot_place(d, slot as usize)) {
+            Some(node) if self.g.tree.is_closed(node) => Err(status::GONE),
             _ => Ok(()),
         }
     }
@@ -4911,6 +4934,8 @@ impl<H: Host> Locked<'_, '_, H> {
             thread.dying = true;
             thread.running
         };
+        // What a `REVOKE` of its had closed is open from now on.
+        self.g.tree.stop_closing(target.slot);
         s.cancel(target.slot, None, Filter::Any, &How::Quiet);
         if !held {
             self.retire_thread(target.slot);
@@ -4926,7 +4951,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// can be given the ones in `transfers` from domain `from`: `REFUSED` if
     /// not (one is in a position past the window, or a slot of it is taken),
     /// and `GONE` or `NO_CAPABILITY` if one is not what it was when the send
-    /// began. Nothing is changed.
+    /// began, or `GONE` if a `REVOKE` has closed it. Nothing is changed.
     fn can_take(
         &mut self,
         from: usize,
@@ -4939,6 +4964,7 @@ impl<H: Host> Locked<'_, '_, H> {
             if source.id != transfer.id {
                 return Err(status::GONE);
             }
+            self.refuse_closed(from, transfer.slot)?;
         }
         for (k, _) in transfers.iter().enumerate().filter(|(_, t)| t.is_some()) {
             if k >= usize::from(accept.len)
@@ -5160,6 +5186,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 .get(capability.object)
                 .ok_or(status::NO_CAPABILITY)?;
             self.refuse_doomed(capability.object)?;
+            self.refuse_closed(d, slot)?;
             self.refuse_dying(e)?;
             let pages = object.page_count();
             let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
@@ -5243,6 +5270,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if source.kind == Kind::Reply {
             return Err(status::NOT_PERMITTED);
         }
+        self.refuse_closed(d, slot)?;
         // An id taken for a capability that is refused is never used.
         source
             .derive_badged(self.s.next_id(), keep, badge)

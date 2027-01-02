@@ -3648,6 +3648,117 @@ fn loom_a_revocation_racing_the_use_of_what_it_revokes() {
     });
 }
 
+/// `REVOKE` of two capabilities, one below the other, racing the holder of the
+/// upper one, who derives from it twice. The first hold takes the lower, the
+/// second closes the upper: from then on deriving answers `GONE`, until it is
+/// taken and there is no capability. What was derived in time goes too.
+#[test]
+fn loom_a_revocation_racing_derives_from_what_it_has_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    seen(&[]);
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let lent = s.give(s.domain_of(m), 0, s.domain_of(x), rights::ALL);
+        s.give(s.domain_of(x), lent, s.domain_of(x), rights::ALL);
+        let root = id_of(&s, m, 0).unwrap();
+        let holder = {
+            let s = s.clone();
+            spawn_big(move || {
+                [(); 2].map(|()| syscall(&s, x, 1, call::DERIVE, args([lent, rights::ALL, 0, 0])))
+            })
+        };
+        let revoked = syscall(&s, m, 0, call::REVOKE, args([0; 4]));
+        let derived = holder.join().unwrap();
+        let mut made = 0;
+        let mut before = status::OK;
+        for done in derived {
+            saw(done);
+            let Done::Ran([now, ..]) = done else { panic!("{done:?}") };
+            // It works, then is closed, then is not there, and never back.
+            let order = [status::OK, status::GONE, status::NO_CAPABILITY];
+            let rank = |status| order.iter().position(|&s| s == status).expect("one of the three");
+            assert!(rank(now) >= rank(before), "{derived:?}");
+            before = now;
+            made += u64::from(now == status::OK);
+        }
+        assert_eq!(revoked, Done::Ran([status::OK, 2 + made, 0, 0, 0, 0, 0, 0]));
+        assert!(!anything_below(&s, root));
+        s.check_waits();
+    });
+    assert!(seen(&[status::OK, status::GONE, status::NO_CAPABILITY]), "an answer never came");
+}
+
+/// Two `REVOKE`s, one of a capability below the other's. Whichever closes what
+/// first, and whichever takes the inner one's root, both end, and nothing is
+/// left below the outer one's.
+#[test]
+fn loom_two_revocations_one_below_the_other() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let lent = s.give(s.domain_of(m), 0, s.domain_of(x), rights::ALL);
+        for _ in 0..2 {
+            s.give(s.domain_of(x), lent, s.domain_of(x), rights::ALL);
+        }
+        let root = id_of(&s, m, 0).unwrap();
+        let inner = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, x, 1, call::REVOKE, args([lent, 0, 0, 0])))
+        };
+        let outer = syscall(&s, m, 0, call::REVOKE, args([0; 4]));
+        let inner = inner.join().unwrap();
+        let Done::Ran([status::OK, taken, ..]) = outer else { panic!("{outer:?}") };
+        match inner {
+            Done::Ran([status::OK, its, ..]) => assert_eq!(taken + its, 3),
+            Done::Ran([status::GONE | status::NO_CAPABILITY, ..]) => assert!(taken >= 1),
+            other => panic!("{other:?}"),
+        }
+        assert!(!anything_below(&s, root));
+        s.check_waits();
+    });
+}
+
+/// A revoker whose domain is ended on another core, between any two of its
+/// holds or while it waits for one: what it had closed and not taken can be
+/// derived from as soon as the end has returned.
+#[test]
+fn loom_the_end_of_a_revoker_opens_what_it_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, _) = world();
+        let notification = s.create_unowned(Object::notification());
+        let m = s.spawn_bare("m", &[(notification, rights::ALL)], budget).unwrap();
+        let x = s.spawn_bare("x", &[], budget).unwrap();
+        let lent = s.give(s.domain_of(m), 0, s.domain_of(x), rights::ALL);
+        for _ in 0..2 {
+            s.give(s.domain_of(x), lent, s.domain_of(x), rights::ALL);
+        }
+        let revoker = {
+            let s = s.clone();
+            spawn_big(move || syscall(&s, m, 1, call::REVOKE, args([0; 4])))
+        };
+        s.end(m, format_args!("ended by the model"));
+        // Its core may not have let it go yet.
+        let derived = syscall(&s, x, 0, call::DERIVE, args([lent, rights::ALL, 0, 0]));
+        match derived {
+            Done::Ran([status::OK | status::NO_CAPABILITY, ..]) => {}
+            other => panic!("{other:?}"),
+        }
+        revoker.join().unwrap();
+        if s.alive(m) {
+            assert!(s.park(s.id(m)).is_none());
+        }
+        assert!(!s.alive(m));
+        s.check_waits();
+    });
+}
+
 /// `REVOKE` racing the teardown of a budget whose domain holds some of what is
 /// revoked: each takes capabilities out of the tree, between the other's steps.
 #[test]

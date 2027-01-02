@@ -59,6 +59,17 @@ or endpoint, and `FAULT_HANDLER` with its endpoint. Before, who shared such an
 object could add to it again between any two steps and, with the first four, keep
 the `DESTROY` from ever ending.
 
+**Change to when a call answers `GONE`, 2027-01-02, decided by the owner that day**
+(no new version: `REVOKE` and its answers are as before, and `GONE` means what it
+did). From the moment a `REVOKE` reaches a capability, adding to it and passing it on
+answer `GONE`: `DERIVE`, `DOMAIN_GIVE`, a message that carries it (a copy, or with
+`MOVE`), `MAP`, `MAP_INTO`, `DMA_MAP`, `REGION_ATTACH` (a source or the endpoint) and
+`FAULT_HANDLER`. What was there goes on working until it is taken, and if the `REVOKE`
+is broken off everything works again, so a program can see `GONE` from a capability that
+is good afterwards. Before, all of these worked until the capability was deleted, and a
+holder could add to it again between any two steps and keep the `REVOKE` from ever
+ending. A `REVOKE` that is done in one step, as most are, shows nothing of this.
+
 ## 6.0 (2026-12-31): printing needs a capability
 
 **Approved by the owner 2026-12-31:** "Printing through the kernel needs a

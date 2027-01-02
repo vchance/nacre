@@ -401,6 +401,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // drive another.
         let capability = self.capability(d, memory, needed, is_ram::<H>)?;
         self.refuse_doomed(capability.object)?;
+        self.refuse_closed(d, memory)?;
         let g = &mut *self.g;
         let object = g.objects.get(capability.object).expect("checked above");
         let pages = object.page_count();
