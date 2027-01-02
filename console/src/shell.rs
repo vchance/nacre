@@ -115,6 +115,7 @@ wasm setup         copy the WebAssembly runner and translator of this Nacre from
 
 /// And where there are volumes to name (`docs/design-volumes.md`).
 const VOLUMES_HELP: &str = "volumes              what volumes there are, and their names
+parts                the partitions the pool is made of
 files NAME:[folder]  a path that begins with a volume's name and : is on that volume
 alias [name volume]  give a volume a name of your own, or list those given
 unalias <name>|all   drop one, or all
@@ -207,6 +208,8 @@ pub enum Command<'a> {
     CopyAll(Sources<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
+    /// The partitions the pool is made of.
+    Parts,
     /// `eject NAME`: the stick of that name is made safe to remove.
     Eject(&'a str),
     Alias(AliasCommand<'a>),
@@ -1121,6 +1124,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             Command::Stick
         }
         "volumes" => Command::Volumes,
+        "parts" => Command::Parts,
         "eject" => {
             let name = words.needed()?;
             Command::Eject(name.strip_suffix(':').unwrap_or(name))
@@ -1549,6 +1553,10 @@ pub trait System: Write {
     fn translation(&mut self, _command: TranslationCommand<'_>) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Prints which partitions the pool is made of.
+    fn parts(&mut self) -> Result<(), Failure> {
+        Err(Failure::Said("there is no file system"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1654,6 +1662,10 @@ pub fn execute(
         }
         Ok(Command::Default(volume)) => {
             let done = system.choose(volume);
+            outcome(system, done)
+        }
+        Ok(Command::Parts) => {
+            let done = system.parts();
             outcome(system, done)
         }
         Ok(Command::Volumes) => {

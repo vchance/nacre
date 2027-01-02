@@ -69,6 +69,13 @@ pub fn lowest() -> usize {
     LOWEST.load(Relaxed)
 }
 
+/// Whether `len` slots in a row are believed free.
+pub fn in_a_row(len: u64) -> bool {
+    let taken = TAKEN.load(Relaxed) | !MASK;
+    let run = if len >= 64 { u64::MAX } else { (1u64 << len) - 1 };
+    (0..=(abi::SLOTS as u64).saturating_sub(len)).any(|base| taken & (run << base) == 0)
+}
+
 /// Takes the highest free slot, `Full` if there is none.
 pub fn take() -> Result<u64, Error> {
     take_run(1)
