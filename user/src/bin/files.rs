@@ -542,12 +542,14 @@ impl DiskDevice {
         // Whatever the last driver left in the drive's cache is unknown, in
         // either direction: stable first, as an instance that starts after a
         // crash does (`docs/design-restart.md` 5.4).
-        UNFLUSHED.store(true, Ordering::Relaxed);
+        // Once for the drive, whichever partition of the volume is first.
         let mut flushing = new;
         let mut settled = !new.volatile_cache;
         if flushing.flush && !flushing.read_only {
-            flushing.flush().map_err(|_| status::FAILED)?;
-            println!("files: flushed the device before the pool was opened again");
+            if UNFLUSHED.load(Ordering::Relaxed) {
+                flushing.flush().map_err(|_| status::FAILED)?;
+                println!("files: flushed the device before the pool was opened again");
+            }
             settled = true;
         }
         if !settled {
@@ -689,6 +691,7 @@ impl BlockDevice for DiskDevice {
         if fua {
             return Err(DeviceError::Range);
         }
+        let at = self.at;
         let mut sizes = [(0u64, 0usize); nacre_blk::MAX_EXTENTS];
         for chunk in extents.chunks(nacre_blk::MAX_EXTENTS) {
             for (size, &(block, data)) in sizes.iter_mut().zip(chunk) {
@@ -707,6 +710,7 @@ impl BlockDevice for DiskDevice {
     }
 
     fn read_many(&mut self, extents: &mut [(u64, &mut [u8])]) -> Result<(), DeviceError> {
+        let at = self.at;
         let mut sizes = [(0u64, 0usize); nacre_blk::MAX_EXTENTS];
         let mut start = 0;
         while start < extents.len() {
@@ -1894,6 +1898,8 @@ fn rewire<D: Rewirable>(
             }
         }
     }
+    // What the last driver was sent is as if it had never been flushed.
+    UNFLUSHED.store(true, Ordering::Relaxed);
     let joined: Result<Vec<(D, bool)>, u32> = current.iter().zip(ranges).map(|(part, &range)| part.rewired(range, read_only)).collect();
     let joined = match joined {
         Ok(joined) => joined,

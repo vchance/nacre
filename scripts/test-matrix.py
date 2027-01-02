@@ -2468,6 +2468,154 @@ def run_two_pools(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+# The second partition of a strand: 80 MiB, more than the least that may join.
+STRAND_SECTORS = 80 * 1024 * 1024 // 512
+STRAND_FIRST = POOL_FIRST + POOL_SECTORS
+# What the first is filled with, so that what a boot writes goes on the second.
+STRAND_FILL = 26 << 20
+
+
+def strand_table(disk, order=(0, 1), here=(True, True)):
+    """Writes the partition table of `make_strand`'s disk: its two partitions in
+    `order`, one that is not `here` of another type."""
+    parts = [(POOL_FIRST, POOL_SECTORS, 0x23), (STRAND_FIRST, STRAND_SECTORS, 0x24)]
+    table = [(ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi")]
+    for n in order:
+        first, count, guid = parts[n]
+        table.append((NACRE_TYPE if here[n] else BASIC_DATA_TYPE, bytes([guid]) * 16, first, first + count - 1, 0, "data"))
+    with open(disk, "r+b") as f:
+        for at, data in gpt_blocks(STRAND_FIRST + STRAND_SECTORS + 2048, table):
+            f.seek(at)
+            f.write(data)
+
+
+def strand_parts(disk):
+    """The bytes of both partitions."""
+    with open(disk, "rb") as f:
+        return [f.seek(first * 512) and f.read(count * 512)
+                for first, count in ((POOL_FIRST, POOL_SECTORS), (STRAND_FIRST, STRAND_SECTORS))]
+
+
+def strand_host(disk, *what):
+    """Runs `nacre-fs` on copies of both partitions: `what` is its command and
+    what follows the image."""
+    images = [disk + ".one", disk + ".two"]
+    for image, data in zip(images, strand_parts(disk)):
+        with open(image, "wb") as f:
+            f.write(data)
+    done = subprocess.run([NACRE_FS, what[0], images[0], *what[1:], "--with", images[1]], capture_output=True)
+    for image in images:
+        os.remove(image)
+    return done
+
+
+def strand_check(disk, boot):
+    """`host_check` of both partitions."""
+    problems = []
+    checked = strand_host(disk, "check")
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).decode(errors="replace").strip().replace("\n", "; "))
+    count = strand_host(disk, "cat", "boots")
+    if count.returncode != 0 or count.stdout != struct.pack("<Q", boot):
+        problems.append(f"nacre-fs reads a boot counter of {count.stdout!r}, not {boot}")
+    fill = strand_host(disk, "cat", "fill")
+    if fill.returncode != 0 or fill.stdout != random.Random(3).randbytes(STRAND_FILL):
+        problems.append("the file that fills the first partition is not as it was")
+    return problems
+
+
+def make_strand(disk):
+    """A disk with a volume of two partitions, made on the host: the first is
+    filled with a file, and then the second joins."""
+    images = [disk + ".one", disk + ".two"]
+    fill = disk + ".fill"
+    for path in images:
+        if os.path.exists(path):
+            os.remove(path)
+    with open(fill, "wb") as f:
+        f.write(random.Random(3).randbytes(STRAND_FILL))
+    with open(images[1], "wb") as f:
+        f.truncate(STRAND_SECTORS * 512)
+    for step in (("mkfs", images[0], str(POOL_SECTORS * 512 >> 20)), ("put", images[0], "fill", fill),
+                 ("join", images[0], images[1], "--erase")):
+        done = subprocess.run([NACRE_FS, *step], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise OSError(f"nacre-fs {step[0]}: {(done.stdout + done.stderr).strip()!r}")
+    with open(disk, "wb") as f:
+        f.truncate((STRAND_FIRST + STRAND_SECTORS + 2048) * 512)
+        for at, path in ((POOL_FIRST, images[0]), (STRAND_FIRST, images[1])):
+            f.seek(at * 512)
+            with open(path, "rb") as part:
+                f.write(part.read())
+        f.seek(34 * 512)
+        f.write(fat_esp(b"boot-a"))
+    for path in images + [fill]:
+        os.remove(path)
+    strand_table(disk)
+
+
+def strand_machine():
+    """`block_machine` on a disk with a volume of two partitions
+    (docs/design-strands.md, stage S4)."""
+    return dict(block_machine(), name="x86-virtio-blk-strand", runner=run_strand,
+                note="a volume of two partitions, one of them missing, and one of them old")
+
+
+def run_strand(machine, name, log, timeout):
+    """The volume is served with both partitions, in either order of the table,
+    and what is written goes on both. Without one of them, and with one that is
+    some boots old, it is not written, and nothing is formatted."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step, check):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        problems.extend(f"{step}: {p}" for p in check(text))
+
+    def unwritten(step, check):
+        before = strand_parts(disk)
+        boot(step, check)
+        if strand_parts(disk) != before:
+            problems.append(f"{step}: a partition was written")
+
+    make_strand(disk)
+    # Past its rings, where only content and nodes are.
+    data = 200 * 4096
+    first = strand_parts(disk)
+    boot("both", lambda text: check_block(text, 1, strand=True) + strand_check(disk, 1))
+    if strand_parts(disk)[1][data:] == first[1][data:]:
+        problems.append("both: nothing was written on the second partition")
+    strand_table(disk, order=(1, 0))
+    boot("the other way round", lambda text: check_block(text, 2, strand=True) + strand_check(disk, 2))
+    for n, what in ((0, "the first"), (1, "the second")):
+        strand_table(disk, here=(n != 0, n != 1))
+        unwritten(f"without {what}", lambda text: check_refused(
+            text, "files: refusing the data partition: the volume has another partition, which is missing"))
+    strand_table(disk)
+    boot("both again", lambda text: check_block(text, 3, strand=True) + strand_check(disk, 3))
+    with open(disk, "r+b") as f:
+        f.seek(STRAND_FIRST * 512)
+        f.write(first[1])
+    unwritten("with an old one", lambda text: check_refused(text, "files: refusing the data partition"))
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def strand_rewire_machine():
+    """`x86-files-rewire` on a volume of two partitions: the driver is ended
+    while a client commits, and the file service is put on the new one with both
+    (docs/design-strands.md, stage S4)."""
+    machine = driver_restart_machine("on")
+    name = "x86-files-rewire-strand"
+    old = os.path.join(OUT, machine["name"] + "-stick.img")
+    command = [a.replace(old, os.path.join(OUT, name + "-stick.img")) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name=name, command=command, strand=True,
+                note="the block driver ended and restarted under a volume of two partitions, the file service kept with its sessions")
+
+
 def crash_machine():
     """`block_machine` on a disk of its own, killed among durable writes and
     booted again (docs/design-files-on-disk.md section 6.1)."""
@@ -6664,10 +6812,11 @@ def read_only_boot_of_pool(disk, log, timeout):
     return text, problems
 
 
-def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHURN_SECOND):
-    """One boot of the machine with a disk, the `boot`th of its pool."""
-    opened = "serving" if boot == 1 else "opened"
-    size = layout.kib
+def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHURN_SECOND, strand=False):
+    """One boot of the machine with a disk, the `boot`th of its pool. `strand`: the
+    pool is `make_strand`'s, which was there before the first."""
+    opened = "serving" if boot == 1 and not strand else "opened"
+    size = layout.kib + (STRAND_SECTORS // 2 if strand else 0)
     # The root task names the driver that ended.
     restarted = "root: the storage driver (instance 0) ended" in text
     driver = nvme_lines(True, layout, restarted) if nvme else (
@@ -6676,7 +6825,8 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHUR
         "esp: the boot file is unchanged and the other copy is installed",
     )
     problems = expect_lines(text, driver + (
-        "store: serving 2 partitions",
+        f"store: serving {3 if strand else 2} partitions",
+        *(["files: the volume has 2 partitions"] if strand else []),
         f"files: {opened} a pool of {size} KiB on the data partition,",
         f"files: boot {boot} of this pool",
         "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
@@ -6702,7 +6852,7 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHUR
         problems.append("the file service's first start did not serve the kernel range")
     if nvme and "esp: " in text:
         problems.append("the EFI updater ran")
-    if ("files: formatted a blank partition" in text) != (boot == 1):
+    if ("files: formatted a blank partition" in text) != (boot == 1 and not strand):
         problems.append("formatted a pool that was there" if boot > 1 else "did not format the blank partition")
     return problems
 
@@ -6889,11 +7039,15 @@ def run_restart_once(machine, name, log, timeout, seed):
     kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
     make_stick(kernel, stick, options=(options + "\n").encode())
     command = on_disk(machine, disk)
-    make_disk(disk, SMALL)
+    strand = machine.get("strand", False)
+    if strand:
+        make_strand(disk)
+    else:
+        make_disk(disk, SMALL)
     outside = outside_gate(disk, SMALL) if nvme else None
     text = boot_once(command, log, timeout)
     os.remove(stick)
-    problems = check_block(text, 1, nvme=nvme, reread=False, second=CHURN_SECOND_SHORT)
+    problems = check_block(text, 1, nvme=nvme, reread=False, second=CHURN_SECOND_SHORT, strand=strand)
     if nvme and outside_gate(disk, SMALL) != outside:
         problems.append("THE DISK CHANGED outside the gate")
     # The pool is opened by the second start and by each instance after it.
@@ -6933,7 +7087,7 @@ def run_restart_once(machine, name, log, timeout, seed):
         if not stale and not stuck and "drv: half" not in text:
             problems.append("the driver never held a batch with half of it written")
     if rewire == "on" and not stale:
-        problems += check_rewires(text, kills)
+        problems += check_rewires(text, kills, 2 if strand else 1)
     else:
         problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
                      if f"root: files restarted (instance {k}," not in text]
@@ -6955,12 +7109,16 @@ def run_restart_once(machine, name, log, timeout, seed):
     # What the client was answered for is on the pool, checked on the host.
     top = durable(text)
     problems += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
-    problems += host_check(disk, 1)
-    image = disk + ".pool"
-    with open(image, "wb") as f:
-        f.write(pool_partition(disk))
-    cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
-    os.remove(image)
+    if strand:
+        problems += strand_check(disk, 1)
+        cat = strand_host(disk, "cat", "churn")
+    else:
+        problems += host_check(disk, 1)
+        image = disk + ".pool"
+        with open(image, "wb") as f:
+            f.write(pool_partition(disk))
+        cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
+        os.remove(image)
     held = struct.unpack("<Q", cat.stdout[:8])[0] if cat.returncode == 0 and len(cat.stdout) >= 8 else None
     if held is None or held < top:
         problems.append(f"LOST: the pool's churn is {held} and the client was answered for {top}")
@@ -7041,7 +7199,7 @@ def driver_kills_mid_request(text):
     return mid
 
 
-def check_rewires(text, kills):
+def check_rewires(text, kills, parts=1):
     """What a run in which the file service is put on each new driver and keeps
     its sessions must show (docs/restart-w2.md): the root task rewired it once
     per driver, never restarted it; it re-opened the driver and flushed before
@@ -7065,8 +7223,9 @@ def check_rewires(text, kills):
     if not re.search(r"block 0 were refused(?! by the new driver)", text):
         problems.append("the service did not see the blocks outside its partition refused at its first start")
     refused = text.count("files: the blocks just outside the data partition and block 0 were refused by the new driver")
-    if refused != kills:
-        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills}")
+    # Of each partition of the volume.
+    if refused != kills * parts:
+        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills * parts}")
     if "files: WRONG, block" in text:
         problems.append("a block outside the partition was served")
     reattached = len(re.findall(r"^files: reattached \(driver instance \d+, generation", text, re.MULTILINE))
@@ -24119,6 +24278,7 @@ def main():
         ramdisk_machine(),
         persist_machine(),
         two_pools_machine(),
+        strand_machine(), strand_rewire_machine(),
         crash_machine(),
         shell_files_machine(),
         desk_machine(),
