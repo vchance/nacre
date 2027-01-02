@@ -91,6 +91,14 @@ pub fn made(number: u64) -> Action {
     if number <= LAST { Action::Call(number) } else { Action::NoCall(number) }
 }
 
+/// The numbers made that are no call.
+pub fn no_calls() -> impl Iterator<Item = u64> {
+    all().into_iter().filter_map(|action| match action {
+        Action::NoCall(number) => Some(number),
+        _ => None,
+    })
+}
+
 /// The calls of the ABI: 45 to 47 are none, and the retired ones are refused.
 fn calls() -> impl Iterator<Item = u64> {
     (0..=LAST).filter(|n| !(45..=47).contains(n) && !call::RETIRED.contains(n))

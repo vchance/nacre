@@ -72,6 +72,8 @@ const MEMORY: u64 = 3;
 const CONTROL: u64 = 4;
 const ENTROPY: u64 = 5;
 const CLOCK: u64 = 6;
+/// And the print capability.
+const PRINT: u64 = 8;
 const AWKWARD: [u64; 20] = [
     0,
     1,
@@ -446,12 +448,19 @@ impl Driver {
                 self.makes(p, call::DMA_ATTACH, [space, device, 0, 0, 0, 0, 0, 0])?;
                 let reached = fake_dma::device_access(function as u32, at, seed & 1 << 32 != 0);
                 note(Action::Access, Some(if reached.is_some() { status::OK } else { status::BAD_ADDRESS }));
+                self.makes(p, call::DMA_INFO, [device, 0, 0, 0, 0, 0, 0, 0])?;
+                if seed & 1 << 32 == 0 {
+                    self.makes(p, call::DMA_UNMAP, [space, at, 0, 0, 0, 0, 0, 0])?;
+                }
             }
-            // A device with no IOMMU, told where the memory is.
+            // A device with no IOMMU, told where the memory is, which the
+            // program maps, with an unmap notice or without.
             1 => {
                 let claim = [CONTROL, u64::from(FUNCTIONS[3]), 0, 0, 0, 0, 0, 0];
                 let device = self.makes_slot(p, call::PCI_CLAIM, claim)?;
                 self.makes(p, call::DMA_PHYSICAL, [device, MEMORY, seed >> 8 & 1, 0, 0, 0, 0, 0])?;
+                let place = USER_BASE as u64 + (32 + (seed >> 48) % 16) * 4096;
+                self.finishes(p, call::MAP, [MEMORY, place, 2, seed >> 32 & 1, 0, 0, 0, 0])?;
             }
             // A child with a region that the program fills.
             2 => {
@@ -488,6 +497,12 @@ impl Driver {
                 self.makes(p, call::CONTEXT_INFO, [context, 0, 0, 0, 0, 0, 0, 0])?;
                 let entry = USER_BASE as u64 + 0x40;
                 self.makes(p, call::THREAD_START, [thread, entry, entry + 0x1000, 0, 0, 0, 0, 0])?;
+                if seed & 8 == 0 {
+                    let domain = self.scheduler.domain_of(p);
+                    let mut all = self.processes.iter().copied();
+                    let started = all.find(|&t| t != p && self.ready(t) && self.scheduler.domain_of(t) == domain)?;
+                    self.makes(started, call::THREAD_EXIT, [0; WORDS]);
+                }
             }
             // A budget with something on it, destroyed a step at a time: at
             // once, or the rest of its steps as the thread is picked again.
@@ -520,19 +535,27 @@ impl Driver {
                     self.makes(p, call::REPLY, [1, 0, NONE, 0, 0, 0, 0, 0])?;
                 }
             }
-            // The time, and a line that interrupts.
+            // The time, a notification, and a line that interrupts.
             6 => {
                 let wall = abi::time::EARLIEST + (seed >> 8) % (1 << 50);
                 self.makes(p, call::TIME_SET, [CLOCK, wall, 0, 0, 0, 0, 0, 0])?;
                 self.makes(p, call::TIME_READ, [CLOCK, 0, 0, 0, 0, 0, 0, 0])?;
+                let from = [CLOCK, wall, abi::time::source::SET, (seed >> 16) % (1 << 30), 0, 0, 0, 0];
+                self.makes(p, call::TIME_SET_FROM, from)?;
+                self.makes(p, call::SIGNAL, [2, 0, 0, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::WAIT, [2, 0, 0, 0, 0, 0, 0, 0])?;
                 let line = [CONTROL, u64::from(LINES.start) + (seed >> 4) % 4, 0, 0, 0, 0, 0, 0];
                 let line = self.makes_slot(p, call::INTERRUPT_CREATE, line)?;
                 self.makes(p, call::INTERRUPT_BIND, [line, 2, 1, 0, 0, 0, 0, 0])?;
                 self.makes(p, call::INTERRUPT_ACK, [line, 0, 0, 0, 0, 0, 0, 0])?;
             }
             // The serial port the kernel's log goes to, a range in a range,
-            // and bytes from a generator nobody seeded, or the program did.
+            // bytes from a generator nobody seeded, or the program did, a
+            // text of the program's own memory, and where its faults go on.
             _ => {
+                let base = USER_BASE as u64;
+                self.makes(p, call::PRINT, [PRINT, base, (seed >> 40) % 65, 0, 0, 0, 0, 0])?;
+                self.makes(p, call::RECOVER, [base, base + 0x80, base + 0x80, 0, 0, 0, 0, 0])?;
                 let range = self.makes_slot(p, call::RANGE_CREATE, [budget, 8, 32, 1, 0, 0, 0, 0])?;
                 self.makes_slot(p, call::RANGE_DERIVE, [range, 8 + (seed >> 8) % 16, 1 + (seed >> 16) % 16, 1, 0, 0, 0, 0])?;
                 self.makes(p, call::RANGE_INFO, [range, 0, 0, 0, 0, 0, 0, 0])?;
@@ -1268,6 +1291,17 @@ fuzz_target!(|data: &[u8]| {
                 d.collect();
                 d.check();
             }
+        }
+        // And what is in no chain: the calls that do not exist, and one of
+        // the eight meetings, to its end.
+        let p = d.processes[0];
+        for number in actions::no_calls() {
+            d.makes(p, number, [0; WORDS]);
+        }
+        if d.ready(p) {
+            let whole = d.meet(p, seed & 7 | 0x18).is_some();
+            note(Action::Meet, Some(if whole { status::OK } else { status::INVALID }));
+            d.check();
         }
     }
     while !u.is_empty() {
