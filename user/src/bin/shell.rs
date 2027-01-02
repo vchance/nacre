@@ -71,6 +71,8 @@ mod desktop;
 mod undo;
 #[path = "shell/space.rs"]
 mod space;
+#[path = "shell/parts.rs"]
+mod parts;
 use console::space::How;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
@@ -3602,6 +3604,11 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         self.attended(|shell| shell.translation_watched(command))
     }
 
+    fn parts(&mut self) -> Result<(), Refusal> {
+        let sources = self.sources();
+        parts::run(sources, self)
+    }
+
     fn volumes(&mut self) -> Result<(), Refusal> {
         let sources = self.sources();
         let interrupt = self.interrupt;
@@ -3751,6 +3758,9 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
         {
             if let Some((us, blended)) = space::drawn() {
                 writeln!(self, "console: the space drawn in {us} us, {blended} pixels blended; copied whole in {space} us")?;
+            }
+            if let Some([draws, reads]) = space::stacks_free() {
+                writeln!(self, "console: the space's stacks: {draws} bytes of the drawing one never used, {reads} of the reading one")?;
             }
             if picture != 0 {
                 writeln!(self, "console: screen program's picture copied whole in {picture} us")?;

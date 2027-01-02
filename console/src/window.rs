@@ -87,6 +87,9 @@ pub enum Request {
     /// (docs/design-ui.md 9e), laid out as `crate::picture` says, `width` by
     /// `height` pixels. The console enlarges it by a whole number.
     Space { width: u32, height: u32 },
+    /// The shell's, to the console: that picture has another frame, which its
+    /// header tells of.
+    Drawn,
 }
 
 /// The badge of the capability the console is given to the screen program,
@@ -173,6 +176,7 @@ impl Request {
                 words[0] = pair(width as usize, height as usize);
                 13
             }
+            Request::Drawn => 14,
         };
         Message { info: label(op, 0), words, caps: self.caps() }
     }
@@ -225,6 +229,7 @@ impl Request {
                 Request::Order { numbers }
             }
             13 if w[1..] == [0; 3] => Request::Space { width: low(w[0]), height: high(w[0]) },
+            14 if *w == [0; 4] => Request::Drawn,
             _ => return None,
         };
         (message.caps == request.caps()).then_some(request)
@@ -344,9 +349,10 @@ pub fn gate(server: Server, badge: u64, message: &Message) -> Option<Request> {
     let request = Request::decode(message)?;
     let allowed = match (request, number_of(badge)) {
         (Request::Add { .. } | Request::Remove { .. }, None) => badge == 0 && server != Server::Term,
-        (Request::Where | Request::Ring | Request::Size | Request::Bare | Request::Space { .. }, None) => {
-            badge == 0 && server == Server::Console
-        }
+        (
+            Request::Where | Request::Ring | Request::Size | Request::Bare | Request::Space { .. } | Request::Drawn,
+            None,
+        ) => badge == 0 && server == Server::Console,
         (Request::Open { .. } | Request::Ended { .. }, None) => badge == 0 && server == Server::Term,
         (Request::Ring | Request::Copied { .. }, Some(_)) => server == Server::Console,
         (Request::Size | Request::Picture { .. } | Request::Show(_) | Request::Bare, Some(_)) => {

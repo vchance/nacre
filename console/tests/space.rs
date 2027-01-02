@@ -153,6 +153,75 @@ fn up_from_a_slab_is_its_newest_pane() {
     assert_eq!(go(At::Program(100), Arrow::Up), At::Slab(0));
 }
 
+fn drawn(space: &Space, at: At) -> Vec<u32> {
+    let mut pixels = vec![0; 1280 * 684];
+    draw(&mut Canvas::new(&mut pixels, 1280, 684, Layout::Bgr).unwrap(), space, Some(at), 1);
+    pixels
+}
+
+#[test]
+fn a_lifted_pane_shows_what_was_only_while_the_person_is_at_it() {
+    let mut space = made(2, &[vec![0], vec![0]], 0);
+    let (one, two) = (At::Pane { slab: 0, run: 1 }, At::Pane { slab: 0, run: 2 });
+    let before = [drawn(&space, one), drawn(&space, two)];
+    // No such pane: nothing is lifted.
+    assert!(!space.lift(1, 1, Listing::NotKept));
+    assert!(!space.lift(0, 3, Listing::NotKept));
+    assert_eq!(drawn(&space, one), before[0]);
+
+    let mut names = Names::new();
+    names.add(b"old", false, None);
+    let mut seen = vec![before[0].clone()];
+    for was in [Listing::There(names), Listing::There(Names::new()), Listing::NotKept, Listing::WasNot, Listing::Waiting] {
+        assert!(space.lift(0, 1, was));
+        let now = drawn(&space, one);
+        assert!(!seen.contains(&now));
+        seen.push(now);
+        assert!(said(&space, one).starts_with("the folder as it was before run 1 of program \"edit\"; nothing is changed"));
+        assert!(said(&space, two).starts_with("run 2 of program"));
+    }
+    space.put_back();
+    assert_eq!([drawn(&space, one), drawn(&space, two)], before);
+}
+
+#[test]
+fn a_press_finds_what_is_seen() {
+    let space = made(2, &[vec![0], vec![0]], 1);
+    let places = Places::of(&space, 1280, 684, 1);
+    let under = |x, y| places.under(&space, Some(At::Slab(0)), x, y);
+    let middle = |rect: Rect| (rect.x + rect.width / 2, rect.y + rect.height / 2);
+    let stack = places.stack(0, 2);
+    let (x, y) = middle(stack.words());
+    assert_eq!(under(x, y), Some(At::Slab(0)));
+    // The upper left corner of a sheet is that run's, the lower right one of
+    // the slab is the folder's.
+    let inner = |rect: Rect| (rect.x + 8, rect.y + 1);
+    let (x, y) = inner(stack.sheet(1));
+    assert_eq!(under(x, y), Some(At::Pane { slab: 0, run: 2 }));
+    let low = stack.sheet(0);
+    assert_eq!(under(low.x + low.width / 2, low.y + low.height - 1), Some(At::Pane { slab: 0, run: 1 }));
+    let body = stack.body;
+    assert_eq!(under(body.x + body.width - 1, body.y + body.height - 1), Some(At::Slab(0)));
+    let (x, y) = middle(places.program(0));
+    assert_eq!(under(x, y), Some(At::Program(100)));
+    assert_eq!(under(0, 0), None);
+}
+
+proptest! {
+    #[test]
+    fn a_press_anywhere_finds_only_what_is_shown(
+        slabs in 0usize..14,
+        runs in proptest::collection::vec(proptest::collection::vec(0u64..14, 1..4), 0..8),
+        programs in 0usize..9,
+        (x, y) in (0usize..1400, 0usize..800),
+    ) {
+        let space = made(slabs, &runs, programs);
+        let places = Places::of(&space, 1280, 684, 1);
+        let at = places.under(&space, space.first(), x, y);
+        prop_assert!(at.is_none() || space.settle(at, &places) == at);
+    }
+}
+
 #[test]
 fn a_run_lies_on_every_folder_it_changed() {
     let all: Vec<u64> = (0..SLABS as u64).collect();

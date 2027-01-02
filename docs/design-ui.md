@@ -1186,10 +1186,12 @@ takes when it ends, so panes cost no request.
 **When the last window goes** while the windows are shown, the space comes in its place, and not the text, where what is still being typed would
 be a command. Where there is no memory for the space then, the screen program's still picture stays, and the line says why. That happens on a
 machine with 256 MiB when two programs with windows have just ended: each has 2 MiB and its picture, and keeps them until the shell's next
-command. If the screen program stops answering, the key leads to the space all the same.
+command. If the screen program stops answering, the key leads to the space all the same, also where it ended or hung while the text was shown:
+its beat is the time it was written, so that the console sees at the key that it is old.
 
 **What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
-2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. While it is not shown nothing is read and nothing
+2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. A command that gave up on the file service does
+not keep these looks from asking it, nor the other way round. While it is not shown nothing is read and nothing
 is drawn. Runs and programs are told by the shell's first thread, so a run's pane appears when the shell has taken its look at the end of the
 run, which is at its next prompt. A program that ended is no longer shown from the next redraw on.
 
@@ -1209,6 +1211,7 @@ shown. A text window's start no longer holds a console of the shell's that nobod
 
 **Time, measured** in the emulator on a hosted runner, not on the laptop: at 1280x716 drawing the space of the boot takes 16 ms (0.16 million
 pixels blended) and copying it whole 46 ms. So it is drawn whole each time, and not only what changed.
+After each drawing the shell tells the console, which copies it at once.
 
 **Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up

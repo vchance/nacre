@@ -7,6 +7,7 @@
 //! type.
 
 use alloc::vec;
+use alloc::vec::Vec;
 
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo};
 use nacre_fs::format::{Geometry, Label, RootRecord, SLOTS};
@@ -50,7 +51,8 @@ impl core::fmt::Display for Refusal {
             Self::NotBlank => f.write_str("it holds data and no Nacre label"),
             Self::Unread(error) => write!(f, "it could not be read: {error:?}"),
             Self::Pool(Error::Version(version)) => write!(f, "the pool on it is of format version {version}, which this service does not serve"),
-            Self::Pool(Error::MissingPart(_)) => f.write_str("the pool on it has more parts than this partition, which this service does not serve yet"),
+            Self::Pool(Error::MissingPart(_)) => f.write_str("the volume has another partition, which is missing, and it cannot be opened without it"),
+            Self::Pool(Error::CopiedPart) => f.write_str("there are two copies of one partition of the volume: one has to be removed"),
             Self::Pool(error) => write!(f, "the pool on it does not open: {error:?}"),
         }
     }
@@ -66,6 +68,9 @@ pub enum Opened {
     /// Its rings do not say which root counts: opened without writing
     /// anything.
     Unsure,
+    /// A part that had only just joined is not there: opened without writing
+    /// anything, as the volume was before.
+    BeforeJoining,
     /// There was none, and the partition was blank.
     Formatted,
 }
@@ -229,6 +234,20 @@ pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
     }
 }
 
+/// Which volume a partition of this size says it is a part of, by its label;
+/// `None` if neither copy is a label of the version known here. It reads those
+/// two blocks. For `nacre_store::same_volume`: whether the partition is a part,
+/// and the others are all there, is for [`open_volume`] to find out.
+pub fn volume_of<D: BlockDevice>(device: &mut D) -> Option<[u8; 16]> {
+    let blocks = device.info().blocks;
+    let mut block = vec![0u8; BLOCK];
+    let mut label = |at| {
+        device.read(at, &mut block).ok()?;
+        Label::decode(&block).ok().filter(|label| label.blocks <= blocks).map(|label| label.pool)
+    };
+    label(0).or_else(|| label(blocks.checked_sub(1)?))
+}
+
 /// The most runs of blocks one commit given up may free in the service: each
 /// is held several times over until it is written, about 150 bytes in all.
 pub const GIVE_UP_RUNS: u64 = 16 << 10;
@@ -251,12 +270,18 @@ enum Plan {
 /// there is no pool. An open for writing that was not told to roll back
 /// writes nothing.
 #[inline(never)]
-fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result<Plan, Refusal> {
-    match Fs::open(&mut *device, options()).map(drop) {
+fn plan<D: BlockDevice>(devices: &mut [D], format: Option<FormatOptions>) -> Result<Plan, Refusal> {
+    match Fs::open_parts(devices.iter_mut().collect(), options()).map(drop) {
         Ok(()) => Ok(Plan::Open),
         Err(Error::OlderRoot { .. } | Error::Unsure(_)) => Ok(Plan::OpenReadOnly),
-        Err(Error::NotFormatted) => {
-            may_format(format.is_some(), device)?;
+        // Just after a joining the volume can be read as it was before it
+        // (`docs/filesystem-format.md` 7.2, line 5); otherwise not at all.
+        Err(Error::MissingPart(_)) if Fs::open_parts(devices.iter_mut().collect(), OpenOptions { read_only: true, ..options() }).is_ok() => {
+            Ok(Plan::OpenReadOnly)
+        }
+        // Only ever one that is alone.
+        Err(Error::NotFormatted) if devices.len() == 1 => {
+            may_format(format.is_some(), &mut devices[0])?;
             format.map(Plan::Format).ok_or(Refusal::NotOurs)
         }
         Err(error) => Err(Refusal::Pool(error)),
@@ -268,16 +293,30 @@ fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result
 ///
 /// A pool whose newest root does not read, or whose rings do not say which root
 /// counts, is opened read-only at the newest one that reads.
-pub fn open_pool<D: BlockDevice>(mut device: D, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
-    let (made, how) = match plan(&mut device, format)? {
-        Plan::Open => (Fs::open(device, options()), Opened::Existing),
+pub fn open_pool<D: BlockDevice>(device: D, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
+    open_volume(vec![device], format)
+}
+
+/// [`open_pool`] of a volume of several parts, in any order. One that has the
+/// volume's label and is no part of it is kept aside (`nacre_fs::Fs::aside`).
+pub fn open_volume<D: BlockDevice>(mut devices: Vec<D>, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
+    let (made, how) = match plan(&mut devices, format)? {
+        Plan::Open => (Fs::open_parts(devices, options()), Opened::Existing),
         Plan::OpenReadOnly => {
             let read_only = OpenOptions { read_only: true, ..options() };
-            let made = Fs::open(device, read_only);
-            let unsure = made.as_ref().is_ok_and(|fs| fs.info().unsure.is_some());
-            (made, if unsure { Opened::Unsure } else { Opened::OlderRoot })
+            let made = Fs::open_parts(devices, read_only);
+            let info = made.as_ref().ok().map(Fs::info);
+            let how = match info {
+                Some(info) if info.unsure.is_some() => Opened::Unsure,
+                Some(info) if info.missing_part.is_some() => Opened::BeforeJoining,
+                _ => Opened::OlderRoot,
+            };
+            (made, how)
         }
-        Plan::Format(options) => (Fs::format(device, options), Opened::Formatted),
+        Plan::Format(options) => {
+            let device = devices.pop().ok_or(Refusal::NotOurs)?;
+            (Fs::format(device, options), Opened::Formatted)
+        }
     };
     match made {
         Ok(fs) => Ok((fs, how)),

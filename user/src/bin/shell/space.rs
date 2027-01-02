@@ -40,7 +40,7 @@ use user::{
 const PATIENCE: u64 = 5_000_000_000;
 /// From the end of one look to the next, while the space is shown.
 const AGAIN: u64 = 3_000_000_000;
-/// How often the beat is counted up: well within `picture::SILENT`.
+/// How often the beat is written: well within `picture::SILENT`.
 const BEAT: u64 = 500_000_000;
 /// How long the console is waited for.
 const CONSOLE_PATIENCE: u64 = 2_000_000_000;
@@ -329,7 +329,7 @@ fn listed(session: &mut Session, top: u64, path: &str, buffer: &mut [u8]) -> Res
 /// `versions` and `undo` read the past with.
 fn before(then: Then, path: &str) -> Found {
     let failed = |error: FileError| if is_silent(&error) { Found::Silent } else { Found::Refused };
-    let mut session = match Session::open_by(FILES, clock().saturating_add(PATIENCE)) {
+    let mut session = match Session::open_apart(FILES, clock().saturating_add(PATIENCE)) {
         Ok(session) => session,
         Err(error) => return failed(error),
     };
@@ -406,7 +406,7 @@ fn look(before: impl Fn(Folders)) -> Folders {
 
     let deadline = clock().saturating_add(PATIENCE);
     let mut buffer = alloc::vec![0; nacre_files::proto::BUFFER];
-    let mut session = match Session::open_by(FILES, deadline) {
+    let mut session = match Session::open_apart(FILES, deadline) {
         Ok(session) => Some(session),
         Err(error) => {
             held.iter().chain(&handed).for_each(|path| once(&mut folders.paths, path));
@@ -789,13 +789,16 @@ extern "C" fn drawer(packed: usize) -> ! {
             match hand_ring(note) {
                 Ok(page) => ring = Some((page, Receiver::default())),
                 // The space is not on the screen.
-                Err(Error::Refused) => {}
-                Err(_) => bare(),
+                Err(Error::Refused) => shown = false,
+                Err(_) => {
+                    bare();
+                    shown = false;
+                }
             }
         }
         // All that is there is taken before anything is done for it: only the
         // last face counts.
-        let (mut came, mut acts) = (false, Vec::new());
+        let (mut came, mut lost, mut acts) = (false, false, Vec::new());
         if let Some((_, keys)) = &mut ring {
             // SAFETY: the page is mapped there for as long as there is a ring.
             let page: Mapped<Plain> = unsafe { Mapped::new(RING_AT.here()) };
@@ -806,9 +809,9 @@ extern "C" fn drawer(packed: usize) -> ! {
                         shown = now;
                     }
                     // What was lost may have been the face: a new ring begins
-                    // with it.
+                    // with it. The picture stays meanwhile.
                     Event::Lost => {
-                        shown = false;
+                        lost = true;
                         break;
                     }
                     Event::Key { len, bytes } => acts.extend(act(&bytes[..usize::from(len).min(bytes.len())])),
@@ -816,6 +819,11 @@ extern "C" fn drawer(packed: usize) -> ! {
                     _ => {}
                 }
             }
+        }
+        if lost && let Some((page, _)) = ring.take() {
+            drop_ring(page);
+            again = true;
+            continue;
         }
         SEEN.store(u32::from(shown), SeqCst);
         if !shown {
@@ -850,7 +858,7 @@ extern "C" fn drawer(packed: usize) -> ! {
             SEEN.store(0, SeqCst);
             continue;
         };
-        SPACE.with_first_bit(note, |space| {
+        let drawn = SPACE.with_first_bit(note, |space| {
             let other = FRESH.swap(0, SeqCst) != 0 || fresh;
             if other {
                 SHARED.with_first_bit(note, |shared| build(space, shared, &mut numbers));
@@ -895,21 +903,49 @@ extern "C" fn drawer(packed: usize) -> ! {
                 WANTED.store(1, SeqCst);
                 let _ = signal(TELLS.load(SeqCst));
             }
-            if other || at != was || lifted != was_lifted {
+            let draw = other || at != was || lifted != was_lifted;
+            if draw {
                 picture.draw(space, at, layout, *dot);
             }
+            draw
         });
         let now = clock();
         if now >= beat {
-            counter(BEAT_AT).fetch_add(1, Release);
+            counter(BEAT_AT).store(now, Release);
             beat = now.saturating_add(BEAT);
         }
         // One that is refused was late: the face is another by now, and that
         // is heard of.
         if came {
             picture.hand();
+        } else if drawn {
+            // Without it the console would find the frame at its next look,
+            // a quarter of a second later.
+            let _ = ask(CONSOLE, Request::Drawn, [None, None], clock().saturating_add(CONSOLE_PATIENCE));
         }
     }
+}
+
+/// For `stats`: the bytes of the drawing and of the reading thread's stack
+/// that were never used.
+pub fn stacks_free() -> Option<[usize; 2]> {
+    if NOTE.load(SeqCst) == 0 {
+        return None;
+    }
+    // From `from` on, the bytes before the first word that is not 0, as all of
+    // them were at the start.
+    let untouched = |from: usize, to: usize| {
+        let used = |at: &usize| {
+            // SAFETY: a word of the stacks, which stay mapped. Their threads
+            // may be writing it: it is read once, and only compared with 0.
+            unsafe { (*at as *const u64).read_volatile() != 0 }
+        };
+        let (from, to) = (STACKS.here() + from * 4096, STACKS.here() + to * 4096);
+        (from..to).step_by(8).find(used).unwrap_or(to) - from
+    };
+    // What lies under the reading thread's is looked at with it.
+    let reader = untouched(DRAW_PAGES, STACK_PAGES).saturating_sub(APART * 4096);
+    Some([untouched(0, DRAW_PAGES), reader])
 }
 
 /// Starts both threads, with a desktop on the screen.
@@ -922,7 +958,8 @@ pub fn start() -> Result<(), Error> {
     TELLS.store(derive(note, rights::SIGNAL, NEWS | LOOK)?, SeqCst);
     map(allocate(STACK_PAGES)?, STACKS.at(STACK_PAGES * 4096))?;
     // That there is a space: the console keeps the signal. Before the threads,
-    // which have the ring's place from then on.
+    // which have the ring's place from then on. If one of them then does not
+    // start, the line offers a space that the console leaves after 2 s.
     drop_ring(hand_ring(note)?);
     NOTE.store(note, SeqCst);
     for (top, entry, argument) in [

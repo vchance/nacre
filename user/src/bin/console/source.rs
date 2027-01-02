@@ -108,6 +108,13 @@ impl Source {
         true
     }
 
+    /// Whether its program still answers at `now`, for a picture that was not
+    /// shown for a while. That the memory is there says nothing: it stays for
+    /// as long as this program has it, also when the other has ended.
+    pub fn answers(&self, now: u64) -> bool {
+        self.header().is_some_and(|header| picture::is_recent(header.beat, now))
+    }
+
     /// Lets the picture go, if there is one.
     pub fn drop_picture(&mut self) {
         self.rest();

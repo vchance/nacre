@@ -158,20 +158,36 @@ impl Desktop {
     /// or to the text. Whether the face is another now; the copying, and the
     /// text's drawing, are the caller's to start.
     pub fn turn(&mut self, now: u64) -> bool {
-        let next = match self.face {
+        let before = self.face;
+        let next = self.next();
+        if next != before && !self.go(next, now) && next == Face::Work {
+            // The screen program ended or hung while its picture was not shown,
+            // which is seen only now: the key goes on to where it leads
+            // without it.
+            self.desk.drop_picture();
+            self.silent = true;
+            let next = self.next();
+            if next == before || !self.go(next, now) {
+                self.line();
+            }
+        }
+        self.face != before
+    }
+
+    fn next(&self) -> Face {
+        match self.face {
             Face::Text | Face::Space if self.may_work() => Face::Work,
             Face::Text | Face::Work if self.space_keys.is_some() => Face::Space,
             Face::Space => Face::Text,
             as_it_is => as_it_is,
-        };
-        next != self.face && self.go(next, now)
+        }
     }
 
     /// Goes to `face`: false if there is no picture to show there.
     fn go(&mut self, face: Face, now: u64) -> bool {
         self.space_says = "";
         self.after_windows = false;
-        if face == Face::Work && !self.desk.begin(now) {
+        if face == Face::Work && !(self.desk.answers(now) && self.desk.begin(now)) {
             self.line();
             return false;
         }
@@ -248,7 +264,10 @@ impl Desktop {
         let surface = &mut Framebuffer(0);
         self.fill(surface, Rect::new(wide, 0, self.width - wide, self.area), 0);
         self.fill(surface, Rect::new(0, high, wide, self.area - high), 0);
-        self.space.begin(clock())
+        // The capability is the picture's from here on: where the memory is
+        // gone again already, the copier finds that, and lets it go.
+        self.space.begin(clock());
+        true
     }
 
     /// The shell has no memory for a picture of the space: whether the face

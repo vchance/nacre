@@ -333,8 +333,9 @@ pub mod op {
     pub const MAP_STAT: u32 = 31;
     /// [map, 0, 0, 0] discards the map and any private changes.
     pub const UNMAP: u32 = 32;
-    /// [read-only flag, the new driver's instance, 0, 0] and one capability,
-    /// the new range: **only on [`super::REWIRE_BADGE`]**, the root task's.
+    /// [read-only flag, the new driver's instance, 0, 0] and the new range of
+    /// each partition of the volume, in the order they were given at the start
+    /// (one capability for a volume of one): **only on [`super::REWIRE_BADGE`]**, the root task's.
     /// The driver the pool was on was replaced: the service re-opens it on the
     /// new range, flushes, opens the pool again in place (the generation goes
     /// up, open transactions are gone, sessions and handles stay) and answers
@@ -409,6 +410,53 @@ pub mod op {
     /// the pool found, and whether this opening has written one since. **Reads only**; needs the root folder with `HISTORY`, which a program's
     /// grant never has (`docs/design-pearl-sticks.md` 7.2, the writer of a stick).
     pub const WRITER: u32 = 42;
+    /// () -> (bytes, free blocks, blocks for data, generation): the partitions
+    /// of the volume. The buffer: [`super::PART_BYTES`] bytes for each, as
+    /// [`super::PartLine`] has them (`docs/design-strands.md` 7.5). Who may ask
+    /// `VOLUME` may ask this.
+    pub const PARTS: u32 = 43;
+}
+
+/// Bytes of a partition in the answer to [`op::PARTS`].
+pub const PART_BYTES: usize = 48;
+
+/// What [`op::PARTS`] says of one partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartLine {
+    /// The part's identifier, as in its label.
+    pub id: [u8; 16],
+    /// Where it begins on its drive, in bytes, if that is known.
+    pub place: Option<u64>,
+    /// Blocks of the partition, its labels and rings included.
+    pub blocks: u64,
+    /// The blocks that are still to be moved off it, if it is leaving.
+    pub left: u64,
+    /// What the volume's root says of it: one of `nacre_fs`'s `PartState`s, or
+    /// 0, when it has a label of the volume and is no part of it.
+    pub state: u64,
+}
+
+impl PartLine {
+    pub fn encode(&self) -> [u8; PART_BYTES] {
+        let mut out = [0; PART_BYTES];
+        out[..16].copy_from_slice(&self.id);
+        let words = [self.place.unwrap_or(u64::MAX), self.blocks, self.left, self.state];
+        for (place, word) in out[16..].chunks_exact_mut(8).zip(words) {
+            place.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8; PART_BYTES]) -> Self {
+        let word = |n: usize| {
+            let mut word = [0; 8];
+            word.copy_from_slice(&bytes[16 + n * 8..][..8]);
+            u64::from_le_bytes(word)
+        };
+        let mut id = [0; 16];
+        id.copy_from_slice(&bytes[..16]);
+        Self { id, place: Some(word(0)).filter(|&place| place != u64::MAX), blocks: word(1), left: word(2), state: word(3) }
+    }
 }
 
 /// The rights a derived grant may have, as `nacre_fs::Rights` numbers them:

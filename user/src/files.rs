@@ -161,6 +161,25 @@ pub mod wiring {
     /// In the service on a partition: a page to read that begins with the 16 random bytes that identify this boot, the
     /// same for every start of the service in it. The service reads it and deletes the capability.
     pub const BOOT_ID: u64 = 6;
+    /// The most partitions of one volume (`nacre_fs::format::PARTS_MOST`).
+    pub const PARTS_MOST: usize = 4;
+    /// In the service on a partition whose volume has others: for the second, third
+    /// and fourth what slots 2 and 3 are for the first, two slots each from here
+    /// on. Nothing is in those of a volume with fewer (`docs/design-strands.md` 7).
+    pub const MORE_PARTS: u64 = 8;
+    /// The capability for the driver, and the range or the storage manager's
+    /// endpoint, of partition `part` of the volume, 1 or more.
+    pub const fn part_slots(part: usize) -> (u64, u64) {
+        assert!(part >= 1 && part < PARTS_MOST);
+        let first = MORE_PARTS + 2 * (part as u64 - 1);
+        (first, first + 1)
+    }
+    /// The argument bits of a file service on a partition: how many others its
+    /// volume has.
+    pub const OTHERS_SHIFT: u32 = 51;
+    pub const fn others(argument: usize) -> usize {
+        argument >> OTHERS_SHIFT & (PARTS_MOST - 1)
+    }
     /// In a restart client's argument: the storage driver is ended and the
     /// file service is to keep its session across each end (`docs/restart-w2.md`).
     pub const KEEP_SESSION: u64 = 1 << 48;
@@ -345,6 +364,8 @@ pub struct Session {
     /// A call was not answered within [`set_patience`]'s time: the session
     /// is gone, and whether that call's change was made is not known.
     pub silent: bool,
+    /// Opened by [`Session::open_apart`].
+    apart: bool,
 }
 
 /// The generation an answer to `label` carries, if it carries one: word 0 of
@@ -352,7 +373,7 @@ pub struct Session {
 const fn generation_of(label: u32, words: [u64; 4]) -> Option<u64> {
     match label & proto::OP_MASK {
         op::INFO => Some(words[0]),
-        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME => Some(words[3]),
+        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME | op::PARTS => Some(words[3]),
         _ => None,
     }
 }
@@ -545,15 +566,27 @@ impl Session {
     /// call of the session: for one that must not wait for a service that
     /// does not answer.
     pub fn open_by(grant: u64, deadline: u64) -> Result<Session, Error> {
+        Self::open_as(grant, deadline, false)
+    }
+
+    /// As [`Self::open_by`], for a thread beside the one that the person's
+    /// commands run in: what was given up on in a command ([`set_patience`])
+    /// does not hold for it, nor the other way round. Only `deadline` does.
+    pub fn open_apart(grant: u64, deadline: u64) -> Result<Session, Error> {
+        Self::open_as(grant, deadline, true)
+    }
+
+    fn open_as(grant: u64, deadline: u64, apart: bool) -> Result<Session, Error> {
         if !ARMED.swap(true, Relaxed) {
             guarded::arm().map_err(Error::Call)?;
         }
-        if given_up() {
+        if !apart && given_up() {
             return Err(Error::Call(crate::Error::TimedOut));
         }
         let alive = token().and_then(|token| derive(token, SEND, 0)).map_err(Error::Call)?;
         let asked = Message::new(op::OPEN, [proto::VERSION, 0, 0, 0]).with_capabilities(&[alive as u16], true);
         let by = match PROBE.load(Relaxed) {
+            _ if apart => deadline,
             probe if probe != 0 && UNANSWERED.load(Relaxed) => deadline.min(clock().saturating_add(probe)),
             _ => until(deadline),
         };
@@ -592,6 +625,7 @@ impl Session {
             restarted: false,
             reopened: false,
             silent: false,
+            apart,
         })
     }
 
@@ -628,13 +662,13 @@ impl Session {
 
     /// One call on the session, given up as [`set_patience`] says.
     fn ask(&mut self, message: &Message, accept: u64) -> Result<Message, crate::Error> {
-        if given_up() {
+        if !self.apart && given_up() {
             // Not sent.
             self.silent = true;
             self.drop_side();
             return Err(crate::Error::TimedOut);
         }
-        let by = until(self.deadline);
+        let by = if self.apart { self.deadline } else { until(self.deadline) };
         let answer = call(self.endpoint, message, accept, by);
         if heard(&answer, by, self.deadline) {
             self.silent = true;
@@ -764,6 +798,13 @@ impl Session {
     /// then the volume's name are left for [`Session::fetch`].
     pub fn volume(&mut self) -> Result<[u64; 4], Error> {
         self.request(op::VOLUME, [0; 4], &[])
+    }
+
+    /// (bytes, free blocks, blocks for data, generation); the volume's
+    /// partitions, a `proto::PartLine` for each, are left for
+    /// [`Session::fetch`].
+    pub fn parts(&mut self) -> Result<[u64; 4], Error> {
+        self.request(op::PARTS, [0; 4], &[])
     }
 
     /// The handle of `path` below the folder `dir`.

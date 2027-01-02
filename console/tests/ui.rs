@@ -8,7 +8,7 @@ use common::invariants::picture;
 use console::bar::{COLUMNS, COPIED, Face, NO_ANSWER, compose, height, keys};
 use console::clipboard::{ANSWER, Clipboard, KEPT, MOST};
 use console::draw::{Canvas, Rect, mark, still};
-use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes};
+use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes, is_recent};
 use font::Layout;
 use proptest::prelude::*;
 
@@ -179,6 +179,10 @@ fn a_beat_that_stands_is_a_program_that_does_not_answer() {
     assert!(alive.seen(6, 1000 + SILENT));
     assert!(alive.seen(6, 1000 + 2 * SILENT - 1));
     assert!(!alive.seen(6, 1000 + 2 * SILENT));
+    // One that nobody looked at meanwhile: by the time in it.
+    assert!(is_recent(1000, 1000 + SILENT - 1));
+    assert!(!is_recent(1000, 1000 + SILENT));
+    assert!(is_recent(u64::MAX, 1000));
 }
 
 #[test]

@@ -16,6 +16,8 @@
 //!     change|PATH|NAME|DID           what it did to a name in the folder PATH
 //!     program|NUMBER|NAME            a program that runs
 //!     holds|PATH|read or change|IN   what it holds, in the folder IN's slab
+//!     was|PATH|RUN                   that run's pane on the folder PATH is lifted
+//!     then|NAME                      a name that was in the folder before it
 
 use console::bar::{self, COLUMNS, Face};
 use console::draw::Canvas;
@@ -130,10 +132,13 @@ fn kind(name: &str) -> (&[u8], bool) {
     name.strip_suffix('/').map_or((name.as_bytes(), false), |name| (name.as_bytes(), true))
 }
 
-/// What the lines of a file name, with what the console's line says and
-/// whether there are windows.
-fn told(text: &str) -> (Space, String, bool) {
-    let (mut space, mut words, mut windows) = (Space::new(), String::new(), false);
+/// A lifted pane: its slab, its run, and what the folder held before that.
+type Was = Option<(u64, u32, Names)>;
+
+/// What the lines of a file name, with what the console's line says, whether
+/// there are windows, and the pane that is lifted.
+fn told(text: &str) -> (Space, String, bool, Was) {
+    let (mut space, mut words, mut windows, mut was) = (Space::new(), String::new(), false, None::<(u64, u32, Names)>);
     let mut slabs: Vec<(&str, Names)> = Vec::new();
     let id = |slabs: &[(&str, Names)], path: &str| {
         slabs.iter().position(|(slab, _)| *slab == path).expect("a slab's path") as u64
@@ -167,13 +172,18 @@ fn told(text: &str) -> (Space, String, bool) {
                 let how = if how == "change" { How::Change } else { How::Read };
                 space.holds(path, how, id(&slabs, slab));
             }
+            ["was", path, run] => was = Some((id(&slabs, path), run.parse().expect("a run's number"), Names::new())),
+            ["then", name] => {
+                let (name, folder) = kind(name);
+                was.as_mut().expect("a lifted pane first").2.add(name, folder, None);
+            }
             _ => panic!("not a line of a space: {line}"),
         }
     }
     for (id, (_, names)) in (0..).zip(slabs) {
         space.listing(id, Listing::There(names));
     }
-    (space, words, windows)
+    (space, words, windows, was)
 }
 
 fn crc(bytes: &[u8]) -> u32 {
@@ -226,15 +236,18 @@ fn main() {
     };
     let width: usize = width.parse().expect("a width");
     let height: usize = height.parse().expect("a height");
-    let (space, words, windows) = match rest.first().map_or("few", |word| word) {
-        "few" => (few(), String::new(), false),
-        "many" => (many(), String::new(), false),
+    let (mut space, words, windows, was) = match rest.first().map_or("few", |word| word) {
+        "few" => (few(), String::new(), false, None),
+        "many" => (many(), String::new(), false, None),
         file => told(&std::fs::read_to_string(file).expect("the file that says what there is")),
     };
     let (scale, above) = (font::scale(width), bar::height(width));
     let (by, dot) = (enlarged(width), text_scale(width));
     let (wide, high) = (width / by, (height - above) / by);
     let places = Places::of(&space, wide, high, dot);
+    if let Some((slab, run, names)) = was {
+        assert!(space.lift(slab, run, Listing::There(names)), "no such pane");
+    }
     let at = rest.get(1).map_or("", |arrows| arrows).chars().fold(space.first(), |at, arrow| {
         let arrow = match arrow {
             'l' => Arrow::Left,
