@@ -27,7 +27,10 @@
 #![no_main]
 
 use user::mapping::Spot;
+use console::ask::{Fed, Question};
 use console::draw::Rect;
+use console::protocol::device;
+use core::fmt::Write as _;
 use console::pointer::{self, Action, Arrow, Mouse, Patch};
 use console::protocol::{self, Message as Protocol, Reply, Request, Size, Then};
 use console::pace::Pace;
@@ -249,6 +252,13 @@ mod keyboard {
             self.0.set_chords(true);
         }
 
+        /// Asks the keyboard whether it is there: its answer comes with the
+        /// codes.
+        pub fn echo(&mut self) {
+            // Without one, nothing answers, which is what it means.
+            let _ = console::keyboard::echo(&mut I8042);
+        }
+
         /// Gives `each` what has been pressed, a bounded number of codes at a
         /// time.
         pub fn drain(&mut self, each: &mut dyn FnMut(u8, Keys)) {
@@ -275,6 +285,7 @@ mod keyboard {
             Err(Absent)
         }
         pub fn drain(&mut self, _: &mut dyn FnMut(u8, Keys)) {}
+        pub fn echo(&mut self) {}
         pub fn set_chords(&mut self) {}
     }
 }
@@ -505,6 +516,10 @@ struct State {
     keyboard: Option<keyboard::Ps2>,
     /// The decoder of the USB keyboard's codes.
     usb_keys: Keyboard,
+    /// The question about a device on a port that is not named, and how
+    /// often the USB keyboard has typed something.
+    question: Question,
+    usb_typed: u32,
     /// The copied text (docs/design-ui.md 2.6).
     clipboard: Clipboard,
     /// Where the last line was typed, and whether anything was done since.
@@ -536,6 +551,34 @@ struct State {
     batches: [u64; 4],
     /// Between the rings and the write messages, for the port.
     turns: Turns,
+}
+
+/// A line being made; what does not fit is left out.
+struct Said {
+    bytes: [u8; 160],
+    len: usize,
+}
+
+impl Default for Said {
+    fn default() -> Said {
+        Said { bytes: [0; 160], len: 0 }
+    }
+}
+
+impl Said {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl core::fmt::Write for Said {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let room = &mut self.bytes[self.len..];
+        let n = text.len().min(room.len());
+        room[..n].copy_from_slice(&text.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1067,6 +1110,29 @@ impl State {
             self.chord(chord);
             return;
         }
+        // The question's, while it is on the screen: these are the screen's
+        // keyboards, which are in use. Nothing of it goes to anyone else.
+        let mut answering = false;
+        for &byte in keys.as_bytes() {
+            match self.question.typed(byte) {
+                Fed::Not => {}
+                Fed::Taken(shown) => {
+                    answering = true;
+                    match shown {
+                        0 => {}
+                        0x08 => self.say(b"\x08 \x08"),
+                        shown => self.say(&[shown]),
+                    }
+                }
+                Fed::Answered(yes) => {
+                    answering = true;
+                    self.say(if yes { b"\r\nconsole: yes: it is used\r\n" } else { b"\r\nconsole: not used\r\n" });
+                }
+            }
+        }
+        if answering {
+            return;
+        }
         if let Some(desktop) = &mut self.desktop
             && desktop.face() == Face::Space
         {
@@ -1105,7 +1171,11 @@ impl State {
         }
         match keys.scroll() {
             Some(way) => self.scroll(way),
-            None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
+            None => {
+                // These go to the text's line: a question waits for its end.
+                self.question.line(keys.as_bytes());
+                keys.as_bytes().iter().for_each(|&b| self.typed(b, true));
+            }
         }
     }
 
@@ -1150,6 +1220,9 @@ impl State {
                 if let (true, Focus::Window(_)) = (work, focus) {
                     held[..len].chunks(window::KEY).for_each(|piece| desktop.send(Event::key(piece)));
                 } else if text {
+                    // Pasted onto the line as if typed: a question waits for
+                    // its end too.
+                    self.question.line(&held[..len]);
                     held[..len].iter().for_each(|&b| self.typed(b, true));
                 }
             }
@@ -1161,8 +1234,12 @@ impl State {
     fn keys(&mut self, codes: &[u8]) -> bool {
         for &code in codes {
             let keys = self.usb_keys.code(code);
+            if keys.chord().is_some() || !keys.as_bytes().is_empty() {
+                self.usb_typed = self.usb_typed.saturating_add(1);
+            }
             self.pressed(keys);
         }
+        self.ask_tick();
         self.flush(false);
         self.usb_keys.caps_lock()
     }
@@ -1178,14 +1255,91 @@ impl State {
         }
         self.drain();
         if let Some(mut keyboard) = self.keyboard.take() {
-            keyboard.drain(&mut |_code, keys| {
+            keyboard.drain(&mut |code, keys| {
                 #[cfg(feature = "desk-test")]
-                test_key(_code);
+                test_key(code);
+                // Its answer to the echo, or a key: it is there.
+                if code == console::keyboard::ECHO || !keys.as_bytes().is_empty() {
+                    self.question.built_in();
+                }
                 self.pressed(keys);
             });
             self.keyboard = Some(keyboard);
         }
+        self.ask_tick();
         self.flush(true);
+    }
+
+    /// Writes the question when the text face is there to show it, and forgets
+    /// that it was written when the picture covers it.
+    fn ask_tick(&mut self) {
+        if self.is_picture() {
+            self.question.hidden();
+        } else if let Some(device) = self.question.to_show() {
+            let mut line = Said::default();
+            let place = user::link::usb::At(device.place);
+            let instead = if device.replaces { " instead of the one in use" } else { "" };
+            let _ = if device.mouse {
+                write!(line, "\r\nconsole: a mouse is on port {place}. Use it{instead}? type yes and Enter: ")
+            } else {
+                write!(
+                    line,
+                    "\r\nconsole: a keyboard is on port {place}. It can type anything you can. Use it{instead}? type \
+                     yes and Enter: "
+                )
+            };
+            self.say(line.bytes());
+        }
+    }
+
+    /// The console's own line, on the screen and on the serial port.
+    fn say(&mut self, bytes: &[u8]) {
+        let (output, serial) = (&mut self.output, self.uart.is_some());
+        TERMINAL.with(self.lock, |t| {
+            t.to_bottom();
+            put(output, serial, t, bytes);
+        });
+        self.urgent = true;
+        self.flush(false);
+    }
+
+    /// What the root task asks or says of a device on a port that is not
+    /// named.
+    fn device(&mut self, asked: protocol::Device) -> Reply {
+        let state = match asked.what {
+            device::KEYBOARDS => {
+                let (state, echo) = self.question.keyboards(self.keyboard.is_some(), clock());
+                if echo && let Some(keyboard) = &mut self.keyboard {
+                    keyboard.echo();
+                }
+                state
+            }
+            device::SAY => {
+                let kind = if asked.mouse { "mouse" } else { "keyboard" };
+                let mut line = Said::default();
+                let _ = write!(
+                    line,
+                    "\r\nconsole: the {kind} on port {} is used: no other {kind} is in use\r\n",
+                    user::link::usb::At(asked.place)
+                );
+                self.say(line.bytes());
+                device::NONE
+            }
+            device::ASK => {
+                self.question.put(asked);
+                device::OPEN
+            }
+            device::POLL => self.question.poll(),
+            _ => {
+                if self.question.poll() == device::OPEN {
+                    self.say(b"\r\nconsole: the question is withdrawn\r\n");
+                }
+                self.question.withdraw();
+                device::NONE
+            }
+        };
+        self.ask_tick();
+        Reply::Device { state, typed: self.usb_typed }
     }
 
     fn drain(&mut self) {
@@ -1332,6 +1486,8 @@ impl State {
                 Some(Reply::Pointed)
             }
             Gate::Pointer(_) => Some(failed(Some(Op::Pointer))),
+            Gate::Device(asked) if cap.is_none() => Some(self.device(asked)),
+            Gate::Device(_) => Some(failed(Some(Op::Device))),
             Gate::Refused(reply) => Some(reply),
         };
         if let Some(answer) = answer {
@@ -1396,6 +1552,14 @@ impl State {
                     self.reap();
                 }
                 let waits = self.protocol(&protocol, cap, from);
+                // The keys a raw program read were no line: once the mode is
+                // changed or the program has ended, and the editor holds
+                // nothing, no line holds a question back. One typed ahead in
+                // line mode stays.
+                if matches!(decoded, Ok(Request::Mode(_) | Request::Reset)) && !self.console.is_editing() {
+                    self.question.line_over();
+                    self.ask_tick();
+                }
                 if waits {
                     self.reader_lent = badge != 0;
                 }
@@ -1721,6 +1885,8 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             screen,
             keyboard,
             usb_keys,
+            question: Question::default(),
+            usb_typed: 0,
             clipboard: Clipboard::new(),
             last_line: LastLine::new(),
             pane_first: 0,
@@ -1856,6 +2022,7 @@ fn main(argument: usize) {
         // text of their own.
         if got.badge != console::protocol::KEYS_BADGE
             && got.badge != console::protocol::MOUSE_BADGE
+            && got.badge != console::protocol::DEVICE_BADGE
             && got.badge != DESK_BADGE
             && !is_window(got.badge)
             && got.message.label != STATS

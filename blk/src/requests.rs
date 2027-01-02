@@ -96,6 +96,8 @@ impl Why {
         match self {
             Why::Gone => Status::Gone,
             Why::Status(S_UNSUPP) => Status::Unsupported,
+            // Of a read, fewer bytes than asked for say nothing of the medium.
+            Why::Short if !changes => Status::Failed,
             Why::Status(S_IOERR) | Why::Short => Status::Medium(0),
             Why::Status(_) if changes => Status::Medium(0),
             Why::Status(_) | Why::Invalid => Status::Invalid,

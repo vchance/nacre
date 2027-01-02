@@ -28,6 +28,9 @@ pub enum Status {
     ReadOnly,
     /// The medium failed the request, at this logical block.
     Medium(u64),
+    /// A read was not done, and nothing says that the medium is why: the next
+    /// may pass.
+    Failed,
     /// The device is gone. A timeout retires it the same way: this driver
     /// cannot reset a function.
     Gone,

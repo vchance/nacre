@@ -530,6 +530,9 @@ pub(crate) struct Store<D> {
     /// pool is not in the middle of one.
     behind: Vec<(u64, Vec<u8>)>,
     behind_bytes: usize,
+    /// Queued writes were handed to a device and it did not take them. A read
+    /// may have done that, outside any change: the pool is failed all the same.
+    pub(crate) write_failed: bool,
     /// False only under the fuzzer, to reach the code behind the hashes.
     pub verify: bool,
     /// Nodes of the pool's tree changed and held, while a checkpoint counts
@@ -699,6 +702,7 @@ impl<D: BlockDevice> Store<D> {
             streams: Vec::new(),
             behind: Vec::new(),
             behind_bytes: 0,
+            write_failed: false,
             verify: true,
             held: 0,
             held_peak: 0,
@@ -1018,8 +1022,11 @@ impl<D: BlockDevice> Store<D> {
             let has = part.geo.addresses();
             let here = queued.iter().filter(|(address, _)| has.contains(address));
             let extents: Vec<(u64, &[u8])> = here.map(|(address, data)| (part.geo.device_block(*address), &data[..])).collect();
-            if !extents.is_empty() {
-                part.dev.write_many(&extents, false).map_err(Error::Device)?;
+            if !extents.is_empty()
+                && let Err(error) = part.dev.write_many(&extents, false)
+            {
+                self.write_failed = true;
+                return Err(Error::Device(error));
             }
         }
         Ok(())

@@ -131,6 +131,9 @@ fn main(argument: usize) {
     clocks(&mut loaded);
     random(&mut loaded);
     dive(&mut loaded);
+    // The engine runs from `PROBE` where it is (`load`) and keeps its code by address: the next load of the same bytes
+    // needs this one gone.
+    drop(loaded);
     refusal(&engine);
     overflow(&engine);
     println!("w1 all done in {} ms; heap mapped {} KiB", (clock() - start) / 1_000_000, nacre_rt::heap::mapped() / 1024);

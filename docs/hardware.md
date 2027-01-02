@@ -281,26 +281,24 @@ on (see "On the owner's laptop"), and five programs run at once, not eight.
 **The file.** The workflow `pearl-stick.yml` makes it (artifact `desk-usb-stick-kernel`), or `scripts/laptop-stick.py --full-desk-usb REVISION`.
 Copy `BOOTX64.EFI` to `EFI/BOOT/BOOTX64.EFI` on the stick. Keep an old file of that name, and an old `EFI/BOOT/NACRE.CFG`, under other names.
 
-**A USB mouse or keyboard does nothing until its port is named**, so the stick needs one short file, and getting the number takes one start:
+**No file is needed.** Start from the stick (Secure Boot off, the BitLocker recovery key saved first); the built-in keyboard works. Plug the USB mouse
+in, before or after the start. As the only mouse it is used at once, and the console says `the mouse on port N is used`.
 
-1. Start from the stick (Secure Boot off, the BitLocker recovery key saved first). The built-in keyboard works. Wait for the `>` prompt.
-2. **Now** plug the mouse in, and read the lines at the very bottom of the screen, under the grey line:
-   `root: usb: port N is not named: a mouse there needs usb-mouse=N, ...`. Note N, and which socket you used. Only these bottom lines show it, not
-   `log`. Pull it out and put it in again if it scrolled past. If the line about it says `not served, listed only` instead, Nacre cannot use this
-   mouse or receiver in any socket: take another. Only if no line comes at all after ten seconds, try another socket (the Thunderbolt sockets do not
-   work).
-3. `off`, and switch off by the power button.
-4. On the Mac, make `EFI/BOOT/NACRE.CFG` on the stick, a plain text file with one line, for the number you read: `usb-mouse=N`. A USB keyboard
-   the same way: `usb-keyboard=M`, on the same line after a space. Use **the same sockets** from now on.
+- **Another mouse**, or **a USB keyboard**, is asked about: the console says what is on which port and waits for a line typed on the built-in
+  keyboard. Type `yes` and Enter to use it (a second mouse then takes the first one's place), or only Enter for no. Only the text screen asks: with
+  windows or the space shown, press **Ctrl-\\** to see the question. It is not written into a half-typed line: clear the line with **Ctrl-U**
+  (Enter would run it). While the question is there, Ctrl-\\ and Ctrl-] do nothing: answer it first. A no holds until the next start.
+- **A wireless receiver that serves both a keyboard and a mouse**: its mouse is used at once, and you are asked about its keyboard. Say yes only if
+  you want to type on it. (Tried on an emulated controller in a host test only, never with a real receiver.) If one of the two stops while the other
+  works, pull the receiver out and put it back.
+- A line `not served, listed only` means that the mouse or receiver does not speak the simple "boot" form, which is all Nacre reads: take another.
+  If nothing at all is said after ten seconds, try another socket (the Thunderbolt sockets do not work).
+- To have a device used without the question at every start, name its port in `EFI/BOOT/NACRE.CFG` on the stick, one line:
+  `usb-mouse=N usb-keyboard=M`, with the numbers the console said, and use the same sockets from then on.
 
-**A wireless receiver that serves both a keyboard and a mouse** is one device on one port: plug it in, read N, and write
-`usb-mouse=N usb-keyboard=N` (it may say the line about the port twice, with the same N: that is normal). Both are served (tried on an emulated controller in a host test only, never with a real receiver). If one of the two
-stops while the other works, pull the receiver out and put it back. Some receivers do not speak the simple "boot" form of a keyboard or mouse,
-which is all Nacre reads: its line then says `not served, listed only`, and another one is needed.
+**Then:**
 
-**Then, with the file on the stick:**
-
-1. Start, with Secure Boot still off: with it on, the file is not read and the mouse does nothing. Before the prompt, or a moment after, the bottom lines say `the mouse moves the pointer` (and `the keyboard types`).
+1. Start, and plug in the mouse if it is not in.
 2. `run --term panes talk`, twice. **Ctrl-]** shows the two windows.
 3. Move the mouse: an arrow appears. **Is it smooth, or does it jump or lag?** Does it leave marks behind?
 4. Press on one window, then on the other: the bright frame follows, and what you type goes there. Drag the first window's title onto the second:

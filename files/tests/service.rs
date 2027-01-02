@@ -1131,11 +1131,21 @@ fn a_start_writes_nothing_until_something_must_be_durable() {
     }
     assert_eq!(device.0.borrow().writes, before);
     let clock = rig.clock();
+    let sequence = rig.service.pool_sequence();
     let parked = rig.service.request_grouped(s, 1, op::SYNC, [0; 4], &mut rig.buffer, &clock);
     assert!(matches!(parked, nacre_files::service::group::Submitted::Parked));
+    assert!(rig.service.fs().is_some_and(|fs| !fs.unsaved() && fs.durable_pending()));
     let answered = rig.service.flush(&clock);
     assert_eq!(answered[0].reply.status, status::OK);
     assert!(device.0.borrow().writes > before);
+    // The take-over made the root it opened at durable, and wrote no new one (format note, 7.3).
+    assert_eq!(rig.service.pool_sequence(), sequence);
+    assert!(rig.service.fs().is_some_and(|fs| !fs.durable_pending()));
+    let mut fs = device.after_power_cut();
+    assert_eq!(fs.info().sequence, sequence);
+    let root = fs.root();
+    let found = fs.lookup(None, &root, "f").unwrap();
+    assert_eq!(fs.read(None, &found, 0, 64).unwrap(), b"pending");
 }
 
 /// M1, through restarts of the service: each new instance reads the root the

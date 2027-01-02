@@ -453,6 +453,11 @@ pub mod answer {
     /// the caller's also answers, and which `instance_lost` takes for a replaced
     /// driver.
     pub const BAD_LIST: u32 = 10;
+    /// A read was not done for a reason that is not the medium's: the transport
+    /// got out of step, a command was not answered in time, less came than was
+    /// asked for. The device stands, and the same read may pass the next time.
+    /// Not [`MEDIUM`], which says that the block itself does not read.
+    pub const FAILED: u32 = 11;
 }
 
 /// How a client's call to the driver ended when it did not succeed, as far
@@ -482,6 +487,13 @@ pub enum Ended {
 /// device's own: never a reason to wait, and never to go on writing.
 pub const fn instance_lost(ended: Ended) -> bool {
     matches!(ended, Ended::Gone | Ended::Answered(answer::INVALID))
+}
+
+/// Whether a failed **read** says that the block itself does not read, on a
+/// device that answers. Only then is it damage of what the block holds, and to
+/// be told as that; anything else may pass the next time.
+pub const fn unread(ended: Ended) -> bool {
+    matches!(ended, Ended::Answered(answer::MEDIUM))
 }
 
 /// The pages of the session buffer `files` and `store` open: 512 KiB, one NVMe
@@ -649,6 +661,7 @@ pub fn reply_of(status: Status) -> (u32, [u64; 4]) {
         }
         Status::Gone => answer::GONE,
         Status::BadList => answer::BAD_LIST,
+        Status::Failed => answer::FAILED,
     };
     (label, words)
 }
@@ -1323,11 +1336,23 @@ mod loss_tests {
     fn only_a_replaced_driver_is_a_lost_instance() {
         assert!(instance_lost(Ended::Gone));
         assert!(instance_lost(Ended::Answered(answer::INVALID)));
-        for label in [answer::OK, answer::UNSUPPORTED, answer::FULL, answer::READ_ONLY, answer::MEDIUM, answer::GONE, answer::TIMEOUT, answer::NOT_PERMITTED] {
+        for label in [answer::OK, answer::UNSUPPORTED, answer::FULL, answer::READ_ONLY, answer::MEDIUM, answer::GONE, answer::TIMEOUT, answer::NOT_PERMITTED, answer::FAILED] {
             assert!(!instance_lost(Ended::Answered(label)), "{label}");
         }
         assert!(!instance_lost(Ended::TimedOut));
         assert!(!instance_lost(Ended::Other));
+    }
+
+    /// Nobody is told that their data is damaged for trouble that may pass.
+    #[test]
+    fn only_the_medium_says_that_a_block_does_not_read() {
+        assert!(unread(Ended::Answered(reply_of(Status::Medium(7)).0)));
+        for status in [Status::Failed, Status::Gone, Status::Invalid, Status::Unsupported, Status::Full, Status::ReadOnly, Status::BadList] {
+            assert!(!unread(Ended::Answered(reply_of(status).0)), "{status:?}");
+        }
+        for ended in [Ended::Answered(answer::TIMEOUT), Ended::Answered(answer::AGAIN), Ended::Gone, Ended::TimedOut, Ended::Other] {
+            assert!(!unread(ended), "{ended:?}");
+        }
     }
 }
 
