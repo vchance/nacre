@@ -28,7 +28,7 @@ pub(crate) struct Space {
     addresses: Vec<Range<u64>>,
     /// Those of the part that is leaving: nothing is given out of them.
     closed: Option<Range<u64>>,
-    free: Runs,
+    pub(crate) free: Runs,
     /// On every part, and how many of them on the one that is leaving.
     pub free_blocks: u64,
     closed_free: u64,
