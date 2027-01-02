@@ -28,7 +28,7 @@ use user::{
 /// at once, and a prompt must not wait on them.
 const PATIENCE: u64 = 500_000_000;
 /// How long `term` is waited for to open a window: longer than it may itself
-/// wait, three times two seconds, for the console and the screen program.
+/// wait, four times two seconds, for the console and the screen program.
 const OPENING: u64 = 10_000_000_000;
 
 const STACK: Spot = user::spot!(0x8003_0000, STACK_PAGES * 4096);

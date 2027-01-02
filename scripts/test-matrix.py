@@ -7385,10 +7385,10 @@ def save_png(picture, path):
                 + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
 
-def expected_aside(text):
-    """`text` without the shell's words for a start that a desktop's test made fail on purpose, which `PANIC` takes
-    for a machine that did not come up."""
-    return text.replace("could not start it", "")
+def expected_aside(text, seen):
+    """`text` without the shell's words for the `refused` starts that a desktop's test made fail on purpose, which
+    `PANIC` takes for a machine that did not come up. A start that fails beyond those is still seen."""
+    return text.replace("could not start it", "", seen.get("refused", 0))
 
 
 class DeskScreen:
@@ -7407,7 +7407,7 @@ class DeskScreen:
             found = ready()
             if found:
                 return found
-            if PANIC.search(expected_aside(self.output())) or self.process.poll() is not None or time.monotonic() > until:
+            if PANIC.search(expected_aside(self.output(), self.seen)) or self.process.poll() is not None or time.monotonic() > until:
                 raise OSError(f"no {what}")
             time.sleep(0.1)
 
@@ -7526,21 +7526,22 @@ def run_desk_windows(machine, name, log, timeout, session=None):
     big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(8000))
     host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
     problems = []
+    seen = {"name": name}
     deadline = time.monotonic() + timeout
     with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
         path = os.path.join(sockets, "monitor")
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
         try:
-            (session or desk_windows_session)(DeskScreen(Monitor(path, process), process, log, deadline, {"name": name}))
+            (session or desk_windows_session)(DeskScreen(Monitor(path, process), process, log, deadline, seen))
         except OSError as error:
             problems.append(str(error))
         finally:
             process.kill()
             process.wait()
     text = log_text(log)
-    if PANIC.search(expected_aside(text)):
-        problems.append(f"saw '{PANIC.search(expected_aside(text)).group(0)}'")
+    if PANIC.search(expected_aside(text, seen)):
+        problems.append(f"saw '{PANIC.search(expected_aside(text, seen)).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     problems += [f"on the host: {p}" for p in host_check(disk)]
@@ -7661,7 +7662,11 @@ def desk_text_machine():
     shell's pane, typed into, resized, scrolled back and ended; a paste of what a hostile program copied; and eight
     programs at once."""
     machine = desk_windows_machine()
-    return dict(machine, name="x86-full-desk-text", runner=functools.partial(run_desk_windows, session=desk_text_session),
+    # With less than 512 MiB free the shell has 16 MiB, which eight programs do not fit in (docs/design-ui.md 9c).
+    command = list(machine["command"])
+    command[command.index("-m") + 1] = "1G"
+    return dict(machine, command=command, name="x86-full-desk-text",
+                runner=functools.partial(run_desk_windows, session=desk_text_session),
                 note="text windows: two text programs beside the shell's pane, colours, scroll-back, a hostile paste, eight programs")
 
 
@@ -7706,6 +7711,7 @@ def desk_text_session(screen):
 
     one, two = said, said
     # A window that cannot be opened: nothing of it stays, and the next one opens. (Its number, 1, is used up.)
+    screen.seen["refused"] = 1
     keys("f9")
     time.sleep(1)
     screen.command("run --term panes talk", "no window for it")
