@@ -24,6 +24,22 @@ both. Call numbers are never reused.
   gives `SET`, with no bound, and leaves the zone.
 - The metrics bucket of number 70 is `TIME_SET`'s.
 
+**Correction, 2027-01-02** (no new version: the rule was there, and one call did
+not keep it). A thread that waits on an object is woken with `GONE` when its
+domain loses the capability it waits with. `DELETE` and `REVOKE` did that; a
+message that *moved* the capability away (`MOVE`) did not. The thread waited on,
+could take a signal or a message that was the new holder's, and when the new
+holder deleted the capability the kernel stopped on an assertion. Now a move
+does as they do, when the message is delivered:
+
+- `WAIT` and `RECEIVE` end with `GONE`, unless the domain keeps another
+  capability to the object (for `RECEIVE`, one with that right);
+- a `SEND` or `CALL` still queued through the moved capability ends with `GONE`;
+- a `REPLY_RECEIVE` whose answer moves away the endpoint it receives from
+  answers `GONE`; the answer is delivered;
+- a thread that receives with a reply object that is moved away goes on: whoever
+  holds the reply object answers.
+
 ## 6.0 (2026-12-31): printing needs a capability
 
 **Approved by the owner 2026-12-31:** "Printing through the kernel needs a

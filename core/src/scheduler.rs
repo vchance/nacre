@@ -975,6 +975,11 @@ pub struct Global<H: Host> {
     /// before it answers: it empties this before the release it means, and
     /// looks after.
     queued: Option<Owed>,
+    /// What a message of this hold moved out of a domain that its threads may
+    /// wait on, and the domain (`transfer`): looked at once no object is
+    /// locked (`wake_moved`), and empty between holds. One call delivers at
+    /// most an answer and a message.
+    moved: [Option<(usize, Capability)>; 2 * CAPS],
 }
 
 /// No place: the end of a ring.
@@ -1197,6 +1202,7 @@ macro_rules! scheduler_body {
                 map_step: MAP_PAGES,
                 tree_fan: PageTree::<H>::FAN_LOG,
                 queued: None,
+                moved: [None; 2 * CAPS],
             }),
             endpoint_slots: Slots::new(),
             notification_slots: Slots::new(),
@@ -2409,7 +2415,9 @@ impl<H: Host> Scheduler<H> {
             // What an answer to a fault, or the loss of a capability, asks
             // for, now that no object is locked. It may end the caller.
             if let Held::Slow(lock) = &mut held {
-                lock.view().settle();
+                let mut locked = lock.view();
+                locked.wake_moved();
+                locked.settle();
                 if !self.thread(i).is(id) {
                     return Flow::Ended;
                 }
@@ -3029,6 +3037,7 @@ impl<H: Host> Scheduler<H> {
             locked.g.pending.iter().all(Option::is_none),
             "a fault was left unsettled"
         );
+        assert!(locked.g.moved.iter().all(Option::is_none), "a move was left unlooked at");
         for i in 0..MAX_THREADS {
             let (alive, thread_state, armed, flags, fault, dying) = {
                 let thread = self.thread(i);
@@ -4884,6 +4893,12 @@ impl<H: Host> Locked<'_, '_, H> {
                 // counted, and the endpoint never sees a moment with none.
                 self.tables[from].remove(transfer.slot as usize);
                 self.note_ports(from, source.kind);
+                // The sender's domain may have a thread that waits on it. Not
+                // woken here: the objects of this message are locked.
+                if from != to && matches!(source.kind, Kind::Endpoint | Kind::Notification) {
+                    let free = self.g.moved.iter_mut().find(|entry| entry.is_none());
+                    *free.expect("two messages a call") = Some((from, source));
+                }
                 source
             } else {
                 // A dead one arrives dead: there is nothing to hold.
@@ -4911,6 +4926,18 @@ impl<H: Host> Locked<'_, '_, H> {
             landed[k] = Some(slot as u64);
         }
         pack_slots(landed)
+    }
+
+    /// Ends the waits of threads whose domain has just moved away what they
+    /// wait on, as a `DELETE` of it would (`wake_unheld`), the caller's among
+    /// them if its own answer did. In the hold of the move, which has every
+    /// table, so that no thread of the domain begins such a wait meanwhile.
+    fn wake_moved(&mut self) {
+        for entry in 0..self.g.moved.len() {
+            if let Some((from, capability)) = self.g.moved[entry].take() {
+                self.wake_unheld(from, &capability);
+            }
+        }
     }
 
     /// `MAP`: `MAP_INTO` of the caller's own domain, with the read right and,

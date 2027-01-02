@@ -1409,6 +1409,11 @@ pub mod info {
     /// goes with the capability (version 3.0; before, it was unmapped): the
     /// receiver's `REVOKE` of it removes those mappings, and its `DELETE`
     /// leaves them to the capability it was derived from.
+    /// A thread of the sender's domain that waits on the object (`WAIT`,
+    /// `RECEIVE`) is woken with `status::GONE` when the message is delivered,
+    /// unless the domain keeps another capability to wait with; one whose own
+    /// message is queued through the moved capability, always. So with
+    /// `DELETE` and `REVOKE`, whoever holds the object then.
     pub const MOVE: u64 = 1 << 32;
     /// Received: a reply is expected, through the reply object.
     pub const CALLED: u64 = 1 << 33;
