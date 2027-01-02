@@ -37,6 +37,9 @@ mod report;
 #[cfg_attr(all(feature = "usb-write", not(feature = "usb-write-test")), path = "usbsaver.rs")]
 #[cfg_attr(not(all(feature = "usb-write", not(feature = "usb-write-test"))), path = "usbreader.rs")]
 mod saver;
+#[cfg(not(feature = "usb-report"))]
+#[path = "usbask.rs"]
+mod ask;
 #[path = "usbkbd.rs"]
 mod kbd;
 #[cfg(not(feature = "usb-report"))]
@@ -245,18 +248,6 @@ pub fn there(control: u64) -> bool {
         .any(|f| f.class == CLASS && f.reason == 0 && confined(f.quality & (CONFINED | WEAKER | TRUSTED)))
 }
 
-/// Whether the boot options name a mouse's port.
-#[cfg(not(feature = "usb-report"))]
-pub fn mouse_named(boot: &Boot) -> bool {
-    matches!(nacre_usb::options::parse(boot.image("options")).mouse, Ok(Some(_)))
-}
-
-/// Whether the boot options name a keyboard's port.
-#[cfg(not(feature = "usb-report"))]
-pub fn keyboard_named(boot: &Boot) -> bool {
-    matches!(nacre_usb::options::parse(boot.image("options")).keyboard, Ok(Some(_)))
-}
-
 /// Claims a controller and supervises it, with no console to type into;
 /// returns when USB is given up.
 #[cfg(not(feature = "usb-report"))]
@@ -299,15 +290,16 @@ pub fn serve(
     #[cfg_attr(not(feature = "usb-crash-test"), allow(unused_mut))]
     let mut keyboard = match (options.keyboard, console) {
         (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console, false)?),
-        (Err(refused), _) => {
+        (Err(refused), console) => {
             println!("root: usb: {}", refused.sentence());
-            None
+            console.map(|console| kbd::KeyboardPort::new(0, console, false)).transpose()?
         }
         (Ok(Some(_)), None) => {
             println!("root: usb: usb-keyboard= is given, but there is no shell here to type into");
             None
         }
-        _ => None,
+        // None is named: one on any port may still be taken (`usbask.rs`).
+        (Ok(None), console) => console.map(|console| kbd::KeyboardPort::new(0, console, false)).transpose()?,
     };
     // Test only: this program ends once the keyboard types, and what it
     // started is to run on.
@@ -320,14 +312,15 @@ pub fn serve(
     // nothing of one.
     let mouse = match (options.mouse, pointer) {
         (Ok(Some(port)), Some(console)) => Some(kbd::KeyboardPort::new(port.word(), console, true)?),
-        (Err(refused), Some(_)) => {
+        (Err(refused), Some(console)) => {
             println!("root: usb: {}", refused.sentence());
-            None
+            Some(kbd::KeyboardPort::new(0, console, true)?)
         }
         (Ok(Some(_)), None) if typing => {
             println!("root: usb: usb-mouse= is given, but this kernel has no USB mouse");
             None
         }
+        (Ok(None), Some(console)) => Some(kbd::KeyboardPort::new(0, console, true)?),
         _ => None,
     };
     let adapter = match options.net {
@@ -523,15 +516,19 @@ impl List<'_> {
                         _ => {}
                     }
                 }
-                if record.verdict == verdict::PORT_NOT_NAMED && self.typing && self.mice {
+                let unnamed = matches!(
+                    record.verdict,
+                    verdict::PORT_NOT_NAMED | verdict::UNNAMED_KEYBOARD | verdict::UNNAMED_MOUSE
+                );
+                if unnamed && self.typing && self.mice {
                     // Short, and said last: the strip under the screen is all a person has to read it from.
                     println!(
-                        "root: usb: port {0} is not named: a mouse there needs usb-mouse={0}, a keyboard usb-keyboard={0}",
+                        "root: usb: port {0} is not named (usb-mouse={0} or usb-keyboard={0} would name it)",
                         record.path()
                     );
-                } else if record.verdict == verdict::PORT_NOT_NAMED && self.typing {
+                } else if unnamed && self.typing {
                     println!(
-                        "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
+                        "root: usb: port {0}: a keyboard or adapter on a port that is not named \
                          (usb-keyboard={0} in the boot options names a keyboard's port)",
                         record.path()
                     );
@@ -565,7 +562,7 @@ fn print(r: &Record) {
         verdict::NCM => "CDC-NCM adapter, bound",
         verdict::HUB => "hub, bound",
         verdict::NOT_SERVED => "not served, listed only",
-        verdict::PORT_NOT_NAMED => "port not named, listed only",
+        verdict::PORT_NOT_NAMED | verdict::UNNAMED_KEYBOARD | verdict::UNNAMED_MOUSE => "port not named, listed only",
         verdict::MOUSE => "mouse, bound",
         verdict::SECOND => "second of its kind, listed only",
         verdict::PART => "part of the adapter",

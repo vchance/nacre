@@ -4,8 +4,8 @@
 //! |---|---|
 //! | Hub | always; `xhci` walks it, no program gets it |
 //! | Mass storage, SCSI, bulk-only | on every port but the one named for an adapter |
-//! | Boot keyboard | only on the port the owner named |
-//! | Boot mouse | only on the port the owner named |
+//! | Boot keyboard | only on the port named for it: the owner's, or the one [`crate::ask`] gives |
+//! | Boot mouse | the same |
 //! | CDC network adapter (ECM, NCM) | only on the port the owner named |
 //! | Anything else | never |
 //!
@@ -421,6 +421,8 @@ pub enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bindings {
     entries: [Option<(u8, Outcome)>; INTERFACES_MAX],
+    /// Beside each entry: what it would be, if its port were named.
+    unnamed: [Option<Kind>; INTERFACES_MAX],
 }
 
 impl Bindings {
@@ -435,6 +437,13 @@ impl Bindings {
         self.iter().find(|&(n, _)| n == number).map(|(_, o)| o)
     }
 
+    /// What the interface of this number would be bound as on a named port,
+    /// where [`Why::PortNotNamed`] is all that keeps it from that.
+    pub fn unnamed(&self, number: u8) -> Option<Kind> {
+        let at = self.iter().position(|(n, _)| n == number)?;
+        self.unnamed.get(at).copied().flatten()
+    }
+
     /// Something is bound.
     pub fn any_bound(&self) -> bool {
         self.iter().any(|(_, o)| matches!(o, Outcome::Bound(_)))
@@ -445,7 +454,8 @@ impl Bindings {
 pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Named) -> Bindings {
     let mut entries = [None; INTERFACES_MAX];
     let mut taken = [false; 5];
-    for (&number, to) in config.numbers().iter().zip(entries.iter_mut()) {
+    let mut unnamed = [None; INTERFACES_MAX];
+    for ((&number, to), kind) in config.numbers().iter().zip(entries.iter_mut()).zip(unnamed.iter_mut()) {
         let outcome = match function(device, config, number) {
             None => Outcome::Listed(Why::NotServed),
             Some(grant) => {
@@ -461,6 +471,7 @@ pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Nam
                 if !allowed && grant.kind == Kind::Storage {
                     Outcome::Listed(Why::AdaptersPort)
                 } else if !allowed {
+                    *kind = Some(grant.kind);
                     Outcome::Listed(Why::PortNotNamed)
                 } else if core::mem::replace(&mut taken[slot], true) {
                     Outcome::Listed(Why::Second)
@@ -471,7 +482,7 @@ pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Nam
         };
         *to = Some((number, outcome));
     }
-    let mut out = Bindings { entries };
+    let mut out = Bindings { entries, unnamed };
     for (number, outcome) in out.iter() {
         let Outcome::Bound(grant) = outcome else {
             continue;
