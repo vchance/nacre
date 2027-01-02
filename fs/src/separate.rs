@@ -715,3 +715,93 @@ fn erase<D: BlockDevice>(dev: &mut D, geo: &Geometry) -> Result<(), DeviceError>
     }
     dev.flush()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::format::NODE_BLOCKS;
+    use crate::{Durability, FileFlags, FormatOptions, OpenOptions, Retention};
+    extern crate std;
+
+    const PIECE: u64 = BLOCK as u64;
+
+    /// A part with 4,800 blocks to move, and another whose free space is mostly
+    /// single blocks, 6,000 of them: the free table has many leaves.
+    fn scattered() -> Vec<Vec<u8>> {
+        let mut fs = Fs::format(MemDevice::new(5400), FormatOptions { retention: Retention::NONE, ..FormatOptions::default() }).unwrap();
+        let root = fs.root();
+        let chunks = |fs: &mut Fs<MemDevice>, name: &str, chunks: &mut dyn Iterator<Item = u64>, byte: u8| {
+            let mut left = true;
+            while left {
+                let mut txn = fs.begin();
+                let file = match fs.lookup(Some(&mut txn), &root, name) {
+                    Ok(file) => file,
+                    Err(_) => fs.create_file_flagged(&mut txn, &root, name, 12, FileFlags::NO_HISTORY).unwrap(),
+                };
+                let some: Vec<u64> = chunks.take(400).collect();
+                left = some.len() == 400;
+                for n in some {
+                    fs.write(&mut txn, &file, n * PIECE, &[byte; BLOCK]).unwrap();
+                }
+                fs.commit(txn, Durability::Durable).unwrap();
+            }
+        };
+        let mut txn = fs.begin();
+        for n in 0..200 {
+            fs.create_file(&mut txn, &root, &std::format!("s{n}")).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        chunks(&mut fs, "left", &mut (0..4800), 1);
+        fs.set_smallest_part(256);
+        fs.join(MemDevice::new(22000), [2; 16]).unwrap();
+        chunks(&mut fs, "holes", &mut (0..12000), 2);
+        chunks(&mut fs, "holes", &mut (0..12000).step_by(2), 3);
+        fs.mature().unwrap();
+        assert!(fs.check().unwrap().ok());
+        fs.into_devices().into_iter().map(MemDevice::into_image).collect()
+    }
+
+    /// What a move has taken since the last root costs the next one nodes of the
+    /// free table, whoever makes it. So a removal that comes between two steps
+    /// asks for them too, and is refused where they are not there: a checkpoint
+    /// that runs out part of the way fails the pool.
+    #[test]
+    fn what_a_move_has_taken_is_asked_for_with_every_change() {
+        let images = scattered();
+        let (mut done, mut refused) = (0, 0);
+        for places in 0..60u64 {
+            let devices = images.iter().cloned().map(MemDevice::from_image).collect();
+            let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+            let (root, id) = (fs.root(), fs.parts()[0].id);
+            fs.separate(&id).unwrap();
+            while fs.leaving.pieces < 3500 {
+                assert_eq!(fs.move_some(Slice { blocks: 64, pieces: 64 }), Ok(Moving::More));
+            }
+            assert!(fs.leaving.nodes > 12, "{} leaves", fs.leaving.nodes);
+            // So many places for nodes and no more, if that is enough for the
+            // checkpoint that is due.
+            let space = &mut fs.st.space;
+            let mut taken: Vec<u64> = core::iter::from_fn(|| space.alloc(NODE_BLOCKS)).collect();
+            for at in taken.drain(..places as usize) {
+                space.release(at, NODE_BLOCKS).unwrap();
+            }
+            if !fs.room_for_checkpoint(0).unwrap() {
+                continue;
+            }
+            let mut txn = fs.begin();
+            fs.remove(&mut txn, &root, "s7").unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{places} places: {e:?}"));
+                    done += 1;
+                }
+                Err(Error::NoSpace) => refused += 1,
+                Err(e) => panic!("{places} places: {e:?}"),
+            }
+            assert!(!fs.info().failed, "{places} places");
+        }
+        std::println!("{done} done, {refused} refused");
+        assert!(done > 5, "{done} done, {refused} refused");
+    }
+}
