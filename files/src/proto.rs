@@ -333,8 +333,9 @@ pub mod op {
     pub const MAP_STAT: u32 = 31;
     /// [map, 0, 0, 0] discards the map and any private changes.
     pub const UNMAP: u32 = 32;
-    /// [read-only flag, the new driver's instance, 0, 0] and one capability,
-    /// the new range: **only on [`super::REWIRE_BADGE`]**, the root task's.
+    /// [read-only flag, the new driver's instance, 0, 0] and the new range of
+    /// each partition of the volume, in the order they were given at the start
+    /// (one capability for a volume of one): **only on [`super::REWIRE_BADGE`]**, the root task's.
     /// The driver the pool was on was replaced: the service re-opens it on the
     /// new range, flushes, opens the pool again in place (the generation goes
     /// up, open transactions are gone, sessions and handles stay) and answers

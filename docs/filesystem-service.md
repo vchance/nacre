@@ -216,6 +216,13 @@ request alone".
 | 39 | `GONE` | folder, commit to ask with or 0, bytes of the name to start after | that name | entries, bytes, commit to ask with next or 0, generation | last commit (8), size (8), kind (1), name length (1), 6 zero, name, for each |
 | 41 | `COMPARE` | folder, commit a, commit b or 0 for now, lengths | path in a, path in b, name to start after | entries, bytes, more, generation | folder in a (8), folder in b (8), length of the last name looked at (1), 3 zero, that name; then the entries |
 | 42 | `WRITER` | the root folder (`HISTORY`) | | sequence, flags (1 this start, 2 written here, 4 rolled back, 8 read only), wall seconds, generation | the pool identifier (16), the boot identifier of the writer of the newest root (16), its wall seconds (8) |
+| 43 | `PARTS` | | | bytes, free blocks, blocks for data, generation | identifier (16), where it begins on the drive in bytes or all ones (8), blocks (8), blocks still to move (8), state (8), for each partition |
+
+`PARTS` says which partitions the volume is made of (`docs/design-strands.md`
+7.5), and is what the shell's `parts` prints. The state is the one in the
+volume's root (1 in use, 2 leaving, 3 empty, 4 out), or 0 for a partition that
+has a label of the volume and is no part of it. Who may ask it is as for
+`VOLUME`.
 
 `COMPARE` answers the names of one folder that differ between two commits, or
 between a commit and now, and every name that is a folder: for each side kind,
