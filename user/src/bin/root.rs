@@ -2481,7 +2481,7 @@ fn virtio_steps(
     signal(go).map_err(|_| "could not release the range client")?;
     wait_ended(bound, "the range client did not end")?;
     // Its sessions, the file service's first and the storage manager's go with
-    // their programs: each would hold one of the driver's four places (and a
+    // their programs: each would hold one of the driver's places (and a
     // dead client's buffer) for the driver's life. The supervisor retries what
     // fails here.
     for badge in nacre_blk::FIRST_START_BADGES {
