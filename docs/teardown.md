@@ -252,14 +252,16 @@ up. "First" is the hold that marks it; no call can name it from then on.
 | Reply | Answering | the first: none is derived from it |
 
 What `MAP_INTO` put in other domains from the capability does not end: it goes
-to the capability it was derived from, in the first hold that leaves no mapping
-in the way.
+to the capability it was derived from, or to nobody if there is none, in the
+first hold that leaves no mapping in the way.
 
 A hold that leaves children may drop the last reference to a large memory
 object, if those children are all dead. Its pages are freed by the next holds,
 before anything else, and the call answers when they are free
 (`Deletion::owed`; `tests/regions.rs`
-`a_delete_in_steps_answers_when_the_memory_it_let_go_of_is_free`).
+`a_delete_in_steps_answers_when_the_memory_it_let_go_of_is_free`). Only the
+call that let go of it waits: another `DELETE` of the slot, after that thread
+was stopped, may answer while the pages are still charged.
 
 A call, or a fault that a fault handler has taken, waits for its reply object,
 which the `DELETE` does not touch: it can still be answered
