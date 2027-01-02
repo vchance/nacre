@@ -453,7 +453,12 @@ impl Kept {
                 match fs.move_some(Slice { blocks: 7, pieces: 4 }) {
                     Ok(Moving::More) => {}
                     Ok(Moving::Done) => break,
-                    Ok(other) => return Err(format!("{other:?}")),
+                    Ok(other) => {
+                        let room = fs.room_to_separate(&id);
+                        let why = format!("{other:?} at step {n}: {:?}, {room:?}, {:?}, {:?}", fs.separation(), fs.parts(), fs.info());
+                        let report = fs.check().map(|report| (report.free_blocks, report.waiting_blocks, report.moved_blocks, report.errors));
+                        return Err(format!("{why}, {report:?}, {} commits", fs.commits().map_or(0, |commits| commits.len())));
+                    }
                     Err(e) => return went(e),
                 }
                 adds_up(&mut fs).map_err(|e| format!("after step {n}: {e}"))?;
