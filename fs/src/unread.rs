@@ -207,11 +207,19 @@ impl<D: BlockDevice> Fs<D> {
         if naming.bad != bad {
             *naming = Naming { bad, ..Naming::default() };
         }
-        let nodes = nodes << naming.grown;
+        let nodes = nodes.saturating_mul(1 << naming.grown);
         match naming.stage {
             Stage::Blocks => self.find_unread(naming, nodes)?,
             Stage::Names(commit) => self.name_found(naming, commit, nodes)?,
-            Stage::Folders => self.name_folder(naming)?,
+            Stage::Folders => {
+                // For a folder two paths are read, which are a few nodes.
+                for _ in 0..nodes.div_ceil(4) {
+                    self.name_folder(naming)?;
+                    if naming.stage != Stage::Folders {
+                        break;
+                    }
+                }
+            }
             Stage::Ready => {}
         }
         Ok(naming.stage == Stage::Ready)
