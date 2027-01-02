@@ -105,20 +105,61 @@ fn a_typed_name_is_one_volume_or_none() {
     assert_eq!(find(&volumes, &first), Found::One(0));
     assert_eq!(find(&volumes, &first.to_lowercase()), Found::One(0));
     assert_eq!(find(&volumes, &name(&volumes, 1).unwrap().to_string()), Found::One(1));
-    // A label alone is never enough: with another stick in, the line would
-    // mean that one.
-    assert_eq!(find(&volumes, "nacre"), Found::Meant(0));
-    assert_eq!(find(&volumes, "NACRE"), Found::Meant(0));
-    for unknown in ["", "nacre-", "nacr", "NACRE-0000", "a", "-", "NACRE+1"] {
+    // A label alone is the short form of the one volume that has it (read and eject only: the shell asks for the whole name to change
+    // something); with another stick in that has the label too, it is no name.
+    assert_eq!(find(&volumes, "nacre"), Found::Short(0));
+    assert_eq!(find(&volumes, "NACRE"), Found::Short(0));
+    assert_eq!(find(&volumes, "photos"), Found::Short(1));
+    for unknown in ["", "a", "-", "NACRE+1", "xyz"] {
         assert_eq!(find(&volumes, unknown), Found::Unknown, "{unknown}");
     }
-    assert_eq!(find(&[], &first), Found::Unknown);
+    // A mistyped name is a guess, and only of a volume that is there.
+    assert_eq!(find(&volumes, "nacr"), Found::Meant(0));
+    assert_eq!(find(&volumes, "naacre"), Found::Meant(0));
+    assert_eq!(find(&volumes, "narce"), Found::Meant(0));
+    assert_eq!(find(&volumes, "nacre-"), Found::Meant(0));
+    assert_eq!(find(&volumes, "phot0s"), Found::Meant(1));
+}
+
+#[test]
+fn a_name_is_also_guessed_from_letters_that_look_alike_and_never_acted_on() {
+    let volumes = [called("pearl", fat(7, None)), called("other", fat(9, None))];
+    let full = name(&volumes, 0).unwrap().to_string();
+    assert_eq!(find(&volumes, &full), Found::One(0));
+    // `D` read as `0`, `O` as `0`, `0` as `O`, `8` as `B`, `5` as `S`, `1` as `I`, `2` as `Z`, in the digits and in the label.
+    let digits = &full["PEARL-".len()..];
+    for (from, to) in [('D', '0'), ('0', 'D'), ('0', 'O'), ('8', 'B'), ('B', '8'), ('5', 'S'), ('S', '5'), ('1', 'I'), ('I', '1'), ('2', 'Z'), ('Z', '2')] {
+        if let Some(at) = digits.find(from) {
+            let mut typed = format!("PEARL-{digits}");
+            typed.replace_range(6 + at..6 + at + 1, &to.to_string());
+            assert_eq!(find(&volumes, &typed), Found::Meant(0), "{typed} for {full}");
+        }
+    }
+    // One character of the digits missing or wrong.
+    assert_eq!(find(&volumes, &full[..full.len() - 1]), Found::Meant(0));
+    // Two wrong characters are no guess; nor is a name that only some other volume is near.
+    let far = format!("{}GG", &full[..full.len() - 2]);
+    assert_eq!(find(&volumes, &far), Found::Unknown);
+    assert_eq!(find(&volumes, "zzzzz"), Found::Unknown);
+    // No guess from two volumes' names at once.
+    let both = [called("aaaa", fat(1, None)), called("aaab", fat(2, None))];
+    assert_eq!(find(&both, "aaac"), Found::Unknown);
+}
+
+#[test]
+fn a_short_label_is_no_name_when_another_volume_begins_so() {
+    let volumes = [called("pearl", fat(7, None)), called("pearl2", fat(9, None))];
+    assert_eq!(find(&volumes, "pearl"), Found::Clash(0, 1));
+    assert_eq!(find(&volumes, "PEARL2"), Found::Short(1));
+    assert_eq!(find(&volumes, "pea"), Found::Unknown);
+    assert_eq!(find(&[], "pearl"), Found::Unknown);
 }
 
 #[test]
 fn a_label_that_two_have_means_neither() {
     let volumes = [called("A", fat(7, None)), called("A", fat(9, None))];
-    assert_eq!(find(&volumes, "a"), Found::Unknown);
+    // Nothing is done, and both are named in full by the answer (`Clash`).
+    assert_eq!(find(&volumes, "a"), Found::Clash(0, 1));
 }
 
 #[test]
@@ -195,4 +236,21 @@ fn a_volume_with_the_identifier_of_another_is_its_twin_in_either_order() {
     assert!(!twin(&[], 0));
     // A stick's pool has the name the same pool had before sticks had a kind of their own.
     assert_eq!(said(&[named(stick, b"")]), said(&[named(pool, b"")]));
+}
+
+#[test]
+fn a_name_with_its_digits_is_never_the_short_form_of_a_label_that_looks_like_it() {
+    // A stick whose LABEL is another volume's made name.
+    let real = called("pearl", fat(7, None));
+    let whole = name(&[real], 0).unwrap().to_string();
+    let evil = called(&whole, fat(99, None));
+    // The real one is out: what was typed is a guess at most, never the evil stick taken for it.
+    assert_eq!(find(&[evil], &whole), Found::Meant(0));
+    assert_eq!(find(&[evil], &whole.to_lowercase()), Found::Meant(0));
+    // It is there: its name is its name.
+    assert_eq!(find(&[real, evil], &whole), Found::One(0));
+    // Nor a name with its mark.
+    assert_eq!(find(&[evil], &format!("{whole}+1")), Found::Unknown);
+    // A label that is not of that form is still the short form.
+    assert_eq!(find(&[called("trip-2024x", fat(5, None))], "trip-2024x"), Found::Short(0));
 }

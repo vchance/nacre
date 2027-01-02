@@ -162,7 +162,7 @@ impl Jobs {
         let (sources, interrupt) = (self.sources(), self.interrupt);
         let (place, volume) = match (at.volume, self.default.as_ref()) {
             (Some(name), _) => {
-                let place = self.with_names(|_, names| volumes::place(sources, names, name, at.path, interrupt, &mut Quiet));
+                let place = self.with_names(|_, names| volumes::place(sources, names, name, at.path, false, interrupt, &mut Quiet));
                 (place.ok(), Some(String::from(name)))
             }
             (None, Some(chosen)) => {
