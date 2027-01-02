@@ -20177,7 +20177,8 @@ def run_full_undo(machine, name, log, timeout):
 
 
 # `join` while everything runs (docs/design-strands.md 7.1, stage S5): a volume of 32 MiB and a partition of 80 MiB beside it.
-JOIN_BIG = 40 << 20
+# A file that is copied twice: the stick it comes from has 33 MB, and both are more than the volume had before.
+JOIN_BIG = 20 << 20
 # Writes and reads back twenty files round after round, with one held open from before, until it finds /in/stop; a round's number
 # is in /in/rounds.
 JOIN_LIVE = (b'local k=assert(io.open("/in/keep","r")) local n=0 '
@@ -20194,7 +20195,7 @@ def full_join_machines():
     return [
         dict(full_nvme_machine("x86-full-shell-join", "full", "join",
                                "a partition joins the volume at the shell while a program writes and reads: the program runs on with "
-                               "the file it had open, a file larger than the first partition is copied, a run from before is "
+                               "the file it had open, more is copied than the first partition holds, a run from before is "
                                "undone, and all of it is there after a restart"), runner=run_full_join, c=True, libs=False, timeout=900),
         dict(full_nvme_machine("x86-full-shell-join-kill", "fullcrash", "join-kill",
                                "the disk's driver and the file service ended in the middle of a joining: the volume has the partition "
@@ -20307,7 +20308,8 @@ def run_full_join(machine, name, log, timeout):
         after = rounds(b)
         b.wait(lambda: rounds(b) > after + 2, "the program's next rounds")
         print(f"{name}: the program was at round {before} before, {after} after", flush=True)
-        long_line(b, "copy VOLUME-0000:BIG.BIN big", f"copied {JOIN_BIG} bytes")
+        for copy in ("big", "big2"):
+            long_line(b, f"copy VOLUME-0000:BIG.BIN {copy}", f"copied {JOIN_BIG} bytes")
         b.answered("write in/stop now", "wrote 4 bytes")
         for _ in range(60):
             b.answered("show in/keep", "held")
@@ -20331,7 +20333,7 @@ def run_full_join(machine, name, log, timeout):
     problems = join_boot(machine, name, log, timeout, disk, "joined", "full", first, texts, more_files=files) or joined_check(disk, "joined")
     if not problems:
         problems = join_boot(machine, name, log, timeout, disk, "after a restart", "full", second, texts) + joined_check(disk, "after a restart")
-        for path, data in (("big", big), ("last", b"both\n")):
+        for path, data in (("big", big), ("big2", big), ("last", b"both\n")):
             if strand_host(disk, "cat", path).stdout != data:
                 problems.append(f"on the host {path} is not what was written")
     if not problems:
