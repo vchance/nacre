@@ -170,6 +170,63 @@ pub fn net_ncm() -> Set {
     )
 }
 
+/// A configuration of value `value` with `interfaces` interfaces: the
+/// descriptors of `body` after a header that says their length.
+fn whole(value: u8, interfaces: u8, body: &str) -> Vec<u8> {
+    let body = hex(body);
+    let [low, high] = (9 + body.len() as u16).to_le_bytes();
+    let mut out = vec![9, 2, low, high, interfaces, value, 0, 0xa0, 0x3e];
+    out.extend(body);
+    out
+}
+
+/// A SuperSpeed adapter shaped like the ASIX AX88179B, in its second
+/// configuration, CDC NCM. **Only this much is from the real device's
+/// descriptors:** the ids 0b95:1790, SuperSpeed, and CDC NCM in the
+/// configuration of value 2. **All else is assumed**, by hand from USB3 9.6
+/// and NCM 5: class 0 in the device descriptor, the release and string
+/// numbers, that there are two configurations, the interface association,
+/// interfaces 0 and 1, the endpoint addresses 0x81, 0x82 and 0x03, an
+/// interrupt endpoint of 16 bytes, bursts of 16 packets, data setting 0 with
+/// no endpoint, the MAC in string 3, a largest segment of 1514, and
+/// `bmNetworkCapabilities` of 0.
+pub fn net_ax88179b_assumed() -> Set {
+    Set {
+        name: "NCM at SuperSpeed, shaped like the AX88179B",
+        speed: Speed::Super,
+        device: hex("12010003 00000009 950b9017 0001 010203 02"),
+        config: whole(
+            2,
+            2,
+            "080b0002020d0000
+             0904000001020d0000
+             0524001001
+             0524060001
+             0d240f0300000000ea05000000
+             06241a000100
+             0705810310000b 063000001000
+             09040100000a000100
+             09040101020a000100
+             07058202000400 06300f000000
+             07050302000400 06300f000000",
+        ),
+    }
+}
+
+/// The first configuration of [`net_ax88179b_assumed`], of value 1. **All of
+/// it is assumed**: that it is vendor-specific is what the datasheet of the
+/// AX88179A suggests, and its endpoints are a guess.
+pub fn ax88179b_vendor_assumed() -> Vec<u8> {
+    whole(
+        1,
+        1,
+        "0904000003ffff0000
+         0705810308000b 063000000800
+         07058202000400 06300f000000
+         07050302000400 06300f000000",
+    )
+}
+
 /// A disk and a keyboard in one device, by hand.
 pub fn composite() -> Set {
     set(

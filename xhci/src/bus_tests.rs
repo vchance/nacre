@@ -945,6 +945,48 @@ fn a_network_adapter_selects_its_data_interface() {
     assert_eq!(rig.ask(s, select(1)), (Status::Ok, 0));
 }
 
+/// Shaped like the ASIX AX88179B; what of it is assumed is said at its
+/// descriptors.
+#[test]
+fn an_ncm_adapter_at_superspeed() {
+    let named = Named {
+        net: PortPath::root(SS),
+        ..Named::default()
+    };
+    let mut rig = rig_named(Fake::for_bus(), named);
+    let set = sets::net_ax88179b_assumed();
+    let device = Device {
+        speed_id: 4,
+        descriptor: set.device,
+        configs: vec![sets::ax88179b_vendor_assumed(), set.config],
+        ..Device::default()
+    };
+    let s = rig.session(SS, device, 0);
+    assert_eq!(rig.fake.dev(SS).configuration, 2);
+    let info = *rig.bus.device(rig.id(SS)).unwrap();
+    let Some(Bound::Bound(grant)) = info.bindings.unwrap().get(0) else {
+        panic!("{info:?}");
+    };
+    assert_eq!(grant.kind(), Kind::Ncm);
+    let select = Request::Control {
+        setup: Setup::set_interface(1, 1),
+        offset: 0,
+    };
+    assert_eq!(rig.ask(s, select), (Status::Ok, 0));
+    // A short block, a packet of no bytes, and one of the largest size.
+    for length in [2048, 0, 16384] {
+        rig.fake.dev(SS).inbox.entry(0x82).or_default().push_back(pattern(length));
+        assert_eq!(rig.ask(s, input(0x82, 0, 16384)), (Status::Ok, length as u32));
+    }
+    for length in [1025, 16384, 0] {
+        assert_eq!(rig.ask(s, output(0x03, 0, length)), (Status::Ok, length));
+    }
+    assert_eq!(rig.fake.dev(SS).sent[&3], [1025, 16384, 0]);
+    // A notification of a speed fills the interrupt packet.
+    rig.fake.dev(SS).inbox.entry(0x81).or_default().push_back(pattern(16));
+    assert_eq!(rig.ask(s, input(0x81, 0, 16)), (Status::Ok, 16));
+}
+
 #[test]
 fn a_selection_stops_an_endpoint_a_failed_clear_left_halted() {
     let mut rig = rig();

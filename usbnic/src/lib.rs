@@ -42,7 +42,7 @@
 //! for, and a larger frame it sends is dropped. NCM blocks are of 16 bits
 //! only, which every NCM function has (`NCM` 3.5), and at most
 //! [`ncm::BLOCK_MAX`] bytes each way. Datagrams carry no CRC (`NCM` 7.2).
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -53,6 +53,8 @@ pub mod ncm;
 pub mod notify;
 pub mod strings;
 
+#[cfg(test)]
+mod ax_tests;
 #[cfg(test)]
 mod engine_tests;
 #[cfg(test)]
