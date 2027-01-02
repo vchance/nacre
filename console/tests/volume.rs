@@ -152,7 +152,7 @@ fn a_short_label_is_no_name_when_another_volume_begins_so() {
     assert_eq!(find(&volumes, "pearl"), Found::Clash(0, 1));
     assert_eq!(find(&volumes, "PEARL2"), Found::Short(1));
     assert_eq!(find(&volumes, "pea"), Found::Unknown);
-    assert_eq!(find(&[], &first), Found::Unknown);
+    assert_eq!(find(&[], "pearl"), Found::Unknown);
 }
 
 #[test]
