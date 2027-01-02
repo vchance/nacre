@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, UNIT, VolumeRecord};
+use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, VolumeRecord};
 use nacre_fs::model::observe;
 use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, OpenOptions, Retention, Stamp, WallClock};
 
@@ -20,10 +20,13 @@ use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDev
 const ROOT_USED: usize = 1280;
 
 struct Base {
-    image: Vec<u8>,
+    /// Each part's, and where its addresses begin.
+    images: Vec<Vec<u8>>,
+    firsts: Vec<u64>,
     runs: Vec<LiveRun>,
-    /// The newest root's slot, in ring A and in ring B.
-    roots: [usize; 2],
+    sequence: u64,
+    /// Of each part, the newest root's slot, in ring A and in ring B.
+    roots: Vec<[usize; 2]>,
     /// What the head reads as.
     tree: std::collections::BTreeMap<String, nacre_fs::model::Entry>,
 }
@@ -32,9 +35,10 @@ fn bytes(seed: u8, length: usize) -> Vec<u8> {
     (0..length).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
 
-fn base() -> &'static Base {
-    static BASE: OnceLock<Base> = OnceLock::new();
-    BASE.get_or_init(|| {
+/// A pool of one part, or of two.
+fn base(two: bool) -> &'static Base {
+    static BASES: [OnceLock<Base>; 2] = [const { OnceLock::new() }; 2];
+    BASES[usize::from(two)].get_or_init(|| {
         let options = FormatOptions {
             pool: *b"nacre fuzz pool!",
             name: "fuzz".into(),
@@ -44,6 +48,11 @@ fn base() -> &'static Base {
         let mut fs = Fs::format(MemDevice::new(512), options).unwrap();
         let root = fs.root();
         for round in 0..4u8 {
+            if two && round == 1 {
+                // What is written from here on lies on both.
+                fs.set_smallest_part(256);
+                fs.join(MemDevice::new(400), [7; 16]).unwrap();
+            }
             let mut t = fs.begin();
             if round == 0 {
                 let d = fs.create_dir(&mut t, &root, "d").unwrap();
@@ -66,9 +75,14 @@ fn base() -> &'static Base {
         assert!(fs.check().unwrap().ok());
         let runs = fs.live_runs().unwrap();
         let tree = observe(&mut fs, &root).unwrap();
-        let geo = Geometry::new(512).unwrap();
-        let roots = [0, 1].map(|ring| geo.slot(ring, sequence % SLOTS) as usize * BLOCK);
-        Base { image: fs.into_device().into_image(), runs, roots, tree }
+        let firsts: Vec<u64> = fs.parts().iter().map(|part| part.first).collect();
+        let images: Vec<Vec<u8>> = fs.into_devices().into_iter().map(MemDevice::into_image).collect();
+        let slots = |image: &Vec<u8>| {
+            let geo = Geometry::new((image.len() / BLOCK) as u64).unwrap();
+            [0, 1].map(|ring| geo.slot(ring, sequence % SLOTS) as usize * BLOCK)
+        };
+        assert!(!two || runs.iter().any(|run| run.address >= firsts[1]), "nothing lies on the second part");
+        Base { roots: images.iter().map(slots).collect(), images, firsts, runs, sequence, tree }
     })
 }
 
@@ -84,17 +98,16 @@ impl ExportSink for Null {
 }
 
 /// Everything a reader does, then what a writer does.
-fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
-    let base = base();
+fn exercise(base: &Base, images: Vec<Vec<u8>>, verify: bool, write: bool, patched: bool) {
     // A writer goes on from an older root too: the point is to reach the
     // code that writes, over damage.
     let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify, cache_limit: None, search_for_label: write };
-    let Ok(mut fs) = Fs::open(MemDevice::from_image(image), options) else {
+    let Ok(mut fs) = Fs::open_parts(images.into_iter().map(MemDevice::from_image).collect(), options) else {
         assert!(patched, "the pool as it was made does not open");
         return;
     };
     let root = fs.root();
-    let newest = fs.info().sequence == 6;
+    let newest = fs.info().sequence == base.sequence;
     match observe(&mut fs, &root) {
         // With hashes compared, what is read from the newest root is right.
         Ok(tree) if verify && newest => assert!(tree == base.tree),
@@ -134,7 +147,10 @@ fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
     let _ = fs.apply_retention(WallClock::Confirmed(1 << 40), 50);
     let _ = fs.checkpoint();
     let _ = fs.check();
-    let _ = Fs::open(fs.into_device(), options).map(|mut fs| fs.check());
+    fs.set_smallest_part(256);
+    let _ = fs.join(MemDevice::new(256), [9; 16]);
+    let _ = fs.check();
+    let _ = Fs::open_parts(fs.into_devices(), options).map(|mut fs| fs.check());
 }
 
 /// Bytes straight into the codecs. What decodes, encodes to something that
@@ -197,28 +213,33 @@ fuzz_target!(|data: &[u8]| {
     }
     // Patches: where (a kind of place, which one, an offset in it), how many
     // bytes, and the bytes.
-    let base = base();
-    let mut image = base.image.clone();
+    let base = base(mode & 16 != 0);
+    let mut images = base.images.clone();
+    let parts = images.len();
     let mut patched = false;
     while let [place, which, at_low, at_high, length, tail @ ..] = rest {
         let length = usize::from(*length % 24 + 1).min(tail.len());
         let (bytes, tail) = tail.split_at(length);
         rest = tail;
         let offset = usize::from(*at_low) | usize::from(*at_high) << 8;
-        let (start, span) = match place % 8 {
-            0 => (if which & 1 == 0 { 0 } else { image.len() - BLOCK }, 128),
-            1 => (base.roots[usize::from(which & 1)], ROOT_USED),
+        // The part, where a patch is not for a block that an address names.
+        let part = usize::from(which >> 1) % parts;
+        let (part, start, span) = match place % 8 {
+            0 => (part, if which & 1 == 0 { 0 } else { images[part].len() - BLOCK }, 128),
+            1 => (part, base.roots[part][usize::from(which & 1)], ROOT_USED),
             2 => {
-                // Both copies of the newest root alike.
+                // Every copy of the newest root alike.
                 let at = offset % ROOT_USED;
                 let n = bytes.len().min(ROOT_USED - at);
-                for root in base.roots {
-                    image[root + at..root + at + n].copy_from_slice(&bytes[..n]);
+                for (image, roots) in images.iter_mut().zip(&base.roots) {
+                    for root in roots {
+                        image[root + at..root + at + n].copy_from_slice(&bytes[..n]);
+                    }
                 }
                 patched = true;
                 continue;
             }
-            3 => (offset % 130 * BLOCK % image.len(), BLOCK),
+            3 => (part, offset % 130 * BLOCK % images[part].len(), BLOCK),
             _ => {
                 // A block in use; nodes more often than chunks.
                 let nodes = base.runs.iter().filter(|r| r.what != "chunk").count();
@@ -228,13 +249,22 @@ fuzz_target!(|data: &[u8]| {
                     base.runs.get(usize::from(*which) % base.runs.len())
                 };
                 let run = run.unwrap();
-                ((DATA_FIRST + run.address - UNIT) as usize * BLOCK, run.bytes as usize)
+                let part = base.firsts.partition_point(|&first| first <= run.address) - 1;
+                (part, (DATA_FIRST + run.address - base.firsts[part]) as usize * BLOCK, run.bytes as usize)
             }
         };
         let at = offset % span;
         let n = bytes.len().min(span - at);
-        image[start + at..start + at + n].copy_from_slice(&bytes[..n]);
+        images[part][start + at..start + at + n].copy_from_slice(&bytes[..n]);
         patched = true;
     }
-    exercise(image.clone(), mode & 4 != 0, mode & 8 != 0, patched);
+    // In the other order, with a part twice, or without one.
+    match mode >> 5 {
+        1 => images.reverse(),
+        2 => images.push(images[0].clone()),
+        3 | 4 if parts > 1 => drop(images.remove(usize::from(mode >> 5 == 4))),
+        _ => {}
+    }
+    patched |= mode >> 5 > 1;
+    exercise(base, images, mode & 4 != 0, mode & 8 != 0, patched);
 });

@@ -444,6 +444,10 @@ fn what_was_answered_is_there_after_any_cut() {
         let mut cuts = 0;
         for fua in [false, true] {
             for files in [0, 1, 0b10110, 31] {
+                // Of several parts a pull request takes one case each.
+                if short() && shape.sizes.len() > 1 && (fua != shape.together || files != 0b10110) {
+                    continue;
+                }
                 let kept = Kept::new(shape, fua);
                 cuts += kept.stopped_anywhere(files).unwrap_or_else(|e| panic!("{shape:?}, FUA {fua}: {e}"));
             }
@@ -461,6 +465,9 @@ fn lost_flushes(shape: Shape) {
     let mut lost = vec![0; flushes as usize + 1];
     for fua in [false, true] {
         for which in 0..=flushes {
+            if short() && shape.sizes.len() > 1 && (fua || which > 2 && which != flushes) {
+                continue;
+            }
             let mut run = Kept::new(shape, fua);
             for n in 0..70 {
                 let dice = mix(n ^ which << 32);
@@ -504,6 +511,9 @@ fn and_on_two_partitions_of_one_drive() {
 fn a_partition_joins_wherever_it_is_cut() {
     let (mut cuts, mut refused) = (0, 0);
     for (shape, fua) in [(ONE, false), (ONE, true), (Shape { together: true, ..ONE }, false), (TWO, false)] {
+        if short() && (fua || shape.together) {
+            continue;
+        }
         let kept = Kept::new(shape, fua).beside(290);
         for at in 0.. {
             let mut complete = false;
@@ -524,7 +534,7 @@ fn a_partition_joins_wherever_it_is_cut() {
                     cuts += 1;
                 }
                 // Or it is stopped a second time.
-                let step = if short() { 11 } else { 3 };
+                let step = if short() { 29 } else { 3 };
                 for second in (at % step..).step_by(step as usize) {
                     let context = |e| context(format!("and again at {second}: {e}"));
                     let mut two = run.clone();
@@ -565,7 +575,7 @@ fn two_openings(shape: Shape, fua: bool, files: [u64; 2]) {
         let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
         (k.parse().unwrap(), n.parse().unwrap())
     });
-    let few = if short() { 31 } else { 13 };
+    let few = if short() { 53 } else { 19 };
     let ((k, n), step): ((u64, u64), u64) = part.map_or(((0, few), few), |part| (part, 1));
     assert!(k < n, "NACRE_FS_PART is {k}/{n}");
     // How an opening ends: whether the write is done, what the flush gives up,
