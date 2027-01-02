@@ -17,12 +17,15 @@ use core::fmt::Write;
 
 use crate::list::{Damaged, Hash, SHOWN, hex, seal_whole, unhex, unseal};
 
+#[path = "../../start/src/translation_most.rs"]
+mod translation_most;
+
 /// The most entries.
 pub const ENTRIES_MOST: usize = 64;
 /// The most bytes of copies, all entries together.
 pub const BYTES_MOST: u64 = 64 << 20;
-/// The largest copy: what an output object of the translator holds.
-pub const COPY_MOST: u32 = 4 << 20;
+/// The largest copy: the most a translation is.
+pub const COPY_MOST: u32 = translation_most::TRANSLATION_MOST as u32;
 /// The longest name shown for an entry.
 pub const NAME_MOST: usize = 64;
 /// The most seconds an entry may say its translation took (the shell gives up after 600).

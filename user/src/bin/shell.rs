@@ -204,16 +204,23 @@ fn blend_time(wide: usize, high: usize) -> Option<u64> {
 fn component_least(bytes: usize) -> usize {
     (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9)).div_ceil(1 << 20) << 20
 }
+/// The pages a compiled file of `bytes` is given where nothing was said of its memory, in a shell of `total` bytes.
+fn component_unsaid(bytes: usize, total: usize) -> usize {
+    let wanted = (COMPONENT_LEAST.max(COMPONENT_FIXED + bytes / 10 * 9 + (2 << 20))).div_ceil(1 << 20) << 20;
+    let room = (total.saturating_sub(bytes + RUNNER_START) >> 20) << 20;
+    wanted.min(room).max(component_least(bytes)) / 4096
+}
 /// Where the file of `--input` is while it is read (the object is handed over as it is: the length, 8 bytes, and then the file).
 const INPUT_AT: Spot = user::spot!(0x4d00_0000, INPUT_MOST + storage::HEADER + 4096);
-/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::OUTPUT_MOST`).
+/// The most of a file `--input` takes: 4 MiB, as much as the translator reads (a component it makes is at most `nacre_start::TRANSLATION_MOST`).
 const INPUT_MOST: usize = 4 << 20;
 /// The name the file of `--input` is handed over under: a `start::kind::FILE`, told from one a person gave with `--read` by the shell,
 /// which refuses a `--read` of that name beside it.
 const INPUT_NAME: &str = "input";
 const OUTPUT_NAME: &str = "output";
-/// Where the output of a run is read when the program has ended (and written, once, when it is made ready).
-const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::OUTPUT_MOST + 4096);
+/// Where the output of a run is read when the program has ended (and written, once, when it is made ready): a translation's is the
+/// largest of them.
+const OUTPUT_AT: Spot = user::spot!(0x4e00_0000, nacre_start::OUTPUT_HEADER + nacre_start::TRANSLATION_MOST + 4096);
 /// Where the libraries of a program are while it is loaded, one after another.
 const LIBRARY_1: Spot = user::spot!(0x4800_0000, PART);
 const LIBRARY_2: Spot = user::spot!(0x4900_0000, PART);
@@ -3182,9 +3189,7 @@ impl System for Jobs {
                             // over the 10 that `component_least` gives and 3 over the 9 it needed when measured), but not more than the shell has left
                             // after the file and the runner's own file and start (`RUNNER_START`; programs already running are not counted, so with some
                             // running the default may be refused as "no room" where a smaller typed `--mem` would fit), and never less than the least.
-                            let wanted = (COMPONENT_LEAST.max(COMPONENT_FIXED + file.bytes / 10 * 9 + (2 << 20))).div_ceil(1 << 20) << 20;
-                            let room = (total.saturating_sub(file.bytes + RUNNER_START) >> 20) << 20;
-                            pages = wanted.min(room).max(least) / 4096;
+                            pages = component_unsaid(file.bytes, total);
                         }
                         if pages < least / 4096 {
                             // A policy file has its own words for the memory: `--mem` is refused beside `--policy`.
@@ -3322,6 +3327,9 @@ impl System for Jobs {
                 let mut with = alloc::vec![(COMPONENT, translated)];
                 with.extend_from_slice(&held);
                 self.policy_done = Some(by_policy);
+                // Nothing said of the memory: as for a compiled file of the same bytes, which only now are known (a large one needs more than
+                // the least). Under a policy the person was asked about the memory before there was a translation: it stays.
+                let pages = if launch.mem.is_none() && !by_policy { component_unsaid(length, pool() * 4096).max(pages) } else { pages };
                 let done = self.launch_file(&launch, image, &with, &[], &arguments, pages, place, said.as_deref(), folders.as_ref(), on_stick.as_ref(), true, None);
                 self.policy_done = None;
                 let _ = delete(translated);

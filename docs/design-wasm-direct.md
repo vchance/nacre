@@ -45,7 +45,7 @@ compiled or run for this text on the Mac. Marks: **[R]** read in a file named he
 | D1 | Build it this way: the shell translates, in the job's own place, into a store in `.nacre` | **Yes** |
 | D2 | After an update, a remembered policy for a `.wasm` needs a new yes (as a compiled component's does today) | **Keep strict**; add `policy renew` later if it is a nuisance |
 | D3 | A machine whose shell has 16 MiB (under 512 MiB free at start) cannot translate: a sentence, no fallback | **Accept** |
-| D4 | A `.wasm` over about 2 MB is refused (the 4 MiB an output holds): no limit is raised now | **Accept**; raising is a later, separate yes |
+| D4 | A `.wasm` over about 2 MB is refused (the 4 MiB an output holds): no limit is raised now | **Accept**; raising is a later, separate yes (**given 2027-01-02: 8 MiB**, section 5) |
 | D5 | How the runner and translator reach a machine and an update: **A** inside `BOOTX64.EFI`, **B** pool files copied by a command, **C** only their hashes in the image, files on the stick (the shell copies them to the pool by itself). The real choice: C needs the stick once on a fresh machine and after each update; only A asks nothing, for about 12.6 MiB of RAM and Cranelift in the signed file | **C** (section 7); A later if sticks prove a burden |
 | D6 | Raw core modules (WASI 0.1) come in stage T5, when `wasi-01` lands | **Yes**; until then most raw files are refused in words |
 | D7 | A translation is given up after 10 minutes | **Yes** (a guess; a number I chose) |
@@ -229,7 +229,7 @@ also settles the Ctrl-C question above.
 |---|---|---|
 | The file is not a component the translator takes | `tool.wasm: cannot be translated: <sanitised compiler line>` (control characters and direction marks replaced, 500 characters, as `translate` does today **[R]**) | exit 2 |
 | The memory is not enough **for the translator** | `tool.wasm: too big to translate with the memory free now (48 MiB needed, N free; jobs holding memory: `list`)` | the shell asks for 24M when the file is under 256 KiB, else 48M, and asks for 48M once more if the first ends with exit 3 (memory). Exit 3 must be given **in both places where `translate` runs out**: its own check before the work (`sys::memory_for`) and an allocation failure in the middle |
-| The file is too large for the translator's bounds | `...over 4 MiB in, or the result over 4 MiB` | the limits of `INPUT_MOST` and the output, section 6 |
+| The file is too large for the translator's bounds | `...over 4 MiB in, or the result over 8 MiB` | the limits of `INPUT_MOST` and the output, section 6 |
 | The shell has 16 MiB (under 512 MiB free at boot) | `this machine's shell cannot translate (it needs 48 MiB of memory for the work): translate elsewhere with nacre-wasm-compile, and run the .cwasm` | D3. The smallest file needed 17M **[M]**, more than the 16 |
 | Disk full | The run goes on with the bytes in memory; after it starts: `tool.wasm: could not keep the translation (no space); it will be made again next time` | the shell holds the result whole, so the run does not need the store |
 | Read-only pool (`READ_ONLY` after a failure) | the same, `the pool is read-only` | every entry is then always a miss; each start says it |
@@ -244,7 +244,7 @@ also settles the Ctrl-C question above.
 Translating and running come out of the same pool of the shell's **64 MiB** (when the machine has the room), **one after the other,
 never together**. The shell decides in the order:
 
-1. **Before anything is started**, it checks that the *run* would fit: the component's object (the result is up to 4 MiB, held by the
+1. **Before anything is started**, it checks that the *run* would fit: the component's object (the result is up to 8 MiB, held by the
    job until the end **[R]** part 3), the runner's read, the `--mem` asked (or the component's 8 MiB) against what is free
    **after the translator has returned its own**. A `--mem 70M` on a 64 MiB shell is refused by the option parser, before any of
    this, and `take_on` does not retry a refusal, so a later "no room" is not waited out: it is a sentence.
@@ -254,7 +254,7 @@ never together**. The shell decides in the order:
    unaffected: they take from the shell's 16). The translator's memory **counts as asked for** (as `--mem`: paid from the extra first).
    That is the cost of the design, and it is short.
 3. The translator's memory, the input object (the same object as the program read: no second copy) and the output object
-   (4 MiB + header, from the shell's own) are given back when it ends.
+   (8 MiB + header where there is room for it, else 4 MiB, from the shell's own) are given back when it ends.
 4. The run then takes its own `--mem` as any component does. **`--mem` is for the program and not for the translation**: a
    person never has to give a larger `--mem` because the file is new.
 
@@ -280,9 +280,22 @@ of `--mem`):
 | 10,800, 2.7 MiB | 5.8 MiB, over the limit | 79 MiB (89M failed) |
 | jaq 3.3.0, 3.5 MiB | 6.5 MiB, over the limit | 65 MiB (71M failed, 75M worked) |
 
-So memory no longer stops a file whose result fits; the **4 MiB of the output does**, at an input of about 2 MiB. To take
-jaq as it is, the output object (`OUTPUT_MOST`, `COPY_MOST`) would have to be 8 MiB, which the runner already takes; the input
-(3.5 MiB) already fits. Not raised.
+(The sizes "over the limit" are against the 4 MiB of then.)
+
+**A translation may be 8 MiB** (owner, 2027-01-02: D4's later yes), so that jaq is translated as it is. One constant,
+`TRANSLATION_MOST` (`start/src/translation_most.rs`), for the translator, the shell and the list of kept copies (`COPY_MOST`);
+as much as the runner takes. Nothing else is raised: the input stays 4 MiB, an `--output` stays 4 MiB (so `/bin/translate` run
+by hand makes at most 4 MiB, and says that `run FILE.wasm` takes more), and the shell's budgets stay.
+
+* **Memory.** The shell makes the 8 MiB object only where that leaves the translator its least (24 or 48 MiB) and itself
+  2 MiB; else it makes 4 MiB as before, so that a file that could be translated there still is. A larger result is then
+  refused, with both numbers.
+* **Which computers.** jaq needs a translator of about 75 MiB: a shell of 512 MiB (1 GiB of RAM) has it; a shell of 64 MiB
+  (512 MiB free) does not, and says "too big to translate with the memory this shell has". A shell of 16 MiB refuses any
+  `.wasm` before anything is read: "this computer has too little memory to translate it".
+* **Running it.** Where nothing is said of the memory, a translated program now gets what a compiled file of the same size
+  gets (jaq 12 MiB, not 8, which it does not run in). Under a policy it stays at what the person was asked about: a policy for
+  jaq says `memory = "16MiB"` or more.
 
 ## 6. Places (question 4)
 
@@ -688,10 +701,7 @@ Read in the source of wasmtime `v48.0.12` (paths under `crates/wasmtime/src/` un
   runner takes a compiled program up to 8 MiB and that it is to be compiled elsewhere.
 - **Measured (run 53176948669, a shell of 64 MiB, `x86-full-wasm-tools-large`):** jaq 3.3.0 built for size runs with `--mem 15M` and fails with `--mem 14M` (`memory allocation of 12288 bytes failed`,
   the engine's heap; 13M the same, 12M the same), that is at 1 MiB steps. A shell of 16 MiB (a machine with less than 512 MiB free at start) refuses it before anything starts, with the words "this computer has too little memory".
-- **What raising the translator's output to 8 MiB would cost [I, not measured]:** the output object comes out of the shell's budget (`shell.rs`, "4 MiB and its length word"): **+4 MiB** held
-  for the time of a translation (64 MiB shell: 48 MiB for the translator's `--mem`, the object 8 MiB, the input up to 4 MiB, and then the run of the result has to fit in what is left after the
-  translator ended: 2 × 6.5 + 6.25 is 19.4 MiB, in place 12.9 MiB). On a 16 MiB shell nothing fits either way. The larger cost is the translator's own `--mem`: a 1.8 MiB input failed at 54M
-  (section 5), and a 3.6 MB input needs more than that, beyond the 56M a shell of 64 MiB allows, so the output limit alone would not let `jaq.wasm` be translated here; the input limit and the translator's memory
-  would have to rise together, and that is the measurement to take first. Not raised; it waits for the owner.
+- **Since 2027-01-02 a translation may be 8 MiB** (section 5, "A translation may be 8 MiB"), so the first point above is the state before:
+  on a computer whose shell has 512 MiB, `run jaq.wasm` translates it on Nacre. The input and an `--output` stay 4 MiB.
 - **The default `--mem` (nothing said, no policy memory):** `max(8 MiB, 4 MiB + 0.9 × file + 2 MiB)` in whole MiB, not more than the shell's whole budget less the file and 2 MiB for the runner (programs already running are not counted), and never below the least (`max(8 MiB, 4 MiB + 0.9 × file)`, whole MiB, which is also what a typed `--mem` or a policy is refused under). hexyl (1.6 MiB) keeps 8M; jaq (6.5 MiB) gets 12M (before the runner ran the file in place: `max(8, 2 × file + 4)`, 17M, over the 15M it needed then). The
   "no room" words say so. `x86-full-wasm-tools-large` runs jaq once with nothing said.

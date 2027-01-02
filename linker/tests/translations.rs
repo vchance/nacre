@@ -14,6 +14,9 @@ fn entry(n: u8, size: u32) -> Entry {
     Entry { wasm: h(n), translator: h(T), copy: h(n + 100), size, secs: 3, name: format!("tool{n}.wasm") }
 }
 
+/// How many copies of the most there is room for.
+const FULL: u8 = (BYTES_MOST / COPY_MOST as u64) as u8;
+
 fn two() -> Translations {
     let mut list = Translations::default();
     assert_eq!(list.insert(entry(1, 1000), &h(T)), Ok(vec![]));
@@ -100,14 +103,14 @@ fn a_list_that_breaks_a_rule_is_damaged() {
         format!("tr {w} {t} {c} 10 2 {}\n", "x".repeat(NAME_MOST + 1)),
         // More than the bounds.
         (0..=ENTRIES_MOST).map(|n| format!("tr {} {t} {c} 10 2 a\n", hex(&h(n as u8)))).collect(),
-        (0..17).map(|n| format!("tr {} {t} {c} {COPY_MOST} 2 a\n", hex(&h(n as u8)))).collect(),
+        (0..=FULL).map(|n| format!("tr {} {t} {c} {COPY_MOST} 2 a\n", hex(&h(n as u8)))).collect(),
     ] {
         assert_eq!(Translations::read(&sealed(&lines)), Err(Damaged), "{lines:?}");
     }
     // Exactly the most entries, and exactly the most bytes, are taken.
     let most: String = (0..ENTRIES_MOST).map(|n| format!("tr {} {t} {c} 10 2 a\n", hex(&h(n as u8)))).collect();
     assert!(Translations::read(&sealed(&most)).is_ok());
-    let bytes: String = (0..16).map(|n| format!("tr {} {t} {c} {COPY_MOST} 2 a\n", hex(&h(n as u8)))).collect();
+    let bytes: String = (0..FULL).map(|n| format!("tr {} {t} {c} {COPY_MOST} 2 a\n", hex(&h(n as u8)))).collect();
     assert!(Translations::read(&sealed(&bytes)).is_ok());
     // A list of another kind, and one of another version.
     assert_eq!(Translations::read(&seal("nacre policies 1\n", &ok)), Err(Damaged));
@@ -178,7 +181,7 @@ fn the_oldest_goes_first_when_there_are_too_many() {
 #[test]
 fn the_oldest_goes_first_when_there_are_too_many_bytes() {
     let mut list = Translations::default();
-    for n in 0..16 {
+    for n in 0..FULL {
         assert_eq!(list.insert(entry(n, COPY_MOST), &h(T)), Ok(vec![]));
     }
     assert_eq!(list.bytes(), BYTES_MOST);
@@ -191,11 +194,11 @@ fn the_oldest_goes_first_when_there_are_too_many_bytes() {
     assert!(list.bytes() <= BYTES_MOST);
     // Putting one of the list in place of itself does not count it twice.
     let mut full = Translations::default();
-    for n in 0..16 {
+    for n in 0..FULL {
         full.insert(entry(n, COPY_MOST), &h(T)).unwrap();
     }
     assert_eq!(full.insert(entry(5, COPY_MOST), &h(T)), Ok(vec![]));
-    assert_eq!(full.entries().len(), 16);
+    assert_eq!(full.entries().len(), usize::from(FULL));
 }
 
 #[test]

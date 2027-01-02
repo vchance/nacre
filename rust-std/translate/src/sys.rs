@@ -26,8 +26,8 @@ fn shift(which: u32) -> usize {
 }
 /// The most bytes of input: what the shell hands over of files.
 const MOST: usize = 4 << 20;
-/// The most bytes of output: what the object holds after its length, and the most of a component the runner takes.
-pub const OUTPUT_MOST: usize = 4 << 20;
+/// The most bytes of output: the most a translation is. The object handed over may hold fewer ([`Output::room`]).
+pub const OUTPUT_MOST: usize = crate::translation_most::TRANSLATION_MOST;
 
 /// One system call: its status.
 ///
@@ -127,8 +127,15 @@ pub fn say(text: &str) {
 pub const SAID_MOST: usize = 2000;
 
 impl Output {
+    /// The most bytes this output takes: what its object holds, and no more than [`OUTPUT_MOST`]. To be asked before anything is
+    /// written or said into it, as its first eight bytes are its size only until then.
+    pub fn room(&self) -> usize {
+        // SAFETY: the object is mapped at `at`, and the parent wrote its size, header included, into its first eight bytes.
+        unsafe { (self.at as *const u64).read().saturating_sub(8).min(OUTPUT_MOST as u64) as usize }
+    }
+
     /// Writes `bytes`, their length last: the shell makes the file when the program ends with code 0. `bytes` are no more
-    /// than [`OUTPUT_MOST`].
+    /// than [`Self::room`].
     pub fn write(self, bytes: &[u8]) -> Result<(), &'static str> {
         let at = self.at;
         // SAFETY: the parent made the object and wrote its size, header included, into its first eight bytes; it is
