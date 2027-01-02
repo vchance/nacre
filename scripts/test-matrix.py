@@ -6396,6 +6396,7 @@ def run_zero(machine, name, log, timeout):
         f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} (32 MiB)",
         "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
         "nvz: no Pearl label at either end of the window",
+        "nvz: a volume from before format version 3 is not known as one, and is zeroed like anything else",
         f"nvz: zeroed {layout.count} of {layout.count} blocks",
         f"nvz: verified {layout.count} of {layout.count} blocks",
         "nvz: flushed, and every block of the window read back as zero",

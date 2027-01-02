@@ -478,7 +478,8 @@ fn table_check(controller: &mut Controller<Machine>, space: u64, window: &Gate, 
 /// The zeroing stick's whole run (`docs/design-nvme.md` section 15). Every
 /// line starts with `nvz:`. It serves nobody. It reads the partition tables
 /// and refuses unless the window is the one Nacre partition; refuses a window
-/// that holds a Pearl label; zeroes the window through the gate, flushes,
+/// that holds a Pearl label (that of format version 3, and of no volume from
+/// before it); zeroes the window through the gate, flushes,
 /// reads it back; and ends with a clean shutdown of the drive.
 #[cfg(feature = "nvme-zero")]
 fn zero_run() {
@@ -545,6 +546,7 @@ fn zero_steps(up: &mut Up) -> Result<(), &'static str> {
         return Err("the window holds a formatted pool; nothing was written");
     }
     println!("nvz: no Pearl label at either end of the window");
+    println!("nvz: a volume from before format version 3 is not known as one, and is zeroed like anything else");
 
     let memory = allocate(ZEROS_PAGES).map_err(|_| "no memory for the zeros")?;
     map(memory, ZEROS_AT.at(ZEROS_PAGES * PAGE)).map_err(|_| "the zeros could not be mapped")?;

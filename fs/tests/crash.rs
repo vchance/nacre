@@ -1228,9 +1228,10 @@ enum Ending {
 /// Every two instances in a row, each ended at each of its operations (each
 /// `step`-th, and others for each way to end), in every way of [`Ending`]. After
 /// them, and after a third that says that what it found is durable, the power
-/// goes. `files` is what the two of them write, 0 for a `SYNC`. Answers how
-/// many pairs there were.
-fn pairs(base: &Lineage, files: [u64; 2], step: u64) -> Result<u64, String> {
+/// goes. `files` is what the two of them write, 0 for a `SYNC`. The first ends
+/// at each `first.1`-th operation from `first.0` on. Answers how many pairs
+/// there were.
+fn pairs(base: &Lineage, files: [u64; 2], first: (u64, u64), step: u64) -> Result<u64, String> {
     let ended = |from: &Lineage, files: u64, at: u64, end: Ending| -> Result<Lineage, String> {
         let mut run = from.clone();
         let dice = mix(at ^ files << 32 ^ 0xe4d);
@@ -1251,7 +1252,7 @@ fn pairs(base: &Lineage, files: [u64; 2], step: u64) -> Result<u64, String> {
     let ends = [Ending::Not, Ending::Done, Ending::Some, Ending::Power];
     let mut count = 0;
     for (n, end) in (0..).zip(ends) {
-        for at in (n % step..).step_by(step as usize) {
+        for at in (first.0 + n % step..).step_by(first.1 as usize) {
             let one = ended(base, files[0], at, end).map_err(|e| format!("the first, {end:?} at {at}: {e}"))?;
             for (m, then) in (0..).zip(ends) {
                 for second in ((at + m) % step..).step_by(step as usize) {
@@ -1281,8 +1282,11 @@ fn pairs(base: &Lineage, files: [u64; 2], step: u64) -> Result<u64, String> {
 /// The engine's own run of the format note's 7.5: what `tests/rings.rs` does
 /// with root records alone, over small trees whose freed blocks are used
 /// again, and with what the files hold compared with what was confirmed.
-#[test]
-fn two_openings_in_a_row_cut_anywhere() {
+///
+/// `NACRE_FS_CRASH=full` takes every one. That is long, so there is a test for
+/// each case, and `NACRE_FS_PART=k/n` takes of the first openings' ends each
+/// `n`-th from `k` on: the parts from 0 to `n - 1` are together all.
+fn two_openings(doubtful: bool, fua: bool, files: [u64; 2]) {
     let step = if Depth::chosen().random > Depth::QUICK.random {
         1
     } else if common::short() {
@@ -1290,22 +1294,45 @@ fn two_openings_in_a_row_cut_anywhere() {
     } else {
         7
     };
-    let mut count = 0;
-    for fua in [false, true] {
-        // As a good instance left it, and after one whose own root was given
-        // up by the drive, and is shown all the same.
-        let mut clean = Lineage::new();
-        clean.drive.fua = fua;
-        let mut doubtful = clean.clone();
-        doubtful.instance(false, 5, |drive| drive.lose_root = Some(1)).unwrap();
-        for (name, base) in [("clean", &clean), ("doubtful", &doubtful)] {
-            for files in [[0, 0], [0, 3], [9, 0], [3, 31]] {
-                count += pairs(base, files, step).unwrap_or_else(|e| panic!("{name}, FUA {fua}, files {files:?}: {e}"));
-            }
-        }
+    let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
+        let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
+        (k.parse().unwrap(), n.parse().unwrap())
+    });
+    let (k, n): (u64, u64) = part.unwrap_or((0, 1));
+    assert!(k < n, "NACRE_FS_PART is {k}/{n}");
+    let mut base = Lineage::new();
+    base.drive.fua = fua;
+    if doubtful {
+        // After an instance whose own root was given up by the drive, and is
+        // shown all the same.
+        base.instance(false, 5, |drive| drive.lose_root = Some(1)).unwrap();
     }
-    println!("{count} pairs of openings");
-    assert!(count > 500, "{count}");
+    let count = pairs(&base, files, (k * step, n * step), step).unwrap();
+    println!("{count} pairs of openings: doubtful {doubtful}, FUA {fua}, files {files:?}, part {k}/{n}");
+    assert!(count > 20, "{count}");
+}
+
+macro_rules! two_openings_in_a_row_cut_anywhere {
+    ($($name:ident: $files:expr;)*) => {
+        mod two_openings_in_a_row_cut_anywhere {
+            $(mod $name {
+                #[test]
+                fn clean() { super::super::two_openings(false, false, $files); }
+                #[test]
+                fn clean_fua() { super::super::two_openings(false, true, $files); }
+                #[test]
+                fn doubtful() { super::super::two_openings(true, false, $files); }
+                #[test]
+                fn doubtful_fua() { super::super::two_openings(true, true, $files); }
+            })*
+        }
+    };
+}
+two_openings_in_a_row_cut_anywhere! {
+    sync_sync: [0, 0];
+    sync_write: [0, 3];
+    write_sync: [9, 0];
+    write_write: [3, 31];
 }
 
 /// The same finds out a take-over that makes no spare copy: on this drive it
@@ -1315,7 +1342,7 @@ fn a_take_over_without_its_spare_copy_is_found_out() {
     let mut base = Lineage::new();
     base.instance(false, 5, |drive| drive.lose_root = Some(1)).unwrap();
     base.drive.no_spare = true;
-    let found = pairs(&base, [0, 0], 1);
+    let found = pairs(&base, [0, 0], (0, 1), 1);
     println!("{found:?}");
     assert!(found.is_err());
 }

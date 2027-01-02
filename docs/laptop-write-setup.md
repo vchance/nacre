@@ -116,7 +116,8 @@ no file service and serves nothing. On the screen, in order:
   nothing was written;
 - `nvz: no Pearl label at either end of the window`; if the window holds a
   formatted Nacre pool it stops (`the window holds a formatted pool; nothing
-  was written`), so it never wipes one;
+  was written`), so it never wipes one. **A volume from before format version 3
+  is not known as one and is wiped**, which the next line says;
 - `nvz: zeroed ...` and `nvz: verified ...` as it goes (20 GiB takes some
   minutes), then `nvz: flushed, and every block of the window read back as
   zero` and `nvz: complete`;

@@ -651,7 +651,8 @@ the matrix's `x86-nvme-offbyone`.
 root task). A kernel of its own that runs the driver with argument 3 and
 nothing else: no store, files or bound. The driver passes B1 or stops; stops
 if either end of the window holds a Pearl label (`nacre_fs::format::LABEL_MAGIC`,
-the label `files::open` looks for), so a formatted pool is never wiped; writes
+the label `files::open` looks for), so a formatted pool is never wiped (one from
+before format version 3 has another label, and is); writes
 zeros in commands of at most the controller's largest transfer through
 `Controller::write` (every command is the gate's to judge); sends Flush; reads
 the whole window back and checks every byte is zero; prints `nvz: complete`;

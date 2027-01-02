@@ -110,10 +110,16 @@ jobs:
   # Every two openings of a volume in a row, each cut at each of its writes and
   # flushes (docs/filesystem-format.md 7.5). A pull request and a push take some.
   pearl-openings:
-    name: Pearl, every two openings cut anywhere
+    name: Pearl, every two openings cut anywhere ${{ matrix.part }}/8
     needs: placement
     runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        # All of them, from 0: the 8 in the name and in the step is this list's length.
+        part: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -121,7 +127,7 @@ jobs:
           cache-bin: false
           workspaces: ". -> target"
           key: pearl-openings
-      - run: NACRE_FS_CRASH=full cargo test --locked --release -p nacre-fs --test crash -- --nocapture two_openings_in_a_row_cut_anywhere
+      - run: NACRE_FS_CRASH=full NACRE_FS_PART=${{ matrix.part }}/8 cargo test --locked --release -p nacre-fs --test crash -- --nocapture two_openings_in_a_row_cut_anywhere
 
   # TCP over the seeded lossy link (docs/design-network.md 8.2, stage N5): our
   # TCP against itself for 100 000 seeds, and against smoltcp (a host-only
