@@ -2170,7 +2170,25 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         if !self.enough(&needs, extra) {
-            return Err(Error::NoSpace);
+            let biggest = needs.biggest.max(self.dirty_biggest);
+            let long = needs.long + self.dirty_long;
+            let pool = needs.pool_runs + self.pending_nodes();
+            let short = needs.short.and(self.unwritten_short());
+            let all = short.and(Short::nodes(pool));
+            let node_most = needs.long_places + self.dirty_long_places + short.places(NODE_BLOCKS);
+            let mut runs: Vec<u64> = self.st.space.free.iter().map(|(_, length)| length).collect();
+            runs.sort_unstable();
+            panic!(
+                "DIAG free {} waiting {} needs {} unwritten {} extra {extra} kept {}; biggest {biggest} long {long} short {}/{}/{} all blocks {} places {}; old rule {}; new {}; node rule {} (want {}, most {node_most}, old {}); commits {}; runs {runs:?}",
+                self.st.space.open_free(), self.st.space.open_waiting(), needs.blocks, self.unwritten_blocks(), needs.kept_back,
+                short.whole, short.small, short.small_blocks, all.blocks(), all.places(biggest),
+                self.st.space.slots(biggest, 2 * long + all.blocks().div_ceil(biggest) + 2),
+                self.st.space.slots_beside(biggest, 2 * long + 2, all.blocks(), all.places(biggest)),
+                self.st.space.slots_beside(NODE_BLOCKS, extra.div_ceil(NODE_BLOCKS), needs.blocks + self.unwritten_blocks(), node_most),
+                extra.div_ceil(NODE_BLOCKS),
+                self.st.space.slots(NODE_BLOCKS, (needs.blocks + self.unwritten_blocks() + extra).div_ceil(NODE_BLOCKS)),
+                self.commits.len(),
+            );
         }
         let next = self.next();
         let stamps: Vec<(u64, bool)> = txn.stamps.iter().map(|(&object, &created)| (object, created)).collect();
