@@ -627,8 +627,25 @@ fn check_after_the_commits_between_versions_are_dropped() {
 /// 3 blocks, no older version, and the rest filled. Each gap that is removed is
 /// such a place.
 fn gaps_in_a_full_pool(blocks: u64, gaps: u64, small: u64) -> Fs<MemDevice> {
+    gaps_beside_a_long_file(blocks, gaps, small, 0)
+}
+
+/// The same with a file `long` of so many chunks of 4 KiB, written from its
+/// start to its end, which leaves the leaves that name them half full.
+fn gaps_beside_a_long_file(blocks: u64, gaps: u64, small: u64, long: u64) -> Fs<MemDevice> {
     let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
     let root = fs.root();
+    if long != 0 {
+        let mut txn = fs.begin();
+        let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+        fs.commit(txn, Durability::Durable).unwrap();
+        for from in (0..long).step_by(100) {
+            let mut txn = fs.begin();
+            let count = (long - from).min(100) as usize;
+            fs.write(&mut txn, &file, from * BLOCK as u64, &pattern(from, count * BLOCK)).unwrap();
+            fs.commit(txn, Durability::Durable).unwrap();
+        }
+    }
     let mut make = |names: &mut dyn Iterator<Item = (String, usize)>| {
         let mut txn = fs.begin();
         for (name, size) in names {
@@ -707,6 +724,56 @@ fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
     // makes what the first ones replaced free, or one is refused.
     println!("{all} took all changes, {refused} refused one, {early} made a checkpoint before the last");
     assert!(all > early && early + refused > 0, "{all} took all changes, {refused} refused one, {early} early");
+}
+
+/// A chunk of 4 KiB written over in leaf after leaf of a large file, each in a
+/// commit that is not durable, where the free space is places of 4 blocks. Each
+/// takes a leaf along. Were a place taken for a chunk, then for its leaf, then for
+/// the next chunk, each would begin a place of its own, and what is left of a
+/// chunk's would be of no use to a leaf.
+#[test]
+fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
+    const LEAVES: u64 = 150;
+    // About what a leaf names that was filled from one side.
+    const APART: u64 = 70;
+    let full = gaps_beside_a_long_file(14_000, 330, 0, LEAVES * APART);
+    let (mut all, mut refused) = (0, 0);
+    for gone in (100..=330).step_by(if common::short() { 10 } else { 2 }) {
+        let mut fs = again(&full);
+        for n in 0..gone {
+            remove(&mut fs, &format!("gap{n}")).unwrap();
+        }
+        let old: Vec<u64> = fs.commits().unwrap().iter().map(|commit| commit.sequence).filter(|&commit| commit != fs.head()).collect();
+        for commit in old {
+            fs.drop_commit(commit).unwrap();
+        }
+        fs.checkpoint().unwrap();
+        let context = format!("{gone} gaps, {} free", fs.info().free_blocks);
+        let root = fs.root();
+        let file = fs.lookup(None, &root, "long").unwrap();
+        let mut done = 0;
+        for n in 0..LEAVES {
+            let mut txn = fs.begin();
+            fs.write(&mut txn, &file, n * APART * BLOCK as u64, &pattern(n + 7, BLOCK)).unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => done += 1,
+                Err(Error::NoSpace) => break,
+                Err(error) => panic!("{context}: after {done}: {error:?}"),
+            }
+        }
+        fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
+        let mut fs = again(&fs);
+        let root = fs.root();
+        let file = fs.lookup(None, &root, "long").unwrap();
+        for n in 0..done {
+            assert!(fs.read(None, &file, n * APART * BLOCK as u64, BLOCK).unwrap() == pattern(n + 7, BLOCK), "{context}: {n} of {done}");
+        }
+        sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+        all += u64::from(done == LEAVES);
+        refused += u64::from(done < LEAVES);
+    }
+    println!("{all} took all changes, {refused} refused one");
+    assert!(all > 0 && refused > 0, "the edge was not met: {all} took all changes, {refused} refused one");
 }
 
 /// Pins, pins removed and the retention set, on a pool with hardly any room and
