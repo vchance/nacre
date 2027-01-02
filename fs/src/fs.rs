@@ -449,11 +449,12 @@ pub struct Fs<D: BlockDevice> {
     changed_keys: usize,
     /// [`DIRTY_LIMIT`], but for tests.
     dirty_limit: u64,
-    /// Blocks the dirty chunks will take, the most one of them takes, and
-    /// how many of them are longer than a node.
+    /// Blocks the dirty chunks will take, the most one of them takes, how many
+    /// of them are longer than a node, and the blocks of those.
     dirty_blocks: u64,
     dirty_biggest: u64,
     dirty_long: u64,
+    dirty_long_blocks: u64,
     dirty_nodes: DirtyNodes,
     pub(crate) vol_dirty: bool,
     pub(crate) pool_dirty: bool,
@@ -798,6 +799,7 @@ impl<D: BlockDevice> Fs<D> {
             dirty_blocks: 0,
             dirty_biggest: 0,
             dirty_long: 0,
+            dirty_long_blocks: 0,
             dirty_nodes: DirtyNodes::default(),
             vol_dirty: true,
             pool_dirty: true,
@@ -1025,6 +1027,7 @@ impl<D: BlockDevice> Fs<D> {
                         dirty_blocks: 0,
                         dirty_biggest: 0,
                         dirty_long: 0,
+                        dirty_long_blocks: 0,
                         dirty_nodes: DirtyNodes::default(),
                         vol_dirty: false,
                         pool_dirty: false,
@@ -1895,10 +1898,11 @@ impl<D: BlockDevice> Fs<D> {
         let space = &self.st.space;
         let biggest = needs.biggest.max(self.dirty_biggest);
         let long = needs.long + self.dirty_long;
-        // The dirty chunks' short blocks are no more than all their blocks.
         let pool_runs = needs.pool_runs + self.pending_nodes();
         let unwritten = self.unwritten_blocks();
-        let short_blocks = needs.short_blocks + unwritten + pool_runs * NODE_BLOCKS;
+        // A long run is counted as one, below, and not by its blocks again.
+        let unwritten_short = unwritten - self.dirty_long_blocks;
+        let short_blocks = needs.short_blocks + unwritten_short + pool_runs * NODE_BLOCKS;
         space.open_free() >= needs.blocks + unwritten + extra + needs.kept_back
             && space.slots(biggest, 2 * long + short_blocks.div_ceil(biggest) + 2)
             // What is kept back must be where nodes fit, or it is of no use
@@ -2053,7 +2057,7 @@ impl<D: BlockDevice> Fs<D> {
         }
         // What the chunks that wait need of the tree is an upper bound. It is
         // made exact before anything is refused, or history given up, for it.
-        if !self.enough(&needs, extra) && !self.dirty.is_empty() && self.room_for_checkpoint(0)? {
+        if !self.enough(&needs, extra) && !self.dirty.is_empty() && self.holds_unwritten()? {
             self.checkpoint()?;
             needs = self.needs_now(&txn, extra)?;
         }
@@ -2174,6 +2178,7 @@ impl<D: BlockDevice> Fs<D> {
                         fs.dirty_blocks -= blocks_of(old.len());
                         if blocks_of(old.len()) > NODE_BLOCKS {
                             fs.dirty_long -= 1;
+                            fs.dirty_long_blocks -= blocks_of(old.len());
                         }
                     }
                     match over {
@@ -2182,6 +2187,7 @@ impl<D: BlockDevice> Fs<D> {
                             fs.dirty_blocks += blocks_of(bytes.len());
                             if blocks_of(bytes.len()) > NODE_BLOCKS {
                                 fs.dirty_long += 1;
+                                fs.dirty_long_blocks += blocks_of(bytes.len());
                                 fs.dirty_biggest = fs.dirty_biggest.max(blocks_of(bytes.len()));
                             }
                             fs.dirty.insert((object, offset), bytes);
@@ -2371,6 +2377,7 @@ impl<D: BlockDevice> Fs<D> {
         self.dirty_blocks = 0;
         self.dirty_biggest = 0;
         self.dirty_long = 0;
+        self.dirty_long_blocks = 0;
         self.dirty_nodes = DirtyNodes::default();
         Ok(())
     }
@@ -2655,6 +2662,21 @@ impl<D: BlockDevice> Fs<D> {
         Ok(self.enough(&Needs { blocks: 0, long: 0, biggest: NODE_BLOCKS, short_blocks: 0, pool_runs, kept_back: 0 }, 0))
     }
 
+    /// Whether there are places for the chunks that wait, and for the nodes that
+    /// writing them takes. That was asked when each was let in, with places to
+    /// spare. Some of those the nodes of its commit have taken since, so they
+    /// are not asked for again.
+    fn holds_unwritten(&mut self) -> Result<bool, Error> {
+        if self.dirty.is_empty() {
+            return Ok(true);
+        }
+        let unwritten = self.unwritten_blocks();
+        let nodes = self.pool_runs()? + self.pending_nodes();
+        let short = unwritten - self.dirty_long_blocks + nodes * NODE_BLOCKS;
+        let biggest = self.dirty_biggest.max(NODE_BLOCKS);
+        Ok(self.st.space.open_free() >= unwritten && self.st.space.slots(biggest, 2 * self.dirty_long + short.div_ceil(biggest)))
+    }
+
     /// The node places a checkpoint may need for the pool's own tree. With no
     /// chunk to write that is all it allocates: no more than the tree has,
     /// and a little for what it grows by.
@@ -2691,8 +2713,7 @@ impl<D: BlockDevice> Fs<D> {
             }
             let runs = self.pool_runs()? + self.pending_nodes();
             // And for the chunks that wait, which the first of them writes.
-            let chunks = self.dirty.is_empty() || self.room_for_checkpoint(0)?;
-            if !chunks || !self.st.space.slots(NODE_BLOCKS, runs) {
+            if !self.holds_unwritten()? || !self.st.space.slots(NODE_BLOCKS, runs) {
                 return Ok(false);
             }
             self.pool_dirty = true;
