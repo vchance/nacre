@@ -1326,7 +1326,7 @@ impl<D: BlockDevice> Fs<D> {
             rolled_back_from: self.rolled_back_from,
             unsure: self.unsure,
             missing_part: self.missing_part,
-            failed: self.failed,
+            failed: self.failed || self.st.write_failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
             given_up_for_room: self.given_up_for_room,
             oldest_commit: self.commits.first().copied().unwrap_or(self.vol.head),
@@ -1419,7 +1419,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     pub(crate) fn writable(&self) -> Result<(), Error> {
-        if self.failed {
+        if self.failed || self.st.write_failed {
             Err(Error::Failed)
         } else if self.read_only {
             Err(Error::ReadOnly)
@@ -2396,9 +2396,10 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
-    /// The device failed a request that was not a change to the head. The
-    /// pool is failed, as a failed write is (`docs/filesystem.md` 10.4):
-    /// nothing more is written until it is opened again.
+    /// The device failed a request that was not a change to the head, and for
+    /// more than a block that does not read. The pool is failed, as a failed
+    /// write is (`docs/filesystem.md` 10.4): nothing more is written until it
+    /// is opened again.
     pub fn fail(&mut self) {
         self.failed = true;
     }

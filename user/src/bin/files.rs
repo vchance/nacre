@@ -451,6 +451,16 @@ impl DiskDevice {
         }
     }
 
+    /// The same for a read from `block` on. A block that does not read, on a
+    /// drive that answers, is told apart: it costs that read and not the pool.
+    /// A write or a flush the drive fails is never told so.
+    fn unread(&self, ended: nacre_blk::Ended, block: u64) -> DeviceError {
+        match ended {
+            nacre_blk::Ended::Answered(nacre_blk::answer::MEDIUM) => DeviceError::Medium(block),
+            ended => self.failed(ended),
+        }
+    }
+
     fn exchange(&mut self, relative: u64, count: u64, write: bool) -> Result<(), DeviceError> {
         beat();
         let label = if write { nacre_blk::op::WRITE } else { nacre_blk::op::READ };
@@ -460,7 +470,7 @@ impl DiskDevice {
         }
         let answer = disk_raw(self.driver, &Message::new(label, [relative, count, 0, 0]), self.range);
         user::storetime::disk(label, count, started, clock());
-        answer.map(drop).map_err(|ended| self.failed(ended))
+        answer.map(drop).map_err(|ended| if write { self.failed(ended) } else { self.unread(ended, relative / self.factor) })
     }
 
     /// The device on the new driver's range, joined and flushed
@@ -703,7 +713,7 @@ impl BlockDevice for DiskDevice {
                 self.factor,
                 DISK_DATA,
                 |index, within, offset, bytes| buffer_put(at, offset, &chunk[index].1[within..within + bytes]),
-                |pack| self.send(nacre_blk::op::WRITEV, pack),
+                |pack| self.send(nacre_blk::op::WRITEV, pack, None),
             )?;
         }
         Ok(())
@@ -726,7 +736,8 @@ impl BlockDevice for DiskDevice {
                 DISK_DATA,
                 |_, _, _, _| {},
                 |pack| {
-                    self.send(nacre_blk::op::READV, pack)?;
+                    let first = pack.parts().first().map_or(0, |part| sizes[part.0].0);
+                    self.send(nacre_blk::op::READV, pack, Some(first))?;
                     core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
                     for &(index, within, offset, bytes) in pack.parts() {
                         buffer_get(at, offset, &mut chunk[index].1[within..within + bytes]);
@@ -797,7 +808,8 @@ impl DiskDevice {
     /// Sends what `pack` holds as a vectored call, and again for the rest after a
     /// budget stop (`nacre_blk::send`); the data of the pack is in the buffer
     /// already. An answer other than `OK` fails the write as a failed `WRITE`.
-    fn send(&mut self, label: u32, pack: &nacre_blk::Pack) -> Result<(), DeviceError> {
+    /// `reads`: for a read, the first block of the pack's first extent.
+    fn send(&mut self, label: u32, pack: &nacre_blk::Pack, reads: Option<u64>) -> Result<(), DeviceError> {
         let (range, driver, at) = (self.range, self.driver, self.at);
         if label == nacre_blk::op::WRITEV {
             UNFLUSHED.store(true, Ordering::Relaxed);
@@ -825,7 +837,10 @@ impl DiskDevice {
             Ok(()) => Ok(()),
             Err(_) if ended.is_some() => Err(self.failed(ended.unwrap())),
             Err(nacre_blk::answer::TIMEOUT) => Err(self.failed(nacre_blk::Ended::TimedOut)),
-            Err(other) => Err(self.failed(nacre_blk::Ended::Answered(other))),
+            Err(other) => match reads {
+                Some(block) => Err(self.unread(nacre_blk::Ended::Answered(other), block)),
+                None => Err(self.failed(nacre_blk::Ended::Answered(other))),
+            },
         }
     }
 

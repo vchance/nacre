@@ -78,7 +78,7 @@ struct Driver {
     /// extents whose bit is set had landed in the drive's cache when the driver
     /// went in the middle of it (`BlockDevice::write_many`).
     subset: Option<u64>,
-    /// Reads that fail with a medium error.
+    /// Reads that the drive does not answer in time.
     fail_reads: Rc<Cell<usize>>,
     /// Blocks that do not read until they are written again: a medium error each.
     bad_reads: Rc<RefCell<BTreeSet<u64>>>,
@@ -154,7 +154,7 @@ impl BlockDevice for Driver {
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         if self.fail_reads.get() > 0 && !self.lost.get() {
             self.fail_reads.set(self.fail_reads.get() - 1);
-            return Err(DeviceError::Medium(block));
+            return Err(DeviceError::Timeout);
         }
         self.step()?;
         let end = block + buffer.len().div_ceil(BLOCK) as u64;
