@@ -21,7 +21,7 @@ use crate::changes::{FILTER_BYTES, Filter};
 use crate::proto::{
     self, BUFFER, COMMIT_BYTES, DURABLE, HANDLES, ID_BYTES, OP_MASK, PATH_MAX, ROOT_HANDLE, SESSION_BADGE, SESSIONS,
     DERIVED_BADGE, DERIVED_CAP_MOST, DERIVED_MADE, DERIVED_SESSIONS, GENERATION_SHIFT, GIVEN, GRANTS, INSTANCE_SHIFT, MAX_INSTANCE, NONCE_BITS, NONCE_SHIFT,
-    ROOT_BYTES, ROOTS,
+    PART_BYTES, PartLine, ROOT_BYTES, ROOTS,
     TXN_BYTES, TXN_ITEMS, TXNS, VERSION_BYTES, flag, kind, mark, op, status,
 };
 
@@ -980,7 +980,7 @@ impl<D: BlockDevice + Clone> Service<D> {
         if info.failed {
             // The driver is gone, not the pool: opening it again on the same
             // device would only fail and lose what a new driver can read.
-            if fs.device().lost() {
+            if fs.devices().any(D::lost) {
                 self.detached = true;
                 self.loss_read_only = info.read_only;
                 self.lost_at = Some((info.pool, info.sequence));
@@ -1022,6 +1022,11 @@ impl<D: BlockDevice + Clone> Service<D> {
     /// pool reads may be in a volatile cache a power cut takes away, and a
     /// durable commit is then never answered `OK` from it.
     pub fn rewire(&mut self, device: D, flushed: bool) -> Result<(), RewireError> {
+        self.rewire_parts(vec![device], flushed)
+    }
+
+    /// [`Service::rewire`] of a volume of several parts: a new device for each.
+    pub fn rewire_parts(&mut self, devices: Vec<D>, flushed: bool) -> Result<(), RewireError> {
         // A pool that was read-only (a failure it did not survive, a root
         // that did not read, the supervisor's latch) stays read-only on a
         // device that takes writes; one that was writable follows a device
@@ -1053,9 +1058,9 @@ impl<D: BlockDevice + Clone> Service<D> {
             session.txns.clear();
             session.maps.clear();
         }
-        let read_only = device.info().read_only || was_read_only;
+        let read_only = devices.iter().any(|device| device.info().read_only) || was_read_only;
         self.reopened_flushed = flushed;
-        match Fs::open(device, OpenOptions { read_only, ..crate::open::options() }) {
+        match Fs::open_parts(devices,OpenOptions { read_only, ..crate::open::options() }) {
             Ok(fs) => {
                 let info = fs.info();
                 self.loss_read_only = info.read_only;
@@ -1153,9 +1158,10 @@ impl<D: BlockDevice + Clone> Service<D> {
         // writes again (a rewire), and that changes nothing.
         let read_only = self.unproven || was_read_only;
         let (generation, unproven) = (self.generation, self.unproven);
-        let device = fs.into_device();
-        let spare = device.clone();
-        let probe = device.clone();
+        // Of every part.
+        let devices = fs.into_devices();
+        let spare = devices.clone();
+        let probe = devices.clone();
         // The reopen count is the low half of the generation and must not carry
         // into the instance: used up, the service answers `FAILED` from here on.
         if self.generation & u64::from(u32::MAX) == u64::from(u32::MAX) {
@@ -1169,9 +1175,9 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.unproven = true;
         let only_reading = OpenOptions { read_only: true, ..crate::open::options() };
         self.fs = if read_only {
-            Fs::open(device, only_reading).ok()
+            Fs::open_parts(devices, only_reading).ok()
         } else {
-            Fs::open(device, crate::open::options()).or_else(|_| Fs::open(spare, only_reading)).ok()
+            Fs::open_parts(devices, crate::open::options()).or_else(|_| Fs::open_parts(spare, only_reading)).ok()
         };
         // A drive that now shows no trace of the checkpoint the pool was at
         // (both copies of its root record read wrong) shows an older pool.
@@ -1191,7 +1197,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             // A rewire holds a new drive to this.
             self.lost_at = Some(at);
         }
-        if probe.lost() {
+        if probe.iter().any(D::lost) {
             // The first failure was a time-out, and the driver was found gone
             // only by these reads (a new instance answering the old one's
             // session `INVALID`). It is the driver's loss, not the pool's
@@ -1702,7 +1708,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([result[0], result[1], result[2], generation], output))
             }
             // What a program that was handed folders has no use for.
-            op::INFO | op::VOLUME if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
+            op::INFO | op::VOLUME | op::PARTS if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
+            op::PARTS => {
+                let leaving = fs.separation();
+                let mut end = 0;
+                for ((id, device, state), out) in fs.partitions().zip(buffer.chunks_exact_mut(PART_BYTES)) {
+                    let left = leaving.filter(|separation| separation.part == id).map_or(0, |separation| separation.left);
+                    let state = state.map_or(0, |state| state as u64);
+                    out.copy_from_slice(&PartLine { id, place: device.place(), blocks: device.info().blocks, left, state }.encode());
+                    end += PART_BYTES;
+                }
+                let info = fs.info();
+                Ok(([end as u64, info.free_blocks, info.data_blocks, generation], end))
+            }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::VOLUME => {
                 // A name is at most a record's, far less than the buffer.

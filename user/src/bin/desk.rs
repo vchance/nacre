@@ -39,7 +39,7 @@ const PICTURE: Spot = user::spot!(0x1000_0000, picture::HEADER + (64 << 20));
 const PICTURE_MOST: usize = 64 << 20;
 const APART: usize = PICTURE_MOST + 4096;
 const THEIRS: Spot = user::spot!(0x1_0000_0000, MOST * APART);
-/// Between two counts of the beat: the console gives up after two seconds.
+/// Between two writes of the beat: the console gives up after two seconds.
 const BEAT: u64 = 500_000_000;
 /// The least between two frames (docs/design-ui.md 2.3).
 const FRAME_GAP: u64 = 16_700_000;
@@ -327,6 +327,7 @@ fn run(argument: Argument) -> Result<(), &'static str> {
     };
     desk.whole();
     desk.compose();
+    long(BEAT_AT).store(clock(), Release);
     // The console reads it and no more.
     let shared = derive(memory, rights::READ, 0).map_err(|_| "could not derive")?;
     let request = Request::Picture { bytes: bytes as u64, width: width as u32, height: height as u32 };
@@ -381,7 +382,7 @@ fn run(argument: Argument) -> Result<(), &'static str> {
         }
         let now = clock();
         if now >= beat {
-            long(BEAT_AT).fetch_add(1, Release);
+            long(BEAT_AT).store(now, Release);
             beat = now.saturating_add(BEAT);
         }
         if desk.damage.width != 0 && now >= frame {
@@ -394,13 +395,15 @@ fn run(argument: Argument) -> Result<(), &'static str> {
 /// Does what the test keys that came say: false to end.
 #[cfg(feature = "desk-test")]
 fn test(desk: &mut Desk) -> bool {
-    use user::link::desk::{END, HANG, KEYS, MARK, REFUSE};
+    use user::link::desk::{END, HANG, KEYS, LATE, MARK, REFUSE};
     let bits = user::wait_until(KEYS, 0, 0).unwrap_or(0);
     desk.refuses |= bits & REFUSE != 0;
-    if bits & HANG != 0 {
-        if let Ok(nap) = user::create_notification(BUDGET) {
-            let _ = user::wait_until(nap, 0, NEVER);
-        }
+    if bits & (HANG | LATE) != 0
+        && let Ok(nap) = user::create_notification(BUDGET)
+    {
+        let until = if bits & HANG != 0 { NEVER } else { clock().saturating_add(8_000_000_000) };
+        let _ = user::wait_until(nap, 0, until);
+        let _ = delete(nap);
     }
     if bits & END != 0 {
         return false;

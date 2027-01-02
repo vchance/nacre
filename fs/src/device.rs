@@ -105,6 +105,11 @@ pub trait BlockDevice {
     fn lost(&self) -> bool {
         false
     }
+    /// Where the device begins on its drive, in bytes, if it is a partition
+    /// and that is known. Only said to people.
+    fn place(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {

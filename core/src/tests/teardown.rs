@@ -802,6 +802,7 @@ fn a_budget_destroyed_from_below_leaves_its_parent() {
 fn what_was_reclaimed_is_counted() {
     use crate::metrics::Reclaimed;
     let mut w = world();
+    w.rig.whole_pass();
     w.create(w.sub, ENDPOINT);
     w.ok(call::ALLOCATE, [w.sub, 1, 0, 0]);
     w.destroy();
@@ -969,6 +970,34 @@ fn a_holder_of_a_devices_registers_cannot_keep_their_destroy_going() {
     w.rig.check();
 }
 
+/// A `MAP` of such registers that has more holds to come when the `DESTROY`
+/// begins answers `GONE` at its next one, with nothing left mapped.
+#[test]
+fn a_map_of_a_devices_registers_stops_when_their_destroy_begins() {
+    let mut w = world();
+    let (control, sub) = (w.control, w.sub_object);
+    let q = w.rig.spawn(&[(control, rights::CONTROL)], sub);
+    let registers = w.rig.ok(q, call::DEVICE_MEMORY, [0, DEVICE_BASE as u64, 8, 0])[1];
+    let object = w.rig.object_in(q, registers).expect("made");
+    let x = other(&mut w, &[]);
+    let held = give(&w.rig, q, registers, x);
+    w.rig.scheduler.global().map_step = 1;
+    w.rig.paused = true;
+    assert_eq!(w.rig.call(x, call::MAP, [held, AT, 0, 0]), Outcome::Blocked);
+    let d = w.rig.domain(x);
+    let mapped = |w: &World| {
+        let all = w.rig.scheduler.progress(d);
+        all.into_iter().find(|m| m.0 as u64 == AT).map(|m| m.1)
+    };
+    assert_eq!(mapped(&w), Some(1));
+    let (p, slot) = (w.p, w.sub);
+    assert_eq!(w.rig.call(p, call::DESTROY, [slot, 0, 0, 0]), Outcome::Blocked);
+    assert!(w.rig.exists(object), "the steps have not come to it");
+    assert_eq!(w.rig.step(x), failed(status::GONE));
+    assert_eq!(mapped(&w), None);
+    w.rig.check();
+}
+
 /// An object with more holders than one hold makes dead: between two steps the
 /// holders left copy it, use it, move and delete it, and the `DESTROY` ends
 /// all the same, with every capability to it dead.
@@ -976,6 +1005,7 @@ fn a_holder_of_a_devices_registers_cannot_keep_their_destroy_going() {
 fn holders_act_between_the_steps_that_make_their_capabilities_dead() {
     for kind in [NOTIFICATION, ENDPOINT, abi::kind::CONTEXT] {
         let mut w = world();
+        w.rig.whole_pass();
         let made = w.create(w.sub, kind);
         let object = w.rig.object_in(w.p, made).expect("made");
         let (q, r) = (other(&mut w, &[]), other(&mut w, &[]));
@@ -1024,6 +1054,7 @@ fn holders_act_between_the_steps_that_make_their_capabilities_dead() {
 #[test]
 fn a_budget_with_many_holders_goes_in_steps() {
     let mut w = world();
+    w.rig.whole_pass();
     let q = other(&mut w, &[]);
     while w.rig.scheduler.free_slots(w.rig.domain(q)) != 0 {
         give(&w.rig, w.p, w.sub, q);

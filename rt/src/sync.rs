@@ -6,7 +6,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
-use crate::{signal, wait};
+use crate::{NEVER, signal, wait_until};
 
 const FREE: u32 = 0;
 const HELD: u32 = 1;
@@ -34,6 +34,17 @@ impl<T> Mutex<T> {
     /// program's used for this lock and nothing else; every caller passes the
     /// same one. Not reentrant.
     pub fn with<R>(&self, wake: u64, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_bits(wake, 0, f)
+    }
+
+    /// As [`Mutex::with`], where `wake` is waited on for other things too: a
+    /// capability without a badge, whose signal is bit 0. That bit is this
+    /// lock's, and every other wait names its own.
+    pub fn with_first_bit<R>(&self, wake: u64, f: impl FnOnce(&mut T) -> R) -> R {
+        self.with_bits(wake, 1, f)
+    }
+
+    fn with_bits<R>(&self, wake: u64, mask: u64, f: impl FnOnce(&mut T) -> R) -> R {
         if self
             .state
             .compare_exchange(FREE, HELD, Acquire, Relaxed)
@@ -41,7 +52,7 @@ impl<T> Mutex<T> {
         {
             // A signal sent before the wait is kept, so none is lost.
             while self.state.swap(WANTED, Acquire) != FREE {
-                let _ = wait(wake);
+                let _ = wait_until(wake, mask, NEVER);
             }
         }
         // SAFETY: the state says this thread alone holds the lock.

@@ -148,6 +148,8 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             let _ = user::wait_until(asleep, 1, user::clock() + u64::from(number.unwrap_or(0)) * 1_000_000_000);
             Ok(u32::from(!change(start, name)))
         }
+        // Makes so many empty files in the folder it may write.
+        b"many" => Ok(u32::from(!many(start, number.unwrap_or(0)))),
         // Changes `a` and makes `made` in the folder it may write, and then
         // faults (with 1) or stays: a run that does not end by itself.
         b"halfway" => {
@@ -759,6 +761,19 @@ fn change(start: &Start<'_>, name: &str) -> bool {
         session.lookup(ROOT_HANDLE, 0, name).and_then(|file| session.write(file, 0, 0, b"changed", true))
     };
     done.is_ok() && session.close().is_ok()
+}
+
+fn many(start: &Start<'_>, count: u32) -> bool {
+    let grant = start.handles().find(|h| h.kind == start::kind::PATH_WRITE).map(|h| h.slot);
+    let Some(Ok(mut session)) = grant.map(Session::open) else {
+        return false;
+    };
+    let made = (0..count).all(|n| {
+        let name = alloc::format!("many-{n:04}");
+        let file = session.create(ROOT_HANDLE, 0, &name, kind::FILE, 0, false);
+        file.and_then(|file| session.release(file)).is_ok()
+    });
+    made && session.close().is_ok()
 }
 
 /// Changes `a` and makes `made` in the folder that may be written.

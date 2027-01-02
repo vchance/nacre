@@ -691,7 +691,7 @@ pub fn known_by(session: &user::stick::Session) -> (Identity, u64) {
     (named_stick(session).identity, session.number())
 }
 
-const OFF: &str = "files are off until the next start";
+pub const OFF: &str = "files are off until the next start";
 
 /// Why the pool did not say what it is.
 fn why_not(failure: Failure) -> &'static str {

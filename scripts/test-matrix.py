@@ -2474,6 +2474,180 @@ def run_two_pools(machine, name, log, timeout):
     return "".join(texts), problems
 
 
+# The second partition of a strand: 80 MiB, more than the least that may join.
+STRAND_SECTORS = 80 * 1024 * 1024 // 512
+STRAND_FIRST = POOL_FIRST + POOL_SECTORS
+# What the first is filled with, so that what a boot writes goes on the second.
+# In several files: a file is one change, for which the pool wants about twice
+# the room while it is made.
+STRAND_FILL = 3 << 20
+STRAND_FILES = [f"fill{n}" for n in range(8)]
+
+
+def strand_fill(name):
+    return random.Random(name).randbytes(STRAND_FILL)
+
+
+def strand_table(disk, order=(0, 1), here=(True, True)):
+    """Writes the partition table of `make_strand`'s disk: its two partitions in
+    `order`, one that is not `here` of another type."""
+    parts = [(POOL_FIRST, POOL_SECTORS, 0x23), (STRAND_FIRST, STRAND_SECTORS, 0x24)]
+    table = [(ESP_TYPE, bytes([0x22]) * 16, 34, 161, 0, "efi")]
+    for n in order:
+        first, count, guid = parts[n]
+        table.append((NACRE_TYPE if here[n] else BASIC_DATA_TYPE, bytes([guid]) * 16, first, first + count - 1, 0, "data"))
+    with open(disk, "r+b") as f:
+        for at, data in gpt_blocks(STRAND_FIRST + STRAND_SECTORS + 2048, table):
+            f.seek(at)
+            f.write(data)
+
+
+def strand_parts(disk):
+    """The bytes of both partitions."""
+    with open(disk, "rb") as f:
+        return [f.seek(first * 512) and f.read(count * 512)
+                for first, count in ((POOL_FIRST, POOL_SECTORS), (STRAND_FIRST, STRAND_SECTORS))]
+
+
+def strand_host(disk, *what):
+    """Runs `nacre-fs` on copies of both partitions: `what` is its command and
+    what follows the image."""
+    images = [disk + ".one", disk + ".two"]
+    for image, data in zip(images, strand_parts(disk)):
+        with open(image, "wb") as f:
+            f.write(data)
+    done = subprocess.run([NACRE_FS, what[0], images[0], *what[1:], "--with", images[1]], capture_output=True)
+    for image in images:
+        os.remove(image)
+    return done
+
+
+def strand_check(disk, boot):
+    """`host_check` of both partitions."""
+    problems = []
+    checked = strand_host(disk, "check")
+    if checked.returncode != 0:
+        problems.append("nacre-fs check: " + (checked.stdout + checked.stderr).decode(errors="replace").strip().replace("\n", "; "))
+    count = strand_host(disk, "cat", "boots")
+    if count.returncode != 0 or count.stdout != struct.pack("<Q", boot):
+        problems.append(f"nacre-fs reads a boot counter of {count.stdout!r}, not {boot}")
+    for name in STRAND_FILES:
+        fill = strand_host(disk, "cat", name)
+        if fill.returncode != 0 or fill.stdout != strand_fill(name):
+            problems.append(f"{name}, which helps to fill the first partition, is not as it was")
+    return problems
+
+
+def make_strand(disk):
+    """A disk with a volume of two partitions, made on the host: the first is
+    filled with files, and then the second joins."""
+    images = [disk + ".one", disk + ".two"]
+    fill = disk + ".fill"
+    for path in images:
+        if os.path.exists(path):
+            os.remove(path)
+
+    def host(*step):
+        done = subprocess.run([NACRE_FS, *step], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise OSError(f"nacre-fs {step[0]}: {(done.stdout + done.stderr).strip()!r}")
+
+    host("mkfs", images[0], str(POOL_SECTORS * 512 >> 20))
+    for name in STRAND_FILES:
+        with open(fill, "wb") as f:
+            f.write(strand_fill(name))
+        host("put", images[0], name, fill)
+    with open(images[1], "wb") as f:
+        f.truncate(STRAND_SECTORS * 512)
+    host("join", images[0], images[1], "--erase")
+    with open(disk, "wb") as f:
+        f.truncate((STRAND_FIRST + STRAND_SECTORS + 2048) * 512)
+        for at, path in ((POOL_FIRST, images[0]), (STRAND_FIRST, images[1])):
+            f.seek(at * 512)
+            with open(path, "rb") as part:
+                f.write(part.read())
+        f.seek(34 * 512)
+        f.write(fat_esp(b"boot-a"))
+    for path in images + [fill]:
+        os.remove(path)
+    strand_table(disk)
+
+
+def strand_machine():
+    """`block_machine` on a disk with a volume of two partitions
+    (docs/design-strands.md, stage S4)."""
+    return dict(block_machine(), name="x86-virtio-blk-strand", runner=run_strand,
+                note="a volume of two partitions, one of them missing, and one of them old")
+
+
+def run_strand(machine, name, log, timeout):
+    """The volume is served with both partitions, in either order of the table,
+    and what is written goes on both. Without one of them, and with one that is
+    some boots old, it is not written, and nothing is formatted."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step, check):
+        text = boot_once(command, log, timeout)
+        texts.append(f"===== {step} =====\n{text}")
+        problems.extend(f"{step}: {p}" for p in check(text))
+
+    def unwritten(step, check):
+        before = strand_parts(disk)
+        boot(step, check)
+        if strand_parts(disk) != before:
+            problems.append(f"{step}: a partition was written")
+
+    make_strand(disk)
+    # Past its rings, where only content and nodes are.
+    data = 200 * 4096
+    first = strand_parts(disk)
+    boot("both", lambda text: check_block(text, 1, strand=True) + strand_check(disk, 1))
+    if strand_parts(disk)[1][data:] == first[1][data:]:
+        problems.append("both: nothing was written on the second partition")
+    strand_table(disk, order=(1, 0))
+    boot("the other way round", lambda text: check_block(text, 2, strand=True) + strand_check(disk, 2))
+    for n, what in ((0, "the first"), (1, "the second")):
+        strand_table(disk, here=(n != 0, n != 1))
+        unwritten(f"without {what}", lambda text: check_refused(
+            text, "files: refusing the data partition: the volume has another partition, which is missing"))
+    strand_table(disk)
+    boot("both again", lambda text: check_block(text, 3, strand=True) + strand_check(disk, 3))
+    with open(disk, "r+b") as f:
+        f.seek(STRAND_FIRST * 512)
+        f.write(first[1])
+
+    def old(text):
+        # Read-only where a state still reads that both partitions hold whole, and not opened where none does.
+        # Which of the two is the volume's history to say. Never written, which `unwritten` sees.
+        found = [f"saw '{PANIC.search(text).group(0)}'"] if PANIC.search(text) else []
+        lines = ("files: the partition does not say for sure which state is the last",
+                 "files: refusing the data partition: the pool on it does not open")
+        if not any(line in text for line in lines):
+            found.append("it was neither opened read-only nor refused")
+        if "files: formatted" in text:
+            found.append("it was formatted")
+        return found + expect_lines(text, ["all programs done, kernel still running"])
+
+    unwritten("with an old one", old)
+    os.remove(disk)
+    return "".join(texts), problems
+
+
+def strand_rewire_machine():
+    """`x86-files-rewire` on a volume of two partitions: the driver is ended
+    while a client commits, and the file service is put on the new one with both
+    (docs/design-strands.md, stage S4)."""
+    machine = driver_restart_machine("on")
+    name = "x86-files-rewire-strand"
+    old = os.path.join(OUT, machine["name"] + "-stick.img")
+    command = [a.replace(old, os.path.join(OUT, name + "-stick.img")) for a in machine["command"]]
+    assert command != machine["command"]
+    return dict(machine, name=name, command=command, strand=True,
+                note="the block driver ended and restarted under a volume of two partitions, the file service kept with its sessions")
+
+
 def crash_machine():
     """`block_machine` on a disk of its own, killed among durable writes and
     booted again (docs/design-files-on-disk.md section 6.1)."""
@@ -6671,10 +6845,11 @@ def read_only_boot_of_pool(disk, log, timeout):
     return text, problems
 
 
-def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHURN_SECOND):
-    """One boot of the machine with a disk, the `boot`th of its pool."""
-    opened = "serving" if boot == 1 else "opened"
-    size = layout.kib
+def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHURN_SECOND, strand=False):
+    """One boot of the machine with a disk, the `boot`th of its pool. `strand`: the
+    pool is `make_strand`'s, which was there before the first."""
+    opened = "serving" if boot == 1 and not strand else "opened"
+    size = layout.kib + (STRAND_SECTORS // 2 if strand else 0)
     # The root task names the driver that ended.
     restarted = "root: the storage driver (instance 0) ended" in text
     driver = nvme_lines(True, layout, restarted) if nvme else (
@@ -6683,7 +6858,8 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHUR
         "esp: the boot file is unchanged and the other copy is installed",
     )
     problems = expect_lines(text, driver + (
-        "store: serving 2 partitions",
+        f"store: serving {3 if strand else 2} partitions",
+        *(["files: the volume has 2 partitions"] if strand else []),
         f"files: {opened} a pool of {size} KiB on the data partition,",
         f"files: boot {boot} of this pool",
         "files: churn found " + ("none" if boot == 1 else f"{(boot - 1) * CHURN}"),
@@ -6709,7 +6885,7 @@ def check_block(text, boot=1, nvme=False, layout=SMALL, reread=True, second=CHUR
         problems.append("the file service's first start did not serve the kernel range")
     if nvme and "esp: " in text:
         problems.append("the EFI updater ran")
-    if ("files: formatted a blank partition" in text) != (boot == 1):
+    if ("files: formatted a blank partition" in text) != (boot == 1 and not strand):
         problems.append("formatted a pool that was there" if boot > 1 else "did not format the blank partition")
     return problems
 
@@ -6896,11 +7072,15 @@ def run_restart_once(machine, name, log, timeout, seed):
     kernel = in_nvme_target(X86_KERNEL, "restart") if nvme else in_restart_target(X86_KERNEL)
     make_stick(kernel, stick, options=(options + "\n").encode())
     command = on_disk(machine, disk)
-    make_disk(disk, SMALL)
+    strand = machine.get("strand", False)
+    if strand:
+        make_strand(disk)
+    else:
+        make_disk(disk, SMALL)
     outside = outside_gate(disk, SMALL) if nvme else None
     text = boot_once(command, log, timeout)
     os.remove(stick)
-    problems = check_block(text, 1, nvme=nvme, reread=False, second=CHURN_SECOND_SHORT)
+    problems = check_block(text, 1, nvme=nvme, reread=False, second=CHURN_SECOND_SHORT, strand=strand)
     if nvme and outside_gate(disk, SMALL) != outside:
         problems.append("THE DISK CHANGED outside the gate")
     # The pool is opened by the second start and by each instance after it.
@@ -6940,7 +7120,7 @@ def run_restart_once(machine, name, log, timeout, seed):
         if not stale and not stuck and "drv: half" not in text:
             problems.append("the driver never held a batch with half of it written")
     if rewire == "on" and not stale:
-        problems += check_rewires(text, kills)
+        problems += check_rewires(text, kills, 2 if strand else 1)
     else:
         problems += [f"missing 'root: files restarted (instance {k}'" for k in range(2, kills + 2)
                      if f"root: files restarted (instance {k}," not in text]
@@ -6962,12 +7142,16 @@ def run_restart_once(machine, name, log, timeout, seed):
     # What the client was answered for is on the pool, checked on the host.
     top = durable(text)
     problems += check_memory(text, machine["ram"]) + expect_lines(text, ["all programs done"])
-    problems += host_check(disk, 1)
-    image = disk + ".pool"
-    with open(image, "wb") as f:
-        f.write(pool_partition(disk))
-    cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
-    os.remove(image)
+    if strand:
+        problems += strand_check(disk, 1)
+        cat = strand_host(disk, "cat", "churn")
+    else:
+        problems += host_check(disk, 1)
+        image = disk + ".pool"
+        with open(image, "wb") as f:
+            f.write(pool_partition(disk))
+        cat = subprocess.run([NACRE_FS, "cat", image, "churn"], capture_output=True)
+        os.remove(image)
     held = struct.unpack("<Q", cat.stdout[:8])[0] if cat.returncode == 0 and len(cat.stdout) >= 8 else None
     if held is None or held < top:
         problems.append(f"LOST: the pool's churn is {held} and the client was answered for {top}")
@@ -7048,7 +7232,7 @@ def driver_kills_mid_request(text):
     return mid
 
 
-def check_rewires(text, kills):
+def check_rewires(text, kills, parts=1):
     """What a run in which the file service is put on each new driver and keeps
     its sessions must show (docs/restart-w2.md): the root task rewired it once
     per driver, never restarted it; it re-opened the driver and flushed before
@@ -7072,8 +7256,9 @@ def check_rewires(text, kills):
     if not re.search(r"block 0 were refused(?! by the new driver)", text):
         problems.append("the service did not see the blocks outside its partition refused at its first start")
     refused = text.count("files: the blocks just outside the data partition and block 0 were refused by the new driver")
-    if refused != kills:
-        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills}")
+    # Of each partition of the volume.
+    if refused != kills * parts:
+        problems.append(f"the service saw the blocks outside its partition refused by the new driver {refused} times, wanted {kills * parts}")
     if "files: WRONG, block" in text:
         problems.append("a block outside the partition was served")
     reattached = len(re.findall(r"^files: reattached \(driver instance \d+, generation", text, re.MULTILINE))
@@ -7540,24 +7725,15 @@ def desk_machine():
     return dict(machine, command=command + ["-display", "none", "-serial", "stdio"])
 
 
-def desk_rendered(name, width, height, mark):
-    """The pixels of the console's part in the space, from the host's drawing, in a file of the machine `name`'s own:
-    repeats of it run at once."""
-    out = os.path.join(OUT, f"{name}-picture{'-mark' if mark else ''}.ppm")
-    subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "desk-picture", "--", str(width), str(height), out]
-                   + (["mark"] if mark else []), cwd=ROOT, check=True)
-    with open(out, "rb") as f:
-        return ppm_pixels(f.read())[2]
-
-
 def ppm_pixels(picture):
     header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", picture)
     return int(header.group(1)), int(header.group(2)), picture[header.end():]
 
 
 def run_desk(machine, name, log, timeout):
-    """Two boots: in the first the screen program is made to hang while its
-    picture is shown, in the second to end."""
+    """Three boots: in the first the screen program is made to hang while its
+    picture is shown, in the second to end, in the third to end while the text
+    is shown."""
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
@@ -7567,7 +7743,7 @@ def run_desk(machine, name, log, timeout):
     big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(40000))
     host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
     texts, problems, seen_size = [], [], {"name": name}
-    for boot, ending in enumerate(("f11", "f12"), 1):
+    for boot, ending in enumerate(("f11", "f12", "f12"), 1):
         deadline = time.monotonic() + timeout / 2
         with open(log, "wb") as out, tempfile.TemporaryDirectory() as sockets:
             path = os.path.join(sockets, "monitor")
@@ -7609,6 +7785,10 @@ def expected_aside(text, seen):
     """`text` without the shell's words for the `refused` starts that a desktop's test made fail on purpose, which
     `PANIC` takes for a machine that did not come up. A start that fails beyond those is still seen."""
     return text.replace("could not start it", "", seen.get("refused", 0))
+
+
+# The keys the console's line may name on the text face (`console::bar::keys`).
+TEXT_KEYS = ("Ctrl-] windows", "Ctrl-] space", "Ctrl-] takes the keys back")
 
 
 class DeskScreen:
@@ -7660,11 +7840,13 @@ class DeskScreen:
         raise OSError("no whole picture of the screen")
 
     def text_face(self, line="text   keys: Nacre"):
-        """The text is on the screen, under the console's line `line`, with nothing of the picture left."""
+        """The text is on the screen, under the console's line `line` with the keys at its right end, and with nothing of
+        the picture left."""
         def ready():
             picture = self.shot()
             console = read_screen(picture)[0].split("\n")
-            if console[0].strip() != line or "?" * 4 in "".join(console):
+            said, _, keys = console[0].strip().partition("    ")
+            if said != line or keys.strip() not in TEXT_KEYS or "?" * 4 in "".join(console):
                 return False
             width, _, pixels = ppm_pixels(picture)
             height = self.seen["height"]
@@ -7711,9 +7893,23 @@ class DeskScreen:
         self.monitor.key("ctrl-backslash")
         self.text_face(line)
 
-    def space(self, mark=False):
-        want = self.seen["mark" if mark else "plain"]
-        return self.shows(want, "the picture the host drew" + (" with the mark" if mark else ""))
+    def space(self, there, arrows="", line=""):
+        """The console's part is the space as the host draws it with what `there` tells of (`space-picture`'s lines),
+        the focus `arrows` from where it starts, and `line` the console's line: `WORDS|windows`."""
+        stem = os.path.join(OUT, self.seen["name"] + "-space")
+        with open(stem + ".txt", "w", encoding="utf-8") as f:
+            f.write("\n".join([f"line|{line}" if "|" in line else f"line|{line}|", *there]) + "\n")
+        subprocess.run(["cargo", "run", "-q", "-p", "console", "--example", "space-picture", "--", str(self.seen["width"]),
+                        str(self.seen["height"]), stem + ".ppm", stem + ".txt", arrows], cwd=ROOT, check=True)
+        with open(stem + ".ppm", "rb") as f:
+            want = ppm_pixels(f.read())[2]
+        return self.shows(want, f"the space with {there}, the focus '{arrows}' from its start")
+
+    def space_line(self, line="space  keys: Nacre"):
+        """The space is on the screen, by the console's line alone."""
+        def ready():
+            return read_screen(self.shot())[0].split("\n")[0].strip().partition("    ")[0] == line
+        self.wait(ready, f"the space with the line '{line}'", 30)
 
     def start(self):
         """The first prompt, and the screen's size: the console's part's."""
@@ -7724,9 +7920,7 @@ class DeskScreen:
             lambda: re.search(r"console: screen (\d+)x(\d+) \(stride .*interrupts", self.output()[mark:], re.S),
             "the screen's size in `stats`")
         width, height = int(found.group(1)), int(found.group(2))
-        if "plain" not in self.seen:
-            plain, marked = (desk_rendered(self.seen["name"], width, height, mark) for mark in (False, True))
-            self.seen.update(width=width, height=height, plain=plain, mark=marked)
+        self.seen.update(width=width, height=height)
         self.text_face()
 
 
@@ -7739,15 +7933,179 @@ def desk_windows_machine():
                 note="windows: two programs side by side, Alt-Tab, a hung and a flooding one, one ended takes its window")
 
 
-def run_desk_windows(machine, name, log, timeout, session=None):
+def desk_space_machine():
+    """The space (docs/design-ui.md 9e): a pool with some folders, runs that change files in them and a program that holds two, looked at
+    from the text, from the windows and while a command of the shell works. Each picture is compared, pixel for pixel, with what the host
+    draws of the same folders, runs and program."""
+    machine = desk_machine()
+    return dict(machine, name="x86-full-desk-space", runner=run_desk_space,
+                note="the space: folders, what runs changed and what a program holds, by keys alone, also while a command works")
+
+
+def run_desk_space(machine, name, log, timeout):
+    files = {"check": startcheck_elf(), "letters/bank.txt": b"a letter\n", "notes/garden.txt": b"beans\n", "notes/gone": b"an old list\n",
+             "notes/ideas.txt": b"none\n", "reports/2026.csv": b"1,2\n", "work/invoices/001.txt": b"12.00\n", "work/invoices/002.txt": b"7.50\n"}
+    return run_desk_windows(machine, name, log, timeout, session=desk_space_session, files=files, lines=40000)
+
+
+def desk_space_session(screen):
+    monitor = screen.monitor
+    screen.start()
+    stem = os.path.join(OUT, screen.seen["name"])
+    top = ["slab|", "name|big", "name|check", "name|letters/", "name|notes/", "name|reports/", "name|work/"]
+    letters = ["slab|letters", "name|bank.txt"]
+    reports = ["slab|reports", "name|2026.csv"]
+    work = ["slab|work", "name|invoices/"]
+
+    def key(name, times=1):
+        for _ in range(times):
+            monitor.key(name)
+
+    # Nothing has run: the folders, by the key at the prompt. What is typed there is nobody's.
+    there = top + letters + ["slab|notes", "name|garden.txt", "name|gone", "name|ideas.txt"] + reports + work
+    key("ctrl-bracket_right")
+    save_png(screen.space(there), stem + "-stage6-folders.png")
+    before = len(screen.output())
+    monitor.type("list\r")
+    key("right")
+    screen.space(there, "r")
+    key("left")
+    screen.space(there)
+    if "running:" in screen.output()[before:]:
+        raise OSError("a line typed in the space reached the shell")
+    # There are no windows, so the key leads back to the text, and Ctrl-\\ does too.
+    key("ctrl-bracket_right")
+    screen.text_face()
+    key("ctrl-bracket_right")
+    screen.space(there)
+    # How long one arrow takes from the key to the screen, with nothing else at work: the console's own count.
+    for arrow, at in (("right", "r"), ("left", "")) * 3:
+        key(arrow)
+        screen.space(there, at)
+        screen.to_text()
+        mark = len(screen.output())
+        screen.command("stats", "on the screen after")
+        took = re.search(r"the space's last key was on the screen after (\d+) us", screen.output()[mark:])
+        print(f"{screen.seen['name']}: one arrow, from the key to the screen: {int(took.group(1)) / 1000:.0f} ms", flush=True)
+        key("ctrl-bracket_right")
+        screen.space(there, at)
+    screen.to_text()
+
+    # Three runs, and each has its pane on the folder it changed, which comes before the others.
+    for number, run in enumerate(("--write /notes /check change 0 garden.txt", "--write /notes /check change 0 gone",
+                                  "--write /work/invoices /check change 0 002.txt"), 1):
+        screen.command(f"run {run}", f"(run {number};")
+    invoices = ["slab|work/invoices", "name|001.txt", "name|002.txt|changed|3"]
+    notes = ["slab|notes", "name|garden.txt|changed|1", "name|ideas.txt"]
+    runs = ["run|1|check", "change|notes|garden.txt|changed", "run|2|check", "change|notes|gone|removed",
+            "run|3|check", "change|work/invoices|002.txt|changed"]
+    there = invoices + notes + top + letters + reports + work + runs
+    key("ctrl-bracket_right")
+    # The focus stays on the folder it was on, the third now.
+    screen.space(there, "rr")
+    key("left")
+    key("up")
+    save_png(screen.space(there, "ru"), stem + "-stage6-runs.png")
+    # Enter lifts the pane: the folder as it was before that run. An arrow puts it back, and so does Enter.
+    old = ["then|garden.txt", "then|gone", "then|ideas.txt"]
+    key("ret")
+    save_png(screen.space([*there, "was|notes|2", *old], "ru"), stem + "-stage6-lifted.png")
+    key("left")
+    screen.space(there, "rul")
+    key("ret")
+    screen.space([*there, "was|notes|1", *old], "rul")
+    key("ret")
+    screen.space(there, "rul")
+    key("down")
+    key("right")
+    screen.space(there, "rr")
+    screen.to_text()
+
+    # A program in a window that holds two folders: from the windows the key leads to the space, and back.
+    screen.command("run --term --write /notes --read /reports /check wait", "started 4")
+    held = notes + reports + invoices + top + letters + work + runs + [
+        "program|4|check", "holds|notes|change|notes", "holds|reports|read|reports"]
+    key("ctrl-bracket_right", 2)
+    save_png(screen.space(held, "rrr", "|windows"), stem + "-stage6.png")
+    key("ctrl-bracket_right")
+    screen.wait(lambda: read_screen(screen.shot())[0].split("\n")[0].strip().startswith("work   keys: program \"check\" 4"),
+                "the windows again", 30)
+    screen.to_text()
+
+    # While a command of the shell works: the space comes, its keys work, and the line says how to stop the command.
+    mark = screen.type_line("show big")
+    screen.said("line 000050 ", mark)
+    key("ctrl-bracket_right", 2)
+    busy = "working: Ctrl-C stops it|windows"
+    save_png(screen.space(held, "rrr", busy), stem + "-stage6-working.png")
+    key("left")
+    screen.space(held, "rr", busy)
+    key("right")
+    if "interrupted" in screen.output()[mark:] or "line 039999 " in screen.output()[mark:]:
+        raise OSError("looking at the space stopped the command, or it ended before it was looked at")
+    key("ctrl-backslash")
+    screen.said("interrupted", mark)
+    screen.prompt(mark, "the command that was stopped")
+    screen.text_face()
+
+    mark = len(screen.output())
+    screen.command("stats", "the space drawn in")
+    for line in re.findall(r"(?:console: the space|console: screen|capability places|memory)[^\n]*", screen.output()[mark:]):
+        print(f"{screen.seen['name']}: {line}", flush=True)
+
+    # The program ends and its window is closed: the space comes in its place, without it.
+    key("ctrl-bracket_right")
+    monitor.type("x\r")
+    time.sleep(3)
+    monitor.type("\r")
+    screen.space(there, "rr")
+    screen.to_text()
+    screen.command("list", "running:")
+
+    # While a long `undo` works, which asks the same file service as the space does: the arrows move the focus, and it is not stopped.
+    # What the folders hold changes all the while, so only the frame is looked at, whose colour nothing else has, and of it the column:
+    # names that come and go move a row at most.
+    def frame():
+        width, _, pixels = ppm_pixels(screen.shot())
+        at = pixels.find(b"\xff\xc0\x40")
+        while at % 3 and at >= 0:
+            at = pixels.find(b"\xff\xc0\x40", at + 1)
+        return at // 3 % width if at >= 0 else -1
+
+    # As many as the small pool keeps the history of.
+    screen.command("run --write /letters /check many 600", "(run 5;")
+    mark = screen.type_line("undo 5")
+    screen.said("type yes to do it: ", mark)
+    monitor.type("yes\r")
+    time.sleep(0.5)
+    key("ctrl-bracket_right")
+    screen.space_line("space  keys: Nacre   working: Ctrl-C stops it")
+    was = screen.wait(lambda: max(frame(), 0), "the focus while `undo` works", 20)
+    for _ in range(3):
+        time.sleep(0.2)
+        if frame() != was:
+            raise OSError("the focus moved to another column with no key pressed")
+    pressed = time.monotonic()
+    key("left")
+    screen.wait(lambda: frame() not in (-1, was), "the focus moves while `undo` works", 20)
+    print(f"{screen.seen['name']}: the focus moved {time.monotonic() - pressed:.1f} s after the key, under `undo`", flush=True)
+    if "put back" in screen.output()[mark:].split("type yes to do it: ")[-1]:
+        raise OSError("the undo ended before the space was looked at")
+    screen.said("put back 600", mark)
+    key("ctrl-bracket_right")
+    screen.text_face()
+
+
+def run_desk_windows(machine, name, log, timeout, session=None, files=None, lines=8000):
     disk = os.path.join(OUT, name + "-disk.img")
     command = on_disk(machine, disk)
     with open(disk, "wb") as f:
         f.write(virtio_gpt())
     format_pool(disk)
     # A file that takes the shell some seconds to show.
-    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(8000))
-    host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), "big", big)
+    big = b"".join(b"line %06d of a long file, which is shown\n" % n for n in range(lines))
+    for where, body in {"big": big, **(files or {})}.items():
+        host_put(disk, (POOL_FIRST * 512, POOL_SECTORS * 512), where, body)
     problems = []
     seen = {"name": name}
     deadline = time.monotonic() + timeout
@@ -7873,9 +8231,21 @@ def desk_windows_session(screen):
     monitor.type("g")
     windows(64, (64, "late", "g", ""))
 
-    # A program that ends takes its window with it, with nobody typing a command.
+    # A program that ends takes its window with it, with nobody typing a command. The space would come in the last one's place,
+    # but this small machine has no memory for it: a program with a window has 2 MiB and its picture, and keeps them until the
+    # shell's next command, so the one that crashed and this one still have theirs. What comes then is the still picture, not the
+    # prompt, and the line says why.
     monitor.type("Q")
-    screen.space()
+    windows("0+bare")
+    before = len(screen.output())
+    monitor.type("list\r")
+    time.sleep(2)
+    if "running:" in screen.output()[before:]:
+        raise OSError("a line typed where the last window was reached the shell")
+    to_text()
+    screen.command("list", "running:")
+    monitor.key("ctrl-bracket_right")
+    screen.space(["slab|", "name|big"])
     to_text()
     screen.command("list", "running:")
 
@@ -8064,7 +8434,7 @@ def desk_text_session(screen):
     for _ in range(2):
         keys("alt-tab")
         enter_closes()
-    screen.windows("0+copied", [])
+    screen.space(["slab|", "name|big"], line="copied")
 
     # Eight programs, each in a window, and no ninth.
     screen.to_text(held)
@@ -8157,12 +8527,33 @@ def desk_mouse_session(screen):
         return screen.windows(f"{focus}{mouse.at() if arrow else ''}", specs)
 
     # No arrow until the mouse says something; then it is on the still picture.
+    top = ["slab|", "name|big"]
+
+    def arrow():
+        return f"arrow|{mouse.x}|{mouse.y}"
+
     screen.to_windows()
-    screen.space()
+    screen.space(top)
     mouse.to(mouse.x + 10, mouse.y + 6)
-    windows("0", [])
+    screen.space([*top, arrow()])
     screen.to_text()
     screen.command("run --window panes left", "started 1")
+    # A press chooses what is under it: the program's block at the foot, and then the folder by its words. What the arrow covered comes
+    # back where it goes.
+    with_program = [*top, "program|1|panes"]
+    monitor.key("ctrl-bracket_right")
+    monitor.key("ctrl-bracket_right")
+    screen.space([*with_program, arrow()], "", "|windows")
+    mouse.to(100 * scale, height - 60 * scale)
+    screen.space([*with_program, arrow()], "", "|windows")
+    mouse.button(True)
+    screen.space([*with_program, arrow()], "d", "|windows")
+    mouse.button(False)
+    mouse.to(60 * scale, line + 60 * scale)
+    mouse.button(True)
+    mouse.button(False)
+    screen.space([*with_program, arrow()], "", "|windows")
+    screen.to_text()
     screen.command("run --window panes right", "started 2")
     screen.to_windows()
 
@@ -8414,9 +8805,9 @@ def desk_laptop_session(screen, size, usb=False):
     screen.said(FULL_NVME_SAYS_READ_ONLY, 0)
     screen.said("files: on the NVMe drive, read-only", 0)
     screen.command("files", "old.txt")
-    # With no program started the picture is the screen program's still one.
+    # With no program started the key leads to the space, and that reads the drive and writes nothing.
     screen.to_windows()
-    screen.space()
+    screen.space(["slab|", "name|old.txt", "name|panes"])
     screen.to_text()
 
     # What `panes talk` writes, as the terminal is given it.
@@ -8479,34 +8870,62 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     """One boot of `desk_machine`."""
     screen = DeskScreen(monitor, process, log, deadline, seen_size)
     output, wait, said, type_line = screen.output, screen.wait, screen.said, screen.type_line
-    command, shot, text_face, space = screen.command, screen.shot, screen.text_face, screen.space
+    command, text_face = screen.command, screen.text_face
     screen.start()
 
-    # Ctrl-] at the prompt goes to the picture, below the console's line.
-    monitor.key("ctrl-bracket_right")
-    save_png(space(), os.path.join(OUT, seen_size["name"] + "-stage1.png"))
-    if boot == 2:
-        # The program ends while its picture is shown: the console goes to the
-        # text by itself, says so, and the prompt works.
-        monitor.key(ending)
-        text_face("text   keys: Nacre   the screen program does not answer")
+    def window(mark=""):
+        return screen.windows("1" + mark, ["1:panes:left::"])
+
+    def gone():
+        """The screen program hangs or has ended while its picture was shown: the console is at the text by itself and
+        says so, the prompt works, and the key leads to the space, which needs nothing of that program."""
+        silent = "the screen program does not answer"
+        text_face(f"text   keys: Nacre   {silent}")
         command("list", "running:")
         monitor.key("ctrl-bracket_right")
-        time.sleep(1)
-        text_face("text   keys: Nacre   the screen program does not answer")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        monitor.key("ctrl-bracket_right")
+        text_face(f"text   keys: Nacre   {silent}")
+        command("list", "running:")
+
+    # Ctrl-] at the prompt goes to the windows, below the console's line.
+    command("run --window panes left", "started 1")
+    monitor.key("ctrl-bracket_right")
+    save_png(window(), os.path.join(OUT, seen_size["name"] + "-stage1.png"))
+    if boot == 2:
+        monitor.key(ending)
+        gone()
+        return
+    if boot == 3:
+        # It ends while the text is shown, where nothing looks at its beat. The key finds that out, and leads to the space at once.
+        silent = "the screen program does not answer"
+        monitor.key("ctrl-backslash")
+        text_face()
+        # First it is only held up, for 8 s: the key leads on to the space, whose line no longer says so once it answers again, and the
+        # next key finds its picture.
+        monitor.key("f8")
+        time.sleep(3)
+        monitor.key("ctrl-bracket_right")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        screen.space_line("space  keys: Nacre")
+        monitor.key("ctrl-bracket_right")
+        window()
+        monitor.key("ctrl-backslash")
+        text_face()
+        monitor.key(ending)
+        # Longer than the 2 s without a beat after which it counts as gone.
+        time.sleep(4)
+        text_face()
+        monitor.key("ctrl-bracket_right")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        monitor.key("ctrl-bracket_right")
+        text_face(f"text   keys: Nacre   {silent}")
         command("list", "running:")
         return
 
     # A frame of one small rectangle is copied.
     monitor.key("f10")
-    space(mark=True)
-    # What is typed in the picture, which cannot be seen, goes nowhere.
-    before = len(output())
-    monitor.type("list\r")
-    time.sleep(2)
-    space(mark=True)
-    if "running:" in output()[before:]:
-        raise OSError("a line typed in the picture reached the shell")
+    window("+mark")
     # Ctrl-\ always ends at the text, also pressed twice.
     monitor.key("ctrl-backslash")
     text_face()
@@ -8514,12 +8933,12 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     text_face()
     command("stats", "picture copied whole in")
     monitor.key("ctrl-bracket_right")
-    space(mark=True)
+    window("+mark")
     monitor.key("ctrl-backslash")
     text_face()
 
     # A program that has the terminal is named in the line, and either key takes it back.
-    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 1):
+    for number, key in enumerate(("ctrl-backslash", "ctrl-bracket_right"), 2):
         mark = type_line("run demo")
         said("demo: type a line:", mark)
         text_face('text   keys: program "demo"')
@@ -8560,19 +8979,34 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     print(f"x86-full-desk: a command on files while the service still hangs: {waited:.1f} s", flush=True)
     if waited > 9:
         raise OSError(f"a command on a file service that hangs took {waited:.1f} s")
+    # The space comes while it hangs, says that the folder does not answer, and is left by the text key at once.
+    monitor.key("ctrl-bracket_right")
+    window("+mark")
+    monitor.key("ctrl-bracket_right")
+    screen.space(["slab|", "silent", "program|1|panes"], "", "|windows")
+    if time.monotonic() - stalled > 38:
+        raise OSError("the file service may have answered again before the space was looked at")
+    monitor.key("down")
+    screen.space(["slab|", "silent", "program|1|panes"], "d", "|windows")
+    monitor.key("up")
+    monitor.key("ctrl-backslash")
+    text_face()
     # The service is back: the change was made.
     time.sleep(max(0, 45 - (time.monotonic() - stalled)))
+    # The space asks it again although no command was typed since the one that gave up.
+    monitor.key("ctrl-bracket_right")
+    window("+mark")
+    monitor.key("ctrl-bracket_right")
+    screen.space(["slab|", "name|big", "program|1|panes"], "", "|windows")
+    monitor.key("ctrl-backslash")
+    text_face()
     command("remove big", "is kept")
 
     # The program hangs while its picture is shown.
     monitor.key("ctrl-bracket_right")
-    space(mark=True)
+    window("+mark")
     monitor.key(ending)
-    text_face("text   keys: Nacre   the screen program does not answer")
-    command("list", "running:")
-    monitor.key("ctrl-bracket_right")
-    time.sleep(1)
-    text_face("text   keys: Nacre   the screen program does not answer")
+    gone()
 
 
 def run_shell_files(machine, name, log, timeout):
@@ -8625,6 +9059,72 @@ def run_shell_files(machine, name, log, timeout):
     with open(disk, "rb") as f:
         if f.read() != blank:
             problems.append("a disk with no table was written")
+    os.remove(disk)
+    return "\n".join(texts), problems
+
+
+# What is typed at the shell of a volume of two partitions, boot by boot.
+STRAND_PARTS = ["  partition at 1.0 MiB   32.0 MiB   in use", "  partition at 33.0 MiB   80.0 MiB   in use"]
+STRAND_SCRIPTS = [
+    [
+        (["nacre shell; type help", "> "], "parts\r"),
+        ([" free", *STRAND_PARTS, "> "], "files\r"),
+        (["  fill0  3145728 bytes", "  fill7  3145728 bytes", "> "], "write letter on both\r"),
+        (["wrote 8 bytes"], None),
+    ],
+    [
+        (["nacre shell; type help", "> "], "show letter\r"),
+        (["on both", "> "], "parts\r"),
+        ([*STRAND_PARTS, "> "], None),
+    ],
+]
+
+
+def shell_strand_machine():
+    """`shell_files_machine` on a volume of two partitions
+    (docs/design-strands.md, stage S4)."""
+    return dict(shell_files_machine(), name="x86-full-shell-strand", runner=run_shell_strand,
+                note="types at the shell: the partitions of a volume of two, and a file that outlives QEMU's end")
+
+
+def run_shell_strand(machine, name, log, timeout):
+    """Each boot is ended by killing QEMU, and the host looks at both partitions
+    after it. At last the second is missing: there are no files, and nothing is
+    written."""
+    disk = os.path.join(OUT, name + "-disk.img")
+    command = on_disk(machine, disk)
+    texts, problems = [], []
+
+    def boot(step, script, free=SHELL_FREE - 1):
+        with open(log, "wb") as out:
+            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+            try:
+                problem = type_script(process, log, timeout, script=script)
+            finally:
+                process.kill()
+                process.wait()
+        text = log_text(log)
+        texts.append(f"===== {step} =====\n{text}")
+        found = [problem] if problem else []
+        # Of the second partition root holds the storage manager's endpoint and
+        # the range at once in the first start, and the range from then on.
+        found += expect_lines(text, ()) + check_places(text, machine["places"][1][0] - 2, free)
+        problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
+
+    make_strand(disk)
+    for n, script in enumerate(STRAND_SCRIPTS, 1):
+        boot(f"boot {n}", script)
+        checked = strand_host(disk, "check")
+        if checked.returncode != 0:
+            problems.append(f"boot {n}: nacre-fs check: {(checked.stdout + checked.stderr).decode(errors='replace').strip()!r}")
+    letter = strand_host(disk, "cat", "letter")
+    if letter.returncode != 0 or letter.stdout != b"on both\n":
+        problems.append(f"on the host the letter reads {letter.stdout!r}")
+    strand_table(disk, here=(True, False))
+    before = strand_parts(disk)
+    boot("without the second", NO_FILES_SCRIPT, free=None)
+    if strand_parts(disk) != before:
+        problems.append("without the second: a partition was written")
     os.remove(disk)
     return "\n".join(texts), problems
 
@@ -15783,7 +16283,9 @@ def run_full_copy(machine, name, log, timeout):
             places = re.findall(r"root: usb: (\d+) slots are free, (\d+) at the least", text)
             if not places or any(int(low) < USBREAD_PLACES for _, low in places):
                 problems.append(f"the USB supervisor's free places: {places}, wanted {USBREAD_PLACES} or more")
-            problems += flat_places(places)
+            # With the faults the most free is said when the keyboard types again after `xhci` is started anew, before any stick is, and the
+            # boot ends with a stick served.
+            problems += flat_places(places, served=crash)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -22334,7 +22836,7 @@ SCRIPT += [(["no room to start it", "> "], None)]
 
 
 KEYS = {" ": "spc", "\r": "ret", "\x03": "ctrl-c", "\x1d": "ctrl-bracket_right",
-        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus", "/": "slash"}
+        "\x1c": "ctrl-backslash", "\x08": "backspace", "-": "minus", "_": "shift-minus", "/": "slash", ".": "dot"}
 
 
 def key_of(character):
@@ -24182,10 +24684,12 @@ def main():
         ramdisk_machine(),
         persist_machine(),
         two_pools_machine(),
+        strand_machine(), strand_rewire_machine(),
         crash_machine(),
-        shell_files_machine(),
+        shell_files_machine(), shell_strand_machine(),
         desk_machine(),
         desk_windows_machine(),
+        desk_space_machine(),
         desk_text_machine(),
         desk_mouse_machine(),
         desk_laptop_machine("", 1280, 800),

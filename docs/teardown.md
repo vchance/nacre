@@ -48,8 +48,8 @@ their nodes of the derivation tree (`Tree::join`), so that destroying it reads
 those and no table. At most 64 of them are made dead in a hold (`DEAD_BATCH`).
 Between two such holds the others still work: their holders may use, copy, move
 or delete them. The object goes when the list is empty, and every step first
-does again what it does for the object's kind (who waits is told, a mapping
-made meanwhile is removed). No holder can draw that out by adding to the object
+does again what it does for the object's kind (who began to wait meanwhile is
+told). No holder can draw that out by adding to the object
 again in each gap: a mapping, a DMA window, an attachment or a region of it is
 refused with `GONE` once its budget is being destroyed (`refuse_doomed`; for a
 device, the budget of the domain that claimed it). A `DESTROY` is answered when
@@ -151,9 +151,20 @@ is a half-made allocation of that size: its tree of pages is left on its
 budget's list of memory being freed (docs/limits.md 4.4 step 3), and the
 budget, which the tree refers to and which is not whole while it is charged
 for it, goes only after later steps have freed the list. Finding the object
-descends at most 16 budgets. No cursor is kept: a step looks at what is left, so a `DESTROY` of
-the same budget, by anyone with the right, carries on from where one stopped,
-and two may work at once; all are answered when the budget goes.
+descends at most 16 budgets.
+
+What runs on the budget is found by **one pass** over the domains, then the
+threads, then what each thread allocates: at most 16 domains, 64 threads and
+what 64 threads allocate in a hold (the last hold of a pass goes on to the
+devices and one object), and the thread that does the `DESTROY` remembers how
+far it is (`SWEEP_STEP`; less in tests, so that they split a pass). One pass
+is enough, as nothing a dying budget would pay for is made any more. If another
+core has to let one of them go first, the pass is made again after that, and
+the objects wait for it. Only then do the objects go, and of what is left only
+the calling thread and its domain can still need a budget. Nothing else is
+remembered: a `DESTROY` of the same budget, by anyone with the right, carries
+on from where one stopped, with a pass of its own, and two may work at once;
+all are answered when the budget goes.
 
 Between steps `finish` answers `After::Work`: the core takes its pending
 interrupts, preempts the thread if its timer is due, and calls `finish` with

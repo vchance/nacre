@@ -1224,6 +1224,28 @@ fn a_session_is_told_the_pool_and_the_volumes_name() {
     assert_eq!(nacre_files::attach::class(op::VOLUME), nacre_files::attach::Class::Read);
 }
 
+#[test]
+fn a_session_is_told_the_partitions_of_the_volume() {
+    use nacre_files::proto::{PART_BYTES, PartLine};
+    let mut rig = Rig::new(MemDevice::new(4096));
+    let fs = rig.service.fs().unwrap();
+    fs.set_smallest_part(256);
+    fs.join(MemDevice::new(2048), [9; 16]).unwrap();
+    let slot = rig.open(Rights::READ).unwrap();
+    let (status, words, bytes) = rig.call(slot, op::PARTS, [0; 4], &[]);
+    let info = rig.service.fs().unwrap().info();
+    assert_eq!((status, words[0], words[1], words[2]), (status::OK, 2 * PART_BYTES as u64, info.free_blocks, info.data_blocks));
+    let lines: Vec<PartLine> = bytes.as_chunks().0.iter().map(PartLine::decode).collect();
+    assert_eq!(lines.iter().map(|line| (line.blocks, line.left, line.state)).collect::<Vec<_>>(), [(4096, 0, 1), (2048, 0, 1)]);
+    assert_eq!((lines[1].id, lines[1].place), ([9; 16], None));
+    for place in [None, Some(0), Some(1 << 40)] {
+        let line = PartLine { id: [3; 16], place, blocks: 5, left: 6, state: 2 };
+        assert_eq!(PartLine::decode(&line.encode()), line);
+    }
+    assert_eq!(proto::input_len(op::PARTS, [u64::MAX; 4]), Some(0));
+    assert_eq!(nacre_files::attach::class(op::PARTS), nacre_files::attach::Class::Read);
+}
+
 /// The third word of `VOLUME`: how much of the history a full pool gave up.
 #[test]
 fn a_session_is_told_how_much_history_was_given_up_for_room() {
@@ -1757,7 +1779,7 @@ fn a_derived_grant_is_told_nothing_of_the_volume_and_the_top_is_not_derived() {
     let (mut rig, shell, inside, _) = granting();
     let badge = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
     let program = opened(&mut rig, badge).unwrap();
-    for operation in [op::INFO, op::VOLUME] {
+    for operation in [op::INFO, op::VOLUME, op::PARTS] {
         assert_eq!(rig.call(program, operation, [0; 4], &[]).0, status::DENIED, "{operation}");
     }
     assert_eq!(derive(&mut rig, shell, &[(ROOT_HANDLE, READING)], 0), Err(status::DENIED));
