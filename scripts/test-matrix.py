@@ -7872,6 +7872,8 @@ def desk_mouse_machine():
     machine = desk_windows_machine()
     command = [a if a != "qemu-xhci" else "qemu-xhci,id=usb,addr=3" for a in machine["command"]]
     command[command.index("-m") + 1] = "1G"
+    # Four cores: on one, two programs that call without pause starve the drivers, which the root task then takes for hung.
+    command[command.index("-smp") + 1] = "4"
     # The IOMMU before the controller, which has its message interrupt only then: without, `xhci` looks every 20 ms.
     iommu = next(i for i, a in enumerate(command) if a.startswith("intel-iommu"))
     moved = command[iommu - 1:iommu + 1]
@@ -7879,7 +7881,7 @@ def desk_mouse_machine():
     at = command.index("qemu-xhci,id=usb,addr=3") - 1
     command[at:at] = moved
     command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", "usb-mouse,id=m1,bus=usb.0,port=3"]
-    return dict(machine, command=command, name="x86-full-desk-mouse", kernel="fulldeskusb", runner=run_desk_mouse, ram=1024,
+    return dict(machine, command=command, name="x86-full-desk-mouse", kernel="fulldeskusb", runner=run_desk_mouse, ram=1024, cores=4,
                 note="a USB keyboard and mouse: the arrow, focus by press, swapping windows, marking text, what a program hears, five programs")
 
 
