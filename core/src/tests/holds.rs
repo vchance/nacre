@@ -354,8 +354,14 @@ fn a_destroy_of_a_smaller_budget_that_finishes_a_larger_one() {
     assert!(rig.exists(object), "it waits for the domain");
     let did = destroyed(&mut rig, p, inner);
     assert!(!rig.exists(object));
-    row("a DESTROY that finishes a larger one: threads", did.threads, 40 * T);
-    row("a DESTROY that finishes a larger one: domains", did.domains, 20 * D);
+    // The domain's last step is 12T, as without the larger one. One budget, the
+    // caller's own, adds 2T for who else destroys it: the others go with their
+    // last capability and look at no thread.
+    row("a DESTROY that finishes a larger one: threads", did.threads, 14 * T + 24);
+    // Once for each budget that goes, for what is unmapped, and twice besides.
+    let depth = abi::budget::MAX_DEPTH as usize;
+    row("a DESTROY that finishes a larger one: domains", did.domains, (depth + 2) * D + 1);
+    row("a DESTROY that finishes a larger one: objects", did.objects, 740);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading
