@@ -835,6 +835,18 @@ impl Rig {
         out
     }
 
+    /// After a request that only asks about the volume: it holds what it held.
+    /// Where something on the drive is damaged, a file may not read.
+    fn as_before(&mut self, what: &str) {
+        if self.lies() > 0 {
+            return;
+        }
+        let head = self.head.clone();
+        if let Some(Err(error)) = self.look(|fs| holds(fs, &head)) {
+            panic!("{what} changed the volume: {error}");
+        }
+    }
+
     /// The pool was opened again: it holds the model at its checkpoint, with
     /// or without `doubt`, the changes of a request whose end is not known.
     /// Says whether they are there. `new` for a new instance of the service,
@@ -1279,6 +1291,12 @@ impl Rig {
 
         match op {
             op::INFO => {}
+            op::VOLUME => {
+                let name = options().name;
+                assert!(out.len() == 16 + name.len() && out[..16] == options().pool && out[16..] == *name.as_bytes(), "the volume's identifier and name: {out:?}");
+                assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
+                self.as_before("VOLUME");
+            }
             op::LOOKUP => {
                 let dir = held(&client, a);
                 need(&dir, Rights::LOOKUP, "lookup");
