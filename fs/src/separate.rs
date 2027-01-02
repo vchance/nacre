@@ -876,7 +876,8 @@ mod tests {
         let (part, bad) = (0..2)
             .map(|n| {
                 let mut out = Vec::new();
-                leaves(&fs.pool.root, &mut fs.st, &fs.st.table.iter().nth(n).unwrap().addresses(), &mut out);
+                let places = fs.st.table.iter().nth(n).unwrap().addresses();
+                leaves(&fs.pool.root, &mut fs.st, &places, &mut out);
                 (n, out)
             })
             .max_by_key(|(_, out)| out.len())
