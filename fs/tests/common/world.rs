@@ -508,7 +508,17 @@ impl<D: Probe> World<D> {
             }
             Step::SeparateAnd(which, ops) => {
                 self.run(&Step::Separate(*which))?;
-                self.run(&Step::Busy(ops.clone(), End::Atomic))?;
+                // A pin, an old version, or an overwrite: each changes other
+                // leaves of the pool's tree.
+                let pin = self.model.pins.keys().nth(*which as usize % self.model.pins.len().max(1)).cloned();
+                match (which % 3, pin) {
+                    (0, Some(name)) => {
+                        prop_assert_eq!(self.fs().unpin(&name), Ok(()));
+                        self.model.pins.remove(&name);
+                    }
+                    (1, _) => self.run(&Step::Drop(*which / 3))?,
+                    _ => self.run(&Step::Busy(ops.clone(), End::Atomic))?,
+                }
                 self.run(&Step::Move(3, 20))?;
             }
             Step::Move(steps, blocks) => {

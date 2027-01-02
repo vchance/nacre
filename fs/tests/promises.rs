@@ -413,11 +413,26 @@ impl Kept {
                         Err(e) => return went(e),
                     }
                 }
+                // A pin is taken away, or an old version: that changes the
+                // volume's records in the middle, and nobody waits for it.
+                if n % 3 == 0 {
+                    let pins = fs.pins().map_err(|e| format!("{e:?}"))?;
+                    let changed = if let Some((name, _)) = pins.get(pins.len() / 2) {
+                        fs.unpin(name)
+                    } else {
+                        let old = fs.commits().map_err(|e| format!("{e:?}"))?[0].sequence;
+                        if old == fs.head() { Ok(()) } else { fs.drop_commit(old).map(drop) }
+                    };
+                    if let Err(e) = changed {
+                        return went(e);
+                    }
+                    adds_up(&mut fs).map_err(|e| format!("after the change before step {n}: {e}"))?;
+                }
                 // Before the first step too. Of the writes one in three is waited
                 // for. Any of the others may be there after a cut, with all
                 // before it, or not.
-                if n % 2 == 0 {
-                    let durable = n % 6 == 2;
+                if n % 2 == 1 {
+                    let durable = n % 6 == 3;
                     kept.byte = kept.byte % 250 + 1;
                     let files = 1 << (n / 2 % FILES as u64);
                     let new = rewritten(found, files, kept.byte);

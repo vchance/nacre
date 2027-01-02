@@ -371,7 +371,7 @@ fn into_single_blocks_and_out_of_a_full_volume() {
 fn changes_that_nobody_waits_for_between_any_two_steps() {
     const FILES: u64 = 6;
     const PIECES: u64 = 40;
-    for (rounds, leaves) in [(2, 2), (5, 3), (8, 3), (12, 4), (25, 6)] {
+    for (rounds, leaves) in [(2, 1), (5, 1), (8, 2), (12, 3), (25, 4)] {
         changes_between_steps(rounds, leaves, FILES, PIECES);
     }
 }
@@ -418,7 +418,8 @@ fn changes_between_steps(rounds: u64, leaves: u64, files: u64, pieces: u64) {
         fs.separate(&id).unwrap();
         let mut done = false;
         for at in 0..steps {
-            if at < 150 && (case != 2 || at % 3 == 0) {
+            // In the second case nothing but versions go at first.
+            if at < 150 && (case == 0 || case == 2 && at % 3 == 0 || case == 1 && at > 5) {
                 let (file, n) = (at % FILES, at * 7 % PIECES);
                 write(&mut fs, &mut now, file, n, 900_000 + at, Durability::Atomic).unwrap();
             }
