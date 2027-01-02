@@ -851,9 +851,12 @@ was the only good copy of a confirmed `h`, one cut lost both.
 **The tests** (section 11) run these tables: each line of A with every state of its
 blocks, each of them followed by every line of B, the same after each failure of C,
 the lines of D, a roll-back cut between its steps, and then seeded runs of many openings with cuts and failures mixed. They ask two things:
-what opens is `c` or newer, and it opens writable. One part in S1, two and three in S2.
+what opens is `c` or newer, and it opens writable.
 
-**Nothing of 7.3 to 7.5 has been run yet.** It is worked out on paper.
+**What has been run** (`fs/tests/rings.rs`, 2027-01-02): the logic of the rings alone
+(`fs/src/rings.rs`), on a model of a disk, for one to three parts, with six wrong
+take-overs beside it that had to be found out. **Not yet:** the store, its trees and
+freed blocks (claim 4), and a real drive.
 
 ### 7.6 Formatting
 

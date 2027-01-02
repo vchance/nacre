@@ -965,8 +965,12 @@ fn many_openings_with_cuts_and_failures() {
 fn the_long_runs_find_every_wrong_take_over() {
     println!("cuts alone: {}", long_runs(Way::OwnSlot, 0..400, false).expect_err("the first draft was not found out"));
     let mut missed = Vec::new();
-    // The last two take thousands of runs to find; the first of them has a test
-    // of its own besides.
+    // `NoFirstFlush` is found as a block written twice with no flush between: a
+    // rule broken, and not a root lost. No run here shows that one would be.
+    // The last two take thousands of runs to find (seeds 7713 and 8732 when this
+    // was written). If one is missed after a change of the order in which the dice
+    // are rolled, more seeds may be all that is needed. The first of them has a
+    // test of its own besides.
     let ways = [Way::OwnSlot, Way::NoFirstFlush, Way::NoZeros, Way::OneFlush, Way::NotNewestAlone, Way::NextZeroAlone];
     for &way in &ways[..if common::short() { 4 } else { 6 }] {
         match long_runs(way, 0..20_000, true) {
