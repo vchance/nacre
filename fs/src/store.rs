@@ -123,6 +123,24 @@ impl Space {
         next(&self.free).into_iter().chain(self.waiting.values().filter_map(next)).min()
     }
 
+    /// Every free run, and every waiting one.
+    #[allow(clippy::type_complexity)]
+    pub fn every_run(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        (self.free.iter().collect(), self.waiting.values().flat_map(Runs::iter).collect())
+    }
+
+    /// Whether what is counted is what the runs say, of all parts and of the
+    /// closed one.
+    pub fn counts_are_right(&self) -> bool {
+        let (free, waiting) = self.every_run();
+        let sum = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
+        let closed = self.closed.as_ref().map_or((0, 0), |part| {
+            let (free, waiting, _) = self.inside(part);
+            (free, waiting)
+        });
+        (sum(&free), sum(&waiting)) == (self.free_blocks, self.waiting_blocks) && closed == self.closed_blocks()
+    }
+
     /// The free and the waiting blocks among the addresses of a part, and how
     /// many runs they are.
     pub fn inside(&self, part: &Range<u64>) -> (u64, u64, u64) {

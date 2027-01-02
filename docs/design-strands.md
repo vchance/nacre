@@ -229,6 +229,10 @@ The service counts, from tables it has in memory, and says:
 If used is more than room, it does not start and says what is missing. It does not drop history: how much to give up is the
 person's decision, with the commands for it. At least one part in use must remain. One part may leave at a time.
 
+**What is left for programs** is said too, before it starts: the room, less what is to be moved. A program that fills it
+makes the oldest versions go, by the rule that holds on every full volume, and then sooner than without the move. The move
+itself never gives one up.
+
 ### 5.2 The steps
 
 | State of the part | What happens | A power cut leaves |
@@ -428,7 +432,8 @@ From then on both partitions are needed: if one is deleted by another system, al
 Type the size of partition 4, 30.0 GiB, then JOIN:
 > separate NACRE-4F2A 5
 16.9 GiB move from partition 5 to partition 4, which has 29.5 GiB free. About 10 minutes, longer if programs use the disk.
-Everything goes on meanwhile. Stop with: separate NACRE-4F2A stop
+Everything goes on meanwhile. Programs have 12.0 GiB until it is done: if they fill that, old versions go sooner.
+Stop with: separate NACRE-4F2A stop
 Type yes:
 > parts
 NACRE-4F2A   30.0 GiB, 12.6 GiB free
@@ -467,7 +472,7 @@ Sizes are lines of code + tests, all *(guess)*.
 | **S3** | **Separating, in the engine and the host tool** | 1,100 + 1,600 | Host only. The hardest stage |
 | **S4** | **Nacre runs a strand:** sessions, badges, ranges, restart, `parts` | 800 + 700 | Boots with a strand made by the host tool; a missing and an old part; the driver ended in the middle of a write |
 | **S5** | **`join` at the prompt, live** | 400 + 400 | Boots: programs write and read all through it; files opened before stay open; `undo` of a run from before |
-| **S6** | **`separate` at the prompt, live:** slices, limits, stop, going on, `off` | 600 + 700 | The same, with the service and the driver ended in the middle, and both operations at once. Waits are measured |
+| **S6** | **`separate` at the prompt, live:** slices, limits, stop, going on, `off`; before it starts it says how much room programs have until it is done, and that old versions may go sooner if they fill it | 600 + 700 | The same, with the service and the driver ended in the middle, and both operations at once. Waits are measured |
 | **S7** | **`accept`** | 350 + 400 | Every old state of every part |
 | **S8** | **The laptop:** the gate, the report, the stick script | 300 + 400 | The laptop's layout in QEMU, every block outside the areas compared. Then your go, and the run |
 

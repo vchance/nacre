@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{pattern, same, same_head, sound, stamp};
+use super::{adds_up, pattern, same, same_head, sound, stamp};
 use nacre_fs::model::{self, Answer, Model, Op, observe};
 use nacre_fs::*;
 use proptest::prelude::*;
@@ -154,6 +154,8 @@ pub enum Step {
     Join,
     /// One of the parts, by this number, begins to leave, if it may.
     Separate(u8),
+    /// The same, and a change that nobody waits for comes before its first step.
+    SeparateAnd(u8, Vec<Guided>),
     /// So many steps of its move, each of so many blocks. Once it has left it
     /// is a spare partition again.
     Move(u8, u8),
@@ -166,9 +168,12 @@ pub fn step_or_parts() -> impl Strategy<Value = Step> {
     prop_oneof![
         30 => step(),
         3 => Just(Step::Join),
-        5 => any::<u8>().prop_map(Step::Separate),
-        25 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
-        1 => Just(Step::Stay),
+        3 => any::<u8>().prop_map(Step::Separate),
+        4 => (any::<u8>(), prop::collection::vec(any::<Guided>(), 1..5)).prop_map(|(which, ops)| Step::SeparateAnd(which, ops)),
+        // Mostly a few, so that programs' changes come between any two.
+        25 => (1u8..4, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
+        8 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
+        2 => Just(Step::Stay),
     ]
 }
 
@@ -501,12 +506,28 @@ impl<D: Probe> World<D> {
                     sound(self.fs.as_mut().unwrap()).map_err(fail)?;
                 }
             }
+            Step::SeparateAnd(which, ops) => {
+                self.run(&Step::Separate(*which))?;
+                // A pin, an old version, or an overwrite: each changes other
+                // leaves of the pool's tree.
+                let pin = self.model.pins.keys().nth(*which as usize % self.model.pins.len().max(1)).cloned();
+                match (which % 3, pin) {
+                    (0, Some(name)) => {
+                        prop_assert_eq!(self.fs().unpin(&name), Ok(()));
+                        self.model.pins.remove(&name);
+                    }
+                    (1, _) => self.run(&Step::Drop(*which / 3))?,
+                    _ => self.run(&Step::Busy(ops.clone(), End::Atomic))?,
+                }
+                self.run(&Step::Move(3, 20))?;
+            }
             Step::Move(steps, blocks) => {
                 let slice = Slice { blocks: u64::from(*blocks), pieces: 1 + *blocks as usize / 4 };
                 for _ in 0..*steps {
                     let leaving = self.fs().separation().is_some();
                     let moving = self.fs().move_some(slice).map_err(|e| fail(format!("move: {e:?}")))?;
                     self.caught_up();
+                    adds_up(self.fs.as_mut().unwrap()).map_err(fail)?;
                     if !self.fs().unsaved() {
                         sound(self.fs.as_mut().unwrap()).map_err(fail)?;
                     }
@@ -573,6 +594,10 @@ impl<D: Probe> World<D> {
                     }
                 }
             }
+        }
+        // Where partitions come and go, after every step: it walks all there is.
+        if self.joined != 0 {
+            adds_up(self.fs.as_mut().unwrap()).map_err(fail)?;
         }
         same_head(self.fs.as_mut().unwrap(), &self.model).map_err(fail)
     }

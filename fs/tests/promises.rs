@@ -287,6 +287,13 @@ fn sound<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
     if report.ok() { Ok(()) } else { Err(format!("{:?}", report.errors)) }
 }
 
+/// Nothing is counted twice and nothing is forgotten, also between two
+/// checkpoints.
+fn adds_up<D: BlockDevice>(fs: &mut Fs<D>) -> Result<(), String> {
+    let wrong = fs.blocks_add_up().map_err(|e| format!("{e:?}"))?;
+    if wrong.is_empty() { Ok(()) } else { Err(format!("{wrong:?}")) }
+}
+
 /// The partitions, and what may be found on them.
 #[derive(Clone)]
 struct Kept {
@@ -406,22 +413,50 @@ impl Kept {
                         Err(e) => return went(e),
                     }
                 }
+                // A pin is taken away, or an old version: that changes the
+                // volume's records in the middle, and nobody waits for it.
+                if n % 3 == 0 {
+                    let mut pins = fs.pins().map_err(|e| format!("{e:?}"))?;
+                    pins.retain(|(name, _)| !name.starts_with("keep"));
+                    let changed = if let Some((name, _)) = pins.get(pins.len() / 2) {
+                        fs.unpin(name)
+                    } else {
+                        let old = fs.commits().map_err(|e| format!("{e:?}"))?[0].sequence;
+                        fs.drop_commit(old).map(drop)
+                    };
+                    match changed {
+                        Ok(()) | Err(Error::Pinned) => {}
+                        Err(e) => return went(e),
+                    }
+                    adds_up(&mut fs).map_err(|e| format!("after the change before step {n}: {e}"))?;
+                }
+                // Before the first step too. Of the writes one in three is waited
+                // for. Any of the others may be there after a cut, with all
+                // before it, or not.
+                if n % 2 == 1 {
+                    let durable = n % 6 == 3;
+                    kept.byte = kept.byte % 250 + 1;
+                    let files = 1 << (n / 2 % FILES as u64);
+                    let new = rewritten(found, files, kept.byte);
+                    kept.allowed.insert(new);
+                    match write_as(&mut fs, files, kept.byte, if durable { Durability::Durable } else { Durability::Atomic }) {
+                        Ok(()) if durable => kept.allowed = BTreeSet::from([new]),
+                        Ok(()) => {}
+                        Err(e) => return went(e),
+                    }
+                    found = new;
+                    if state(&mut fs)? != found {
+                        return Err(format!("before step {n}: not what was written"));
+                    }
+                    adds_up(&mut fs).map_err(|e| format!("after the write before step {n}: {e}"))?;
+                }
                 match fs.move_some(Slice { blocks: 7, pieces: 4 }) {
                     Ok(Moving::More) => {}
                     Ok(Moving::Done) => break,
                     Ok(other) => return Err(format!("{other:?}")),
                     Err(e) => return went(e),
                 }
-                if n % 7 == 3 {
-                    kept.byte = kept.byte % 250 + 1;
-                    let files = 1 << (n / 7 % FILES as u64);
-                    let new = rewritten(found, files, kept.byte);
-                    kept.allowed.insert(new);
-                    match write(&mut fs, files, kept.byte) {
-                        Ok(()) => (found, kept.allowed) = (new, BTreeSet::from([new])),
-                        Err(e) => return went(e),
-                    }
-                }
+                adds_up(&mut fs).map_err(|e| format!("after step {n}: {e}"))?;
             }
             if fs.parts().iter().any(|part| part.id == id) {
                 return Err("it is done, and the partition is still a part".into());
@@ -724,7 +759,7 @@ two_openings_of_several_parts! {
 
 /// Older versions go and new ones come until much lies on the partition with the
 /// number `which`, and that one is to leave.
-fn holding(base: &mut Kept, which: usize) {
+fn holding(base: &mut Kept, which: usize, pins: usize) {
     let (id, holds) = base.run(None, |kept, drive| {
         let mut fs = open(drive).unwrap();
         let id = fs.parts()[which].id;
@@ -739,6 +774,13 @@ fn holding(base: &mut Kept, which: usize) {
             kept.byte += 1;
             write(&mut fs, 31, kept.byte).unwrap();
         }
+        // So that the volume's own records are in one block or in several, of
+        // which a change leaves none as it is, or one, or most.
+        let head = fs.head();
+        for n in 0..pins {
+            fs.pin(&format!("{n:0200}"), head).unwrap();
+        }
+        fs.checkpoint().unwrap();
         (id, fs.room_to_separate(&id).unwrap().holds)
     });
     assert!(holds > 70, "partition {which} holds {holds} blocks");
@@ -746,10 +788,10 @@ fn holding(base: &mut Kept, which: usize) {
     base.leaves = Some(id);
 }
 
-fn a_partition_leaves(shape: Shape, which: usize, fua: bool) {
+fn a_partition_leaves(shape: Shape, which: usize, fua: bool, pins: usize) {
     let mut base = Kept::new(shape, fua);
-    holding(&mut base, which);
-    cut_anywhere(&base, &format!("{shape:?}, {which} leaves, FUA {fua}"));
+    holding(&mut base, which, pins);
+    cut_anywhere(&base, &format!("{shape:?}, {which} leaves, FUA {fua}, {pins} pins"));
 }
 
 /// A partition leaves the volume while a program writes. The machine stops at
@@ -813,26 +855,26 @@ mod a_partition_leaves_wherever_it_is_cut {
 
     #[test]
     fn the_first() {
-        a_partition_leaves(FIRST, 0, false);
+        a_partition_leaves(FIRST, 0, false, 70);
     }
     #[test]
     fn the_first_of_one_drive() {
-        a_partition_leaves(Shape { together: true, ..FIRST }, 0, false);
+        a_partition_leaves(Shape { together: true, ..FIRST }, 0, false, 100);
     }
     #[test]
     fn the_second_fua() {
-        a_partition_leaves(SECOND, 1, true);
+        a_partition_leaves(SECOND, 1, true, 150);
     }
     #[test]
     fn one_of_three() {
-        a_partition_leaves(Shape { sizes: &[500, 300, 1200], together: false }, 1, false);
+        a_partition_leaves(Shape { sizes: &[500, 300, 1200], together: false }, 1, false, 45);
     }
     /// What the one that leaves holds was moved there from another that has left,
     /// so that the same blocks are moved twice.
     #[test]
     fn the_second_after_the_first() {
         let mut base = Kept::new(Shape { sizes: &[300, 800], together: false }, false);
-        holding(&mut base, 0);
+        holding(&mut base, 0, 0);
         // What it holds is not given up meanwhile.
         base.run(None, |_, drive| {
             let mut fs = open(drive).unwrap();

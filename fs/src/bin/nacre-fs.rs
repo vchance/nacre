@@ -442,6 +442,12 @@ fn run(arguments: &[String]) -> Result<bool, String> {
                 if !report.ok() {
                     return fail(format!("{image}: the pool does not pass `check`; nothing was written"));
                 }
+                if let Ok(room) = fs.room_to_separate(&id) {
+                    println!(
+                        "{leaves}: {} blocks to move, and {} left for others meanwhile: if those are filled, old versions go sooner",
+                        room.holds, room.for_programs
+                    );
+                }
                 fs.separate(&id).map_err(|e| match e {
                     Error::NotFound => format!("{leaves}: is no part of this pool"),
                     Error::NotSeparated(why) => format!("{leaves}: {why}. Nothing was changed"),

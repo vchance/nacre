@@ -17,7 +17,7 @@ use crate::store::MATURE_RUNS;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, PartState, Pointer, REUSE_DELAY, RootRecord, SLOTS,
+    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, NODE_BLOCKS, ObjectRecord, PartState, Pointer, REUSE_DELAY, RootRecord, SLOTS,
     TREE_POOL, TREE_VOLUME, VOLUME_MARKED, VolumeRecord, chunk_offset, entry_decode, item, key_numbers, name_ok, object_key_parts,
     table,
 };
@@ -187,6 +187,35 @@ fn claim(owners: &mut Owners, report: &mut CheckReport, start: u64, count: u64, 
 /// nobody yet.
 struct Owners {
     parts: Vec<(u64, Vec<u8>)>,
+}
+
+/// Calls `each` with the address of every node at and below `link`, in memory
+/// or not, and with every item.
+#[allow(clippy::type_complexity)]
+fn below<D: BlockDevice>(
+    link: &Link,
+    st: &mut Store<D>,
+    kind: u8,
+    each: &mut dyn FnMut(Option<u64>, Option<(&[u8], &[u8])>),
+) -> Result<(), Error> {
+    let held;
+    let node = match link {
+        Link::Mem(node) => node,
+        Link::Disk(pointer) => {
+            held = st.load(pointer, kind)?;
+            &*held
+        }
+    };
+    each(Some(node.address), None);
+    match &node.body {
+        Body::Leaf(items) => items.iter().for_each(|(k, v)| each(None, Some((k, v)))),
+        Body::Inner(children) => {
+            for (_, child) in children {
+                below(child, st, kind, each)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Visits every node and item below `pointer`, going on past what cannot be
@@ -502,6 +531,14 @@ impl<D: BlockDevice> Fs<D> {
                 report.fault(format!("the pool tree node at {} is on a part that is emptied", pointer.address));
             }
         }
+        for &(_, start, count) in &waiting {
+            if of(start).is_some_and(|part| parts[part].state == PartState::Emptied) {
+                report.fault(format!("{count} blocks from {start} wait, on a part that is emptied"));
+            }
+        }
+        if !self.st.space.counts_are_right() {
+            report.fault("free or waiting blocks in memory are not as many as their runs say".into());
+        }
         let mut reached: BTreeMap<u64, (Item, u64)> = BTreeMap::new();
         let mut held = alloc::vec![0u64; parts.len()];
         let mut end_of_last = 0;
@@ -730,6 +767,10 @@ impl<D: BlockDevice> Fs<D> {
                 } else {
                     let end = reached.range(at..).next().map_or(end_of_last, |(&next, _)| next.min(end_of_last));
                     claim(&mut owner, &mut report, at, end - at, 4, "a block a commit reaches");
+                    // The one thing that separating must never leave.
+                    if of(at).is_some_and(|part| parts[part].state == PartState::Emptied) {
+                        report.fault(format!("{} blocks from {at} are used, on a part that is emptied", end - at));
+                    }
                     at = end;
                 }
             }
@@ -791,6 +832,106 @@ impl<D: BlockDevice> Fs<D> {
             report.fault(format!("{unowned} blocks have no owner, the first at {first}"));
         }
         Ok(report)
+    }
+
+    /// The table of the format note's section 8 as it is in memory, with what no
+    /// checkpoint has written yet: that every address of a part is exactly one of
+    /// free, waiting, a node of the pool's tree, used at its own place by a kept
+    /// commit or the head, held, or a new place; and that every moved address is
+    /// used. Answers what is not so. [`Fs::check`] asks the same of the medium,
+    /// and only when everything is written. It walks every kept commit: for
+    /// tests, after each step they take.
+    #[doc(hidden)]
+    pub fn blocks_add_up(&mut self) -> Result<Vec<String>, Error> {
+        let mut report = CheckReport::default();
+        let mut owner =
+            Owners { parts: self.st.table.iter().map(|part| (part.first, alloc::vec![0u8; part.blocks as usize])).collect() };
+        if !self.st.space.counts_are_right() {
+            report.fault("free or waiting blocks are not as many as the runs say".into());
+        }
+        let (free, waiting) = self.st.space.every_run();
+        for (runs, who, what) in [(free, 1, "a free run"), (waiting, 2, "a waiting run")] {
+            for (at, count) in runs {
+                claim(&mut owner, &mut report, at, count, who, what);
+            }
+        }
+        // What the pool's tree has replaced waits from the next checkpoint on.
+        for pointer in &self.pool.freed {
+            claim(&mut owner, &mut report, pointer.address, pointer.blocks(), 2, "a replaced node of the pool tree");
+        }
+        let mut nodes = Vec::new();
+        below(&self.pool.root, &mut self.st, TREE_POOL, &mut |at, _| nodes.extend(at))?;
+        for at in nodes {
+            claim(&mut owner, &mut report, at, NODE_BLOCKS, 3, "a pool tree node");
+        }
+
+        // What the kept commits and the head use, by address.
+        let mut used: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut trees = Vec::new();
+        for commit in self.commits.clone() {
+            trees.push((commit == self.vol.head && !self.vol_dirty, Link::Disk(self.commit_record(commit)?.tree)));
+        }
+        for (head, tree) in trees.iter().map(|(head, tree)| (*head, tree)).chain([(true, &self.tree.root)]) {
+            let (mut plain, mut bad) = (false, None);
+            below(tree, &mut self.st, TREE_VOLUME, &mut |at, item| {
+                used.extend(at.map(|at| (at, NODE_BLOCKS)));
+                let Some((k, v)) = item else { return };
+                match object_key_parts(k) {
+                    Ok((_, item::RECORD, _)) => plain = ObjectRecord::decode(v).is_ok_and(|record| record.no_history()),
+                    // Those of a file without history are the head's alone.
+                    Ok((_, item::CHUNK, _)) if head || !plain => match Pointer::decode(v) {
+                        Ok(pointer) => drop(used.insert(pointer.address, pointer.blocks())),
+                        Err(error) => bad = Some(error),
+                    },
+                    _ => {}
+                }
+            })?;
+            if let Some(error) = bad {
+                return Err(error);
+            }
+        }
+
+        let table = self.st.table;
+        let state = |at: u64| table.iter().find(|part| part.addresses().contains(&at)).map(|part| part.state);
+        let mut items: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut from = 0;
+        while let Some(item) = self.st.next_item(from)? {
+            from = item.at + item.count;
+            claim(&mut owner, &mut report, item.place, item.count, 5, "a new place");
+            if !matches!(state(item.place), Some(PartState::InUse | PartState::Leaving)) {
+                report.fault(format!("the new place {} of {} is on no part that may have one", item.place, item.at));
+            }
+            if !matches!(state(item.at), None | Some(PartState::Out)) {
+                claim(&mut owner, &mut report, item.at, item.count, 6, "a moved address");
+            }
+            items.insert(item.at, item.count);
+        }
+        for (&address, &blocks) in &used {
+            for (at, count, place) in self.st.split(address, blocks)? {
+                if place.is_none() {
+                    claim(&mut owner, &mut report, at, count, 4, "a block that is used");
+                    if state(at) == Some(PartState::Emptied) {
+                        report.fault(format!("{count} blocks from {at} are used, on a part that is emptied"));
+                    }
+                } else if let Some((_, left)) = items.range_mut(..=at).next_back() {
+                    *left = left.saturating_sub(count);
+                }
+            }
+        }
+        for (at, left) in items.iter().filter(|(_, left)| **left != 0) {
+            report.fault(format!("{left} blocks of the item for {at} are used by nothing"));
+        }
+        for (part, (first, who)) in table.iter().zip(&owner.parts) {
+            let lone = who.iter().filter(|&&who| who == 0).count();
+            if lone != 0 && matches!(part.state, PartState::InUse | PartState::Leaving) {
+                let at = who.iter().position(|&who| who == 0).unwrap_or(0) as u64;
+                report.fault(format!("{lone} blocks of a part are nothing, the first at {}", first + at));
+            }
+            if part.state == PartState::Emptied && who.iter().any(|who| matches!(who, 2..=5)) {
+                report.fault("a part that is emptied has more than free and moved addresses".into());
+            }
+        }
+        Ok(report.errors)
     }
 
     /// The different pointers of kept commits to runs with one of `places`.

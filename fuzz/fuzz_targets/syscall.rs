@@ -563,6 +563,39 @@ impl Driver {
                     args[5..].fill(0);
                 }
             }
+            // Moves something a thread may wait on to whoever receives, and
+            // the receives that have room for it.
+            call::CALL | call::SEND if seed & 7 == 7 => {
+                args[0] = self.held(p, Kind::Endpoint, seed >> 8).unwrap_or(args[0]);
+                args[1] = abi::info::MOVE;
+                let kind = if seed & 8 == 0 { Kind::Notification } else { Kind::Endpoint };
+                args[2] = self.held(p, kind, seed >> 16).unwrap_or(2) | !0xffff;
+                args[3] = u64::MAX;
+            }
+            call::RECEIVE if seed & 7 == 7 => {
+                let endpoint = self.held(p, Kind::Endpoint, seed >> 8).unwrap_or(args[0]);
+                let reply = self.held(p, Kind::Reply, seed >> 16).unwrap_or(args[1]);
+                let domain = self.scheduler.domain_of(p);
+                let free = (0..SLOTS as u64).find(|&slot| self.scheduler.capability_of(domain, slot).is_none());
+                args[0] = endpoint
+                    | reply << 16
+                    | 1 << abi::ACCEPT_SHIFT
+                    | free.unwrap_or(0) << abi::RECEIVE_BASE_SHIFT;
+                args[2] = u64::MAX;
+                args[3] = u64::MAX;
+            }
+            // Objects of its own, which go with their last capability: the
+            // ones it started with the kernel keeps.
+            call::CREATE if seed & 7 == 7 => {
+                args[0] = BUDGET_SLOT;
+                args[1] = if seed & 8 == 0 { abi::kind::NOTIFICATION } else { abi::kind::ENDPOINT };
+                args[3] = 0;
+            }
+            call::WAIT if seed & 1 != 0 => {
+                args[0] = self.held(p, Kind::Notification, seed >> 8).unwrap_or(args[0]);
+                args[1] = 0;
+                args[3] = u64::MAX;
+            }
             // Calls and receives on an endpoint it holds, the donating one
             // among them, with no deadline as often as not.
             call::CALL | call::SEND if seed & 1 == 0 => {

@@ -100,9 +100,18 @@ proptest! {
 fn a_volume_whose_partitions_come_and_go_is_the_model() {
     let (left, joined) = (Cell::new(0), Cell::new(0));
     let mut runner = TestRunner::new(ProptestConfig { source_file: Some(file!()), ..ProptestConfig::default() });
-    let done = runner.run(&prop::collection::vec(step_or_parts(), 1..120), |steps| {
+    let done = runner.run(&(0usize..160, prop::collection::vec(step_or_parts(), 1..120)), |(pins, steps)| {
         let mut world = World::new(fresh(700));
         world.spare = [2000, 256, 3000, 1500].map(MemDevice::new).into();
+        // So that the pool's tree has one leaf or several, and a change leaves
+        // none of them as it is, or one, or most.
+        let head = world.fs().head();
+        for n in 0..pins {
+            let name = format!("{n:0200}");
+            world.fs().pin(&name, head).unwrap();
+            world.model.pins.insert(name, head);
+        }
+        world.run(&Step::Checkpoint)?;
         for step in &steps {
             world.run(step)?;
         }

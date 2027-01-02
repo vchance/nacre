@@ -80,6 +80,10 @@ pub struct Room {
     pub free: u64,
     /// How many free blocks are missing. 0: it can begin.
     pub missing: u64,
+    /// What is left for programs until it has ended. Where they fill that, the
+    /// oldest versions go, as on any full volume, and so perhaps sooner than they
+    /// would have: a person is told before it begins.
+    pub for_programs: u64,
 }
 
 /// What a step of the state "leaving" looks at, in this order.
@@ -108,6 +112,9 @@ pub(crate) struct Leaving {
     again: bool,
     /// Checkpoints in a row made only to find room.
     dry: u64,
+    /// Nodes of the free and waiting tables that the next checkpoint writes for
+    /// what was taken since the last root, at most.
+    pub nodes: u64,
     /// Pieces and blocks written since the last root.
     pub pieces: u64,
     pub blocks: u64,
@@ -181,8 +188,10 @@ impl<D: BlockDevice> Fs<D> {
         let items = holds.min(runs + 1 + entries + self.st.space.pieces() + holds / 64);
         let after = self.st.data_blocks().saturating_sub(part.blocks);
         let reserve = (after / 64).max(64) + entries.saturating_mul(3).div_ceil(64);
-        let missing = (holds + items.div_ceil(16) + reserve).saturating_sub(free);
-        Ok(Room { holds, free, missing })
+        let needed = holds + items.div_ceil(16) + reserve;
+        // While it runs more is kept back than it is then found to need.
+        let for_programs = free.saturating_sub(holds + holds.div_ceil(16) + self.reserve());
+        Ok(Room { holds, free, missing: needed.saturating_sub(free), for_programs })
     }
 
     /// Begins to take the part with this identifier out of the pool: from now on
@@ -312,6 +321,12 @@ impl<D: BlockDevice> Fs<D> {
                     }
                     Ok(any)
                 })?;
+                // A node that a program's change has replaced since the last root
+                // is in no table until the next, and would be taken for one that
+                // is used.
+                if !any && (self.unsaved() || !self.pool.freed.is_empty()) {
+                    return self.step_on();
+                }
                 if !any {
                     self.leaving.enter(Stage::Places, 0);
                 }
@@ -354,7 +369,12 @@ impl<D: BlockDevice> Fs<D> {
                 // It may have been freed since.
                 let Some(item) = self.st.covering(at + n)? else { continue };
                 // Nothing was written over it: nothing is given out on the part.
-                self.st.read_places(from + n, &mut first)?;
+                match self.st.read_places(from + n, &mut first) {
+                    Ok(()) => {}
+                    // It read when it was copied.
+                    Err(Error::Device(DeviceError::Medium(_))) => continue,
+                    Err(error) => return Err(error),
+                }
                 let read = self.st.read_places(item.place + (at + n - item.at), &mut copy);
                 if let Err(error) = read.as_ref()
                     && !matches!(error, Error::Device(DeviceError::Medium(_)))
@@ -483,16 +503,28 @@ impl<D: BlockDevice> Fs<D> {
         Ok(Moving::More)
     }
 
-    /// Whether what lies at the own places of a run with the block `at` is what
-    /// a kept commit's pointer to it says. It reads the records of every kept
-    /// commit: it is asked only where a copy differs.
+    /// Whether the block `at` is right at its own place, by the hash that a kept
+    /// commit's pointer to its run says: of the run as it lies at its own places,
+    /// or of the run as the table has it with only this block from its own place,
+    /// since another block of the original may have decayed. It reads the records
+    /// of every kept commit: it is asked only where a copy differs.
     fn original_is_right(&mut self, at: u64) -> Result<bool, Error> {
         for pointer in self.pointers_into(at..at + 1)? {
-            let mut bytes = vec![0; pointer.blocks() as usize * BLOCK];
-            match self.st.read_places(pointer.address, &mut bytes) {
-                Ok(()) if blake3::hash(&bytes[..pointer.length as usize]) == pointer.hash => return Ok(true),
-                Ok(()) | Err(Error::Device(DeviceError::Medium(_)) | Error::Corrupt(_)) => {}
-                Err(error) => return Err(error),
+            let mut own = vec![0; pointer.blocks() as usize * BLOCK];
+            let mut moved = own.clone();
+            for (n, (own, moved)) in (0..).zip(own.chunks_exact_mut(BLOCK).zip(moved.chunks_exact_mut(BLOCK))) {
+                let here = pointer.address + n;
+                let place = self.st.resolve(here, 1)?[0].0;
+                for (from, block) in [(here, &mut *own), (if here == at { at } else { place }, moved)] {
+                    match self.st.read_places(from, block) {
+                        // It stays zeros, and fails its hash unless it was that.
+                        Ok(()) | Err(Error::Device(DeviceError::Medium(_)) | Error::Corrupt(_)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if [own, moved].iter().any(|bytes| blake3::hash(&bytes[..pointer.length as usize]) == pointer.hash) {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -548,8 +580,9 @@ impl<D: BlockDevice> Fs<D> {
         // The nodes that the next checkpoint writes for what the move took and
         // named: no more than have those tables, and two at most for each piece.
         let all = 2 * (self.leaving.pieces + pieces.len() as u64);
-        let nodes = all.min(self.space_leaves()? + 2) + (2 * pieces.len() as u64).min(self.moved_leaves()? + 1) + 1;
-        if taken == 0 || !self.room_for_checkpoint(nodes)? {
+        let pending = all.min(self.space_leaves()? + 2) + 1;
+        let more = pending.saturating_sub(self.leaving.nodes) + (2 * pieces.len() as u64).min(self.moved_leaves()? + 1);
+        if taken == 0 || !self.room_for_checkpoint(more)? {
             // Nothing was written there.
             pieces.into_iter().try_for_each(|(place, count)| self.st.space.release(place, count))?;
             return self.no_room().map(Copied::No);
@@ -574,6 +607,7 @@ impl<D: BlockDevice> Fs<D> {
                 rest = after;
             }
             fs.st.written.data_bytes += taken * BLOCK as u64;
+            fs.leaving.nodes = fs.leaving.nodes.max(pending);
             fs.leaving.pieces += pieces.len() as u64;
             fs.leaving.blocks += taken;
             fs.leaving.dry = 0;
@@ -632,6 +666,9 @@ impl<D: BlockDevice> Fs<D> {
         // What programs changed goes into a checkpoint of its own, as before a
         // joining.
         self.checkpoint()?;
+        if !self.room_for_checkpoint(0)? {
+            return self.no_room();
+        }
         self.change_part(part, PartState::Out)?;
         Ok(Moving::More)
     }
@@ -677,4 +714,94 @@ fn erase<D: BlockDevice>(dev: &mut D, geo: &Geometry) -> Result<(), DeviceError>
         dev.write(at, &zeros[..BLOCK], false)?;
     }
     dev.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::MemDevice;
+    use crate::format::NODE_BLOCKS;
+    use crate::{Durability, FileFlags, FormatOptions, OpenOptions, Retention};
+    extern crate std;
+
+    const PIECE: u64 = BLOCK as u64;
+
+    /// A part with 4,800 blocks to move, and another whose free space is mostly
+    /// single blocks, 6,000 of them: the free table has many leaves.
+    fn scattered() -> Vec<Vec<u8>> {
+        let mut fs = Fs::format(MemDevice::new(6800),FormatOptions { retention: Retention::NONE, ..FormatOptions::default() }).unwrap();
+        let root = fs.root();
+        let chunks = |fs: &mut Fs<MemDevice>, name: &str, chunks: &mut dyn Iterator<Item = u64>, byte: u8| {
+            let mut left = true;
+            while left {
+                let mut txn = fs.begin();
+                let file = match fs.lookup(Some(&mut txn), &root, name) {
+                    Ok(file) => file,
+                    Err(_) => fs.create_file_flagged(&mut txn, &root, name, 12, FileFlags::NO_HISTORY).unwrap(),
+                };
+                let some: Vec<u64> = chunks.take(100).collect();
+                left = some.len() == 100;
+                for n in some {
+                    fs.write(&mut txn, &file, n * PIECE, &[byte; BLOCK]).unwrap();
+                }
+                fs.commit(txn, Durability::Durable).unwrap();
+            }
+        };
+        let mut txn = fs.begin();
+        for n in 0..200 {
+            fs.create_file(&mut txn, &root, &std::format!("s{n}")).unwrap();
+        }
+        fs.commit(txn, Durability::Durable).unwrap();
+        chunks(&mut fs, "left", &mut (0..4800), 1);
+        fs.set_smallest_part(256);
+        fs.join(MemDevice::new(22000), [2; 16]).unwrap();
+        chunks(&mut fs, "holes", &mut (0..12000), 2);
+        chunks(&mut fs, "holes", &mut (0..12000).step_by(2), 3);
+        fs.mature().unwrap();
+        assert!(fs.check().unwrap().ok());
+        fs.into_devices().into_iter().map(MemDevice::into_image).collect()
+    }
+
+    /// What a move has taken since the last root costs the next one nodes of the
+    /// free table, whoever makes it. So a removal that comes between two steps
+    /// asks for them too, and is refused where they are not there: a checkpoint
+    /// that runs out part of the way fails the pool.
+    #[test]
+    fn what_a_move_has_taken_is_asked_for_with_every_change() {
+        let images = scattered();
+        let (mut done, mut refused) = (0, 0);
+        for places in 0..60u64 {
+            let devices = images.iter().cloned().map(MemDevice::from_image).collect();
+            let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+            let (root, id) = (fs.root(), fs.parts()[0].id);
+            fs.separate(&id).unwrap();
+            while fs.leaving.pieces < 3500 {
+                assert_eq!(fs.move_some(Slice { blocks: 64, pieces: 64 }), Ok(Moving::More));
+            }
+            assert!(fs.leaving.nodes > 12, "{} leaves", fs.leaving.nodes);
+            // So many places for nodes and no more, if that is enough for the
+            // checkpoint that is due.
+            let space = &mut fs.st.space;
+            let mut taken: Vec<u64> = core::iter::from_fn(|| space.alloc(NODE_BLOCKS)).collect();
+            for at in taken.drain(..places as usize) {
+                space.release(at, NODE_BLOCKS).unwrap();
+            }
+            if !fs.room_for_checkpoint(0).unwrap() {
+                continue;
+            }
+            let mut txn = fs.begin();
+            fs.remove(&mut txn, &root, "s7").unwrap();
+            match fs.commit(txn, Durability::Atomic) {
+                Ok(_) => {
+                    fs.checkpoint().unwrap_or_else(|e| panic!("{places} places: {e:?}"));
+                    done += 1;
+                }
+                Err(Error::NoSpace) => refused += 1,
+                Err(e) => panic!("{places} places: {e:?}"),
+            }
+            assert!(!fs.info().failed, "{places} places");
+        }
+        std::println!("{done} done, {refused} refused");
+        assert!(done > 5, "{done} done, {refused} refused");
+    }
 }

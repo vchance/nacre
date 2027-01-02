@@ -16,6 +16,7 @@ Usage: scripts/laptop-stick.py REVISION
        scripts/laptop-stick.py --full-pearl REVISION
        scripts/laptop-stick.py --full-desk REVISION
        scripts/laptop-stick.py --full-wasm RUNNER TRANSLATOR REVISION
+       scripts/laptop-stick.py --everyday RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full-write --wasm RUNNER TRANSLATOR NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --full-write NVMEREPORT-<rev>.TXT REVISION
        scripts/laptop-stick.py --compare BEFORE AFTER
@@ -66,6 +67,16 @@ of one, the driver aside, and what --nvme-write asks of the driver and its gate:
 see `check_full_write_image`. --nvme-off is not taken with it. It leaves
 target/laptop/fullwrite-<rev>/EFI and target/laptop/nacre-fullwrite-<rev>.img,
 which hold the drive's serial number: they are not to be published or committed.
+
+With --everyday the kernel is REVISION's `full-everyday` (docs/design-laptop-write.md 7): `--full-write --wasm` that also writes inside an existing
+Pearl pool on a USB stick, as `--full-pearl` does. THIS STICK WRITES TO THE DRIVE AND TO PEARL STICKS. It takes the same arguments as
+--full-write --wasm, refuses what that refuses, and the image must hold the marks of exactly those two writers: see `check_everyday_image`. It leaves
+target/laptop/everyday-<rev>/ (EFI, WASMRUN.BIN, TRANSLAT.BIN, STARTCHK) and target/laptop/nacre-everyday-<rev>.img, which hold the drive's serial
+number: they are not to be published or committed.
+
+The report that --full-write and --everyday are made from says what the partition held when it was made. `pearl: formatted pool` of an earlier
+report may be of a volume that this revision cannot read, or that was erased since: it is a condition for making the stick, and no promise. The
+kernel formats nothing, whatever the partition holds, and reads the partition table itself at every start.
 
 No stick's build takes anything of the caller's environment that changes what
 is compiled, and none is made where a cargo configuration would: see
@@ -119,8 +130,9 @@ NACRE_LAPTOP_OUT names another folder than target/laptop for everything made.
 
 With --nvme-write the kernel is REVISION's `nvme-write` build, whose driver may
 write to the drive inside one window and nowhere else; with --nvme-zero it is
-REVISION's `nvme-zero` build, the stick that zeroes that window once and serves
-nothing (docs/laptop-write-setup.md). The window is not typed in: it is read
+REVISION's `nvme-zero` build, the clearing stick, which shows what it is about to
+erase, waits for a typed line, zeroes that window once, makes an empty volume in
+it and serves nothing (docs/laptop-write-setup.md). The window is not typed in: it is read
 from a NVMEREPORT file that the read-only report stick wrote, which must show
 exactly one partition of the Nacre type, a good partition table, and a window
 that stays off the backup GPT; serial number, namespace, block size, first
@@ -211,6 +223,9 @@ READ_ONLY_MARK = b"driver build: read-only (no Write command exists in this buil
 WRITE_MARK = b"driver build: write"
 # The zeroing stick's, which is a write build that serves nobody.
 ZERO_MARK = b"driver build: zero ("
+# What it says before it asks for the line without which it writes nothing
+# (user/src/bin/nvme/clear.rs, `ask`).
+ASK_MARK = b"nvz: THIS STICK ERASES ONE PARTITION OF THIS COMPUTER'S DRIVE."
 # Only a test's driver says it, one that turns down a call of the root task's
 # (user/src/blockserve.rs).
 INFO_MUTE_MARK = b"INFO-MUTE TEST"
@@ -575,6 +590,8 @@ def check_write_image(image, window, zero, bench=False, revision=None):
         raise Refused("the image holds a test's driver, which turns down a call of the root task's")
     if not zero and b"nvz: nacre NVMe zeroing stick" in image:
         raise Refused("the serving stick holds the zeroing stick's text")
+    if zero and ASK_MARK not in image:
+        raise Refused("this revision's zeroing stick erases as soon as it is started: it does not ask for a typed line first")
     text = gate_text(window).encode()
     if image.count(text) != 1:
         raise Refused(f"the gate text {text.decode()!r} is not in the image exactly once")
@@ -730,12 +747,23 @@ FULL_MARKS = (b"nacre shell; type help", b"; files on it can be written", b"file
 NO_BUILT_IN = b"nacre-built-in-options: none;"
 
 
-def check_full_write_image(image, matrix, window, revision, wasm=None):
+def check_everyday_image(image, matrix, window, revision, wasm):
+    """Raises `Refused` unless the kernel image is `full-everyday` of `revision`: all that `check_full_write_image` asks of the one that writes the
+    drive, the hashes of the two WebAssembly files, and the second writer, `usbdisk` of `pearl-writes`, as `check_pearl_image` asks for it: its mark
+    exactly once, beside the code that writes a stick. No other writer: no FAT one (`usbfat`, `NACRE.RPT`), no make program, no table writer."""
+    problems = matrix.pearl_problems(image, True)
+    if problems:
+        raise Refused("; ".join(problems))
+    check_full_write_image(image, matrix, window, revision, wasm, pearl=True)
+
+
+def check_full_write_image(image, matrix, window, revision, wasm=None, pearl=False):
     """Raises `Refused` unless the kernel image is `full-nvme-write` of
     `revision` (as the shell prints it) with the report's gate: the driver and
     gate as `check_write_image` asks for them, the shell's marks, a file service
     that formats nothing, no options compiled in (`nvme=off` among them), and
-    nothing that `never_in_full` names."""
+    nothing that `never_in_full` names. `pearl`: it may hold the writer of Pearl
+    sticks, which `check_everyday_image` has looked at."""
     check_write_image(image, window, zero=False)
     for mark in FULL_MARKS:
         if image.count(mark) != 1:
@@ -751,7 +779,8 @@ def check_full_write_image(image, matrix, window, revision, wasm=None):
         raise Refused("nvme=off is compiled in")
     if wasm is not None:
         check_wasm_mark(image, matrix, wasm)
-    refuse_marks(image, never_in_full(matrix, wasm is not None))
+    allowed = (matrix.PEARL_WRITE_MARK, matrix.USB_STOR_WRITE_MARK) if pearl else ()
+    refuse_marks(image, [mark for mark in never_in_full(matrix, wasm is not None) if mark not in allowed])
 
 
 def full_write_environment(environment, window):
@@ -956,7 +985,8 @@ def main():
     full_pearl = arguments[:1] == ["--full-pearl"]
     full_desk = arguments[:1] == ["--full-desk"]
     full = arguments[:1] == ["--full"] or full_wasm or full_pearl or full_desk
-    full_write = arguments[:1] == ["--full-write"]
+    everyday = arguments[:1] == ["--everyday"]
+    full_write = arguments[:1] == ["--full-write"] or everyday
     window = None
     if report or nvme or usb or save or nvme_save or rt or write or full or full_write:
         del arguments[0]
@@ -965,9 +995,12 @@ def main():
         del arguments[0]
     wasm = None
     # `--full-wasm RUNNER TRANSLATOR REVISION`, and `--full-write --wasm RUNNER TRANSLATOR REPORT REVISION`: the two files that go beside the image.
-    with_wasm = full_write and arguments[:1] == ["--wasm"]
-    if with_wasm:
+    # `--everyday RUNNER TRANSLATOR REPORT REVISION` always has them.
+    with_wasm = everyday or full_write and arguments[:1] == ["--wasm"]
+    if with_wasm and not everyday:
         del arguments[0]
+    if everyday and "--nvme-off" in arguments:
+        sys.exit("refusing: --nvme-off is for --full; a stick that writes the drive does not switch it off")
     if full_wasm or with_wasm:
         if len(arguments) != (3 if full_wasm else 4) or any(a.startswith("-") for a in arguments):
             sys.exit(__doc__)
@@ -988,13 +1021,13 @@ def main():
             if missing := unhashed(text):
                 print("note: this report has no hash of the " + ", the ".join(missing) + ". For the comparison of "
                       "before and after, make one with a report stick built from this revision.")
-            features = ["full-nvme-write"] if full_write else write_features(zero, bench)
+            features = ["full-everyday"] if everyday else ["full-nvme-write"] if full_write else write_features(zero, bench)
         except (Refused, UnicodeDecodeError, OSError) as why:
             sys.exit(f"refusing to make a write stick from {arguments[0]}: {why}")
         print("window: serial {serial}, namespace {nsid}, {block}-byte blocks, first block {first}, "
               "{count} blocks ({mib} MiB)".format(**window, mib=window["count"] * window["block"] >> 20))
         if window["pearl"]:
-            print("the report says of the Nacre partition: " + window["pearl"])
+            print("the report says of the Nacre partition, as it was when the report was made: " + window["pearl"])
         del arguments[0]
     if len(arguments) != 1 or arguments[0].startswith("-"):
         sys.exit(__doc__)
@@ -1014,18 +1047,19 @@ def main():
         if applied.returncode:
             sys.exit(f"the measuring code does not apply to {short}: resolve it in {source}")
     what = "reporting with" if report or nvme or usb or save or nvme_save or rt else "writing with" if write else \
-        "building `full-pearl` of" if full_pearl else "building `full-desk` of" if full_desk else "building `full` of" if full else "building the `full` that writes the drive, of" if full_write else "measuring"
+        "building `full-pearl` of" if full_pearl else "building `full-desk` of" if full_desk else "building `full` of" if full else "building the everyday kernel, which writes the drive and Pearl sticks, of" if everyday else \
+        "building the `full` that writes the drive, of" if full_write else "measuring"
     print(f"{what} {short}" + (f" with {len(overlay)} commit(s) of measuring code added" if overlay else ""))
 
     kind = "nvmezero" if zero else "nvmebench" if bench else "nvmewrite" if write else "nvmereport" if nvme else \
-        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "fullpearl" if full_pearl else "fulldesk" if full_desk else "full" if full else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
+        "usbreport" if usb else "usbsave" if save else "nvmesave" if nvme_save else "rtreport" if rt else "fullwasm" if full_wasm else "fullpearl" if full_pearl else "fulldesk" if full_desk else "full" if full else "everyday" if everyday else "fullwritewasm" if full_write and wasm else "fullwrite" if full_write else "hwreport"
     build = os.path.join(OUT, f"build-{kind}" if (nvme or usb or save or nvme_save or rt or write or full or full_write) else "build-hwreport" if report else "build")
     feature, variable = ("nvme-report", "NACRE_NVME_REPORT_REV") if nvme else \
         ("usb-report", "NACRE_USB_REPORT_REV") if usb else \
         ("usb-save", "NACRE_USB_SAVE_REV") if save else \
         ("nvme-save", "NACRE_NVME_SAVE_REV") if nvme_save else \
         ("rt-report", "NACRE_RT_REPORT_REV") if rt else \
-        ("hw-report", "NACRE_REPORT_REV") if report else (("full-pearl" if full_pearl else "full-desk" if full_desk else "full"), "NACRE_FULL_REV") if full else ("full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
+        ("hw-report", "NACRE_REPORT_REV") if report else (("full-pearl" if full_pearl else "full-desk" if full_desk else "full"), "NACRE_FULL_REV") if full else ("full-everyday" if everyday else "full-nvme-write", "NACRE_FULL_REV") if full_write else ("bench", "NACRE_BENCH_REV")
     environment = {k: v for k, v in os.environ.items() if not compiles(k)}
     environment[variable] = short
     # Options in the shell are not this stick's.
@@ -1074,7 +1108,10 @@ def main():
     matrix = load_matrix()
     if full_write:
         try:
-            check_full_write_image(data, matrix, window, short, wasm[2] if wasm else None)
+            if everyday:
+                check_everyday_image(data, matrix, window, short, wasm[2])
+            else:
+                check_full_write_image(data, matrix, window, short, wasm[2] if wasm else None)
         except Refused as why:
             sys.exit(f"{kernel}: {why}; not a stick for the owner's disk")
     if full_desk:
@@ -1111,7 +1148,8 @@ def main():
     # `may_write` only for the one kernel `check_usb_save` has passed, and
     # `may_nvme` only for one `check_write_image` has.
     if not full_pearl:
-        matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=wasm is not None)
+        matrix.make_stick(kernel, image, may_write=save or nvme_save or rt, may_nvme=write or full_write, data=data, may_wasm=wasm is not None,
+                          may_pearl=everyday)
     with open(os.path.join(boot, "BOOTX64.EFI"), "wb") as f:
         f.write(data)
     if full_pearl:
@@ -1152,6 +1190,14 @@ def main():
               f"partition of the drive with serial number {window['serial']}: partition {window['partition']}, "
               f"LBA {window['first']} to {window['first'] + window['count'] - 1},\n"
               f"{bytes_ / (1 << 30):.1f} GiB ({bytes_} bytes). Nothing outside it is written, and nothing is formatted.\n"
+              f"The image and the EFI folder hold the serial number: do not publish or commit them.")
+    if everyday:
+        print("IT ALSO WRITES TO PEARL STICKS: inside the Pearl partition of a USB stick that holds a volume already, and nowhere else on a stick.\n"
+              "It reads and writes volumes of its own format version only. A partition or a stick with a volume of an earlier one is left as it is:\n"
+              "the clearing stick (--nvme-zero) makes the drive's partition new, and `nacre-fs mkstick` a stick.")
+    if zero:
+        print(f"THIS STICK ERASES the Nacre partition of the drive with serial number {window['serial']}, whatever it holds but a volume of the present\n"
+              f"format, and makes a new, empty volume in it. It asks first: nothing is written until the line it shows is typed at the computer.\n"
               f"The image and the EFI folder hold the serial number: do not publish or commit them.")
     if usb:
         print(USB_INSTRUCTIONS)
