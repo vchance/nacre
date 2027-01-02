@@ -36,7 +36,6 @@ fn base() -> &'static Base {
             name: "fuzz".into(),
             retention: Retention::DEFAULT,
             stamp: Stamp { boot: [1; 16], monotonic: 1, wall: Some(1) },
-            version: 1,
         };
         let mut fs = Fs::format(MemDevice::new(512), options).unwrap();
         let root = fs.root();
@@ -85,7 +84,7 @@ fn exercise(image: Vec<u8>, verify: bool, write: bool, patched: bool) {
     let base = base();
     // A writer goes on from an older root too: the point is to reach the
     // code that writes, over damage.
-    let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify, cache_limit: None, refuse_version_2: false, search_for_label: write };
+    let options = OpenOptions { read_only: !write, allow_rollback: write, skip_verification_for_fuzzing: !verify, cache_limit: None, search_for_label: write };
     let Ok(mut fs) = Fs::open(MemDevice::from_image(image), options) else {
         assert!(patched, "the pool as it was made does not open");
         return;

@@ -389,8 +389,6 @@ fn explore(run: &Run, depth: &Depth, fua: bool, stats: &mut Stats) -> Result<(),
 }
 
 fn formatted(blocks: u64) -> Vec<u8> {
-    // Version 2 has an object tree besides the snapshots, and needs more room.
-    let blocks = if common::VERSION.get() == 1 { blocks } else { blocks * 5 / 4 };
     Fs::format(MemDevice::new(blocks), options()).unwrap().into_device().into_image()
 }
 
@@ -585,12 +583,9 @@ fn history_and_reuse() {
 
 #[test]
 fn marked_files() {
-    // Version 2 is given more room than asked for (`formatted`), and this
-    // scenario has to fill it for blocks to be written again.
-    let blocks = if common::VERSION.get() == 1 { 512 } else { 400 };
-    assert!(reuses(blocks, &marked()), "the scenario must write freed blocks again");
+    assert!(reuses(512, &marked()), "the scenario must write freed blocks again");
     let mut stats = Stats::default();
-    scenario("marked", blocks, &marked(), &Depth::chosen(), &mut stats);
+    scenario("marked", 512,&marked(), &Depth::chosen(), &mut stats);
     println!("{stats:?}");
 }
 

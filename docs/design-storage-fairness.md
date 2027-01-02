@@ -26,8 +26,7 @@ change the badge of the capability it holds.
   that a transaction makes with one number after the other lie side by side, so they
   count twice their bytes and one leaf of each tree for each such run. Numbers are
   given out before the commit, so what another transaction makes in between ends the
-  run: two transactions filled in turn hide nothing in each other. In a pool of format 2 also the places of all chunks of a
-  changed file, which are copied for its version before. How many it really takes
+  run: two transactions filled in turn hide nothing in each other. How many it really takes
   depends on where in the trees a change is, so it is not known earlier.
 - **Until then a client is held to that most.** If what waits for the checkpoint may
   need more than the cap has left, the next commit answers `LATER`, and the
@@ -40,7 +39,7 @@ change the badge of the capability it holds.
   can be split. So about twice the cap is the most, and three times with removals.
   Measured with a cap of 2 MiB: single changes ended at 1.0 to 1.2 times, removals at
   2.1. A large transaction may be refused that would have fitted: 1 MiB allows about
-  60 files changed in one (in format 2 half as many), or 30 small files made, and 16
+  60 files changed in one, or 30 small files made, and 16
   MiB about 500 made; more in a folder made with them. The worst found, with names
   spread over a folder of 30,000 long ones, was 2.05 times the cap, and 3.0 with
   removals.
@@ -48,8 +47,6 @@ change the badge of the capability it holds.
   This is not the retry that `docs/design-restart.md` forbids (decision 6): there
   no answer came and the change may have been made, here the service answered that
   it did nothing.
-- In a pool of format 2 a client cannot change a file at all if the places of its
-  chunks, 512 bytes for each as if none were missing, are more than its cap.
 - **A client may pay for nodes that others would have made it share.** In a pool of
   1,500 files, one that writes a byte every 20 ms beside a client that asks for a
   checkpoint each time used up 2 MiB after 63 writes; alone, with a checkpoint every

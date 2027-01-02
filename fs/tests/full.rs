@@ -31,38 +31,36 @@ fn again(fs: &Fs<MemDevice>) -> Fs<MemDevice> {
 
 #[test]
 fn a_full_pool_opened_again_at_every_fill_level() {
-    for version in [1, 2] {
-        let mut levels = 0;
-        for ballast in 0..200 {
-            let mut fs = Fs::format(MemDevice::new(384), FormatOptions { version, ..options() }).unwrap();
-            if ballast > 0 && put(&mut fs, "ballast", ballast * BLOCK).is_err() {
-                break;
-            }
-            let mut files = 0;
-            while files < 400 && put(&mut fs, &format!("s{files}"), BLOCK).is_ok() {
-                files += 1;
-            }
-            levels += 1;
-            let context = format!("version {version}, ballast {ballast}, {files} files");
-            // Also with a new instance for each of several removals.
-            for n in 0..files.min(6) {
-                let mut reopened = again(&fs);
-                let stayed = remove(&mut fs, &format!("s{n}"));
-                let reopened_did = remove(&mut reopened, &format!("s{n}"));
-                assert!(!fs.info().failed && !reopened.info().failed, "{context}");
-                assert!(stayed.is_err() || reopened_did.is_ok(), "{context}: remove {n}: {reopened_did:?}");
-                fs = reopened;
-            }
-            for _ in 0..3 {
-                fs = again(&fs);
-                let before = fs.info().sequence;
-                fs.checkpoint().unwrap_or_else(|e| panic!("{context}: {e:?}"));
-                assert!(fs.info().sequence > before && !fs.durable_pending(), "{context}");
-                sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
-            }
+    let mut levels = 0;
+    for ballast in 0..200 {
+        let mut fs = Fs::format(MemDevice::new(384), options()).unwrap();
+        if ballast > 0 && put(&mut fs, "ballast", ballast * BLOCK).is_err() {
+            break;
         }
-        assert!(levels > 20, "version {version}: {levels}");
+        let mut files = 0;
+        while files < 400 && put(&mut fs, &format!("s{files}"), BLOCK).is_ok() {
+            files += 1;
+        }
+        levels += 1;
+        let context = format!("ballast {ballast}, {files} files");
+        // Also with a new instance for each of several removals.
+        for n in 0..files.min(6) {
+            let mut reopened = again(&fs);
+            let stayed = remove(&mut fs, &format!("s{n}"));
+            let reopened_did = remove(&mut reopened, &format!("s{n}"));
+            assert!(!fs.info().failed && !reopened.info().failed, "{context}");
+            assert!(stayed.is_err() || reopened_did.is_ok(), "{context}: remove {n}: {reopened_did:?}");
+            fs = reopened;
+        }
+        for _ in 0..3 {
+            fs = again(&fs);
+            let before = fs.info().sequence;
+            fs.checkpoint().unwrap_or_else(|e| panic!("{context}: {e:?}"));
+            assert!(fs.info().sequence > before && !fs.durable_pending(), "{context}");
+            sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+        }
     }
+    assert!(levels > 20, "{levels}");
 }
 
 /// A data area with no room for a tree at all: the opening's root is a copy of
@@ -100,39 +98,36 @@ fn a_pool_with_no_room_for_a_tree_writes_a_copy_of_its_root() {
 /// opened and synced, `quiet` times over, still has to step back to.
 #[test]
 fn quiet_openings_leave_an_older_tree_to_step_back_to() {
-    for version in [1, 2] {
-        let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { version, ..options() }).unwrap();
-        put(&mut fs, "a", 3 * BLOCK).unwrap();
-        put(&mut fs, "b", 3 * BLOCK).unwrap();
-        for quiet in 0..=70 {
-            let newest = fs.info().sequence;
-            let mut image = fs.device().image().to_vec();
-            let slot = 1 + (newest % SLOTS) as usize;
-            let root = RootRecord::decode(&image[slot * BLOCK..][..BLOCK], true).unwrap().unwrap();
-            assert_eq!(root.sequence, newest);
-            image[(DATA_FIRST + root.tree.address) as usize * BLOCK + 9] ^= 1;
-            let context = format!("version {version}, {quiet} quiet openings");
-            let refused = Fs::open(MemDevice::from_image(image.clone()), OpenOptions::default());
-            assert!(matches!(refused, Err(Error::OlderRoot { readable, .. }) if readable + 1 == newest), "{context}: {:?}", refused.err());
-            let options = OpenOptions { allow_rollback: true, ..OpenOptions::default() };
-            let mut older = Fs::open(MemDevice::from_image(image), options).unwrap_or_else(|e| panic!("{context}: {e:?}"));
-            let root = older.root();
-            assert!(older.lookup(None, &root, "a").is_ok(), "{context}");
-            older.checkpoint().unwrap();
-            sound(&mut older).unwrap_or_else(|e| panic!("{context}: {e}"));
-            // The next quiet opening.
-            fs = again(&fs);
-            fs.checkpoint().unwrap();
-        }
+    let mut fs = Fs::format(MemDevice::new(1024), options()).unwrap();
+    put(&mut fs, "a", 3 * BLOCK).unwrap();
+    put(&mut fs, "b", 3 * BLOCK).unwrap();
+    for quiet in 0..=70 {
+        let newest = fs.info().sequence;
+        let mut image = fs.device().image().to_vec();
+        let slot = 1 + (newest % SLOTS) as usize;
+        let root = RootRecord::decode(&image[slot * BLOCK..][..BLOCK], true).unwrap().unwrap();
+        assert_eq!(root.sequence, newest);
+        image[(DATA_FIRST + root.tree.address) as usize * BLOCK + 9] ^= 1;
+        let context = format!("{quiet} quiet openings");
+        let refused = Fs::open(MemDevice::from_image(image.clone()), OpenOptions::default());
+        assert!(matches!(refused, Err(Error::OlderRoot { readable, .. }) if readable + 1 == newest), "{context}: {:?}", refused.err());
+        let options = OpenOptions { allow_rollback: true, ..OpenOptions::default() };
+        let mut older = Fs::open(MemDevice::from_image(image), options).unwrap_or_else(|e| panic!("{context}: {e:?}"));
+        let root = older.root();
+        assert!(older.lookup(None, &root, "a").is_ok(), "{context}");
+        older.checkpoint().unwrap();
+        sound(&mut older).unwrap_or_else(|e| panic!("{context}: {e}"));
+        // The next quiet opening.
+        fs = again(&fs);
+        fs.checkpoint().unwrap();
     }
 }
 
-/// Version 2: dropping a commit replaces nodes of the object tree, also when
-/// the volume did not change. They are recorded as free at that checkpoint, or
-/// a restart forgets them and they have no owner.
+/// What a dropped commit frees is recorded at that checkpoint, also when the
+/// volume did not change, or a restart forgets it and it has no owner.
 #[test]
 fn a_dropped_commit_leaves_no_block_without_an_owner_after_a_restart() {
-    let mut fs = Fs::format(MemDevice::new(1024), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(1024), options()).unwrap();
     for n in 0..12 {
         put(&mut fs, &format!("f{n}"), 2 * BLOCK).unwrap();
         remove(&mut fs, &format!("f{n}")).unwrap();
@@ -146,12 +141,13 @@ fn a_dropped_commit_leaves_no_block_without_an_owner_after_a_restart() {
     }
 }
 
-/// A removal that is refused for space leaves the counts right.
+/// On a full pool whose present content is kept, so that a removal frees
+/// nothing, each still has room, and leaves the counts right.
 #[test]
-fn a_refused_removal_leaves_no_block_without_an_owner() {
-    let mut refused = 0;
+fn every_removal_on_a_full_pool_has_room_and_leaves_no_block_without_an_owner() {
+    let (mut done, mut refused) = (0, 0);
     for ballast in 0..60 {
-        let mut fs = Fs::format(MemDevice::new(384), FormatOptions { version: 2, ..options() }).unwrap();
+        let mut fs = Fs::format(MemDevice::new(384), options()).unwrap();
         if ballast > 0 && put(&mut fs, "ballast", ballast * BLOCK).is_err() {
             break;
         }
@@ -159,13 +155,28 @@ fn a_refused_removal_leaves_no_block_without_an_owner() {
         while files < 400 && put(&mut fs, &format!("s{files}"), BLOCK).is_ok() {
             files += 1;
         }
-        for n in 0..files.min(6) {
+        // While all of this is kept a removal frees nothing, and each needs
+        // blocks of its own.
+        let head = fs.head();
+        if fs.pin("all", head).and_then(|()| fs.checkpoint()).is_err() {
+            continue;
+        }
+        let before = refused;
+        for n in (0..files).take_while(|n| *n < 400) {
             fs = again(&fs);
-            refused += usize::from(remove(&mut fs, &format!("s{n}")).is_err());
+            match remove(&mut fs, &format!("s{n}")) {
+                Ok(()) => done += 1,
+                Err(Error::NoSpace) => refused += 1,
+                Err(e) => panic!("ballast {ballast}, remove {n}: {e:?}"),
+            }
             sound(&mut fs).unwrap_or_else(|e| panic!("ballast {ballast}, remove {n}: {e}"));
+            if refused > before + 3 {
+                break;
+            }
         }
     }
-    println!("{refused} removals refused");
+    println!("{done} removals done, {refused} refused");
+    assert!(done > 1000 && refused == 0);
 }
 
 /// A file of one 4 KiB chunk that holds 4 KiB.
@@ -284,9 +295,9 @@ fn held(fs: &mut Fs<MemDevice>, names: &[String]) -> u64 {
 }
 
 /// Fills a pool and removes every file again. Answers what was refused.
-fn fill_and_empty(version: u32, blocks: u64, way: usize, then: Then) -> Option<String> {
-    let context = format!("version {version}, {blocks} blocks, way {way}, {then:?}");
-    let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version, ..options() }).unwrap();
+fn fill_and_empty(blocks: u64, way: usize, then: Then) -> Option<String> {
+    let context = format!("{blocks} blocks, way {way}, {then:?}");
+    let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
     let names = fill(&mut fs, way);
     let went_in = held(&mut fs, &names);
     let mut pinned = false;
@@ -345,12 +356,10 @@ fn fill_and_empty(version: u32, blocks: u64, way: usize, then: Then) -> Option<S
 
 fn empties(sizes: &[u64]) {
     let mut worst = Vec::new();
-    for version in [1, 2] {
-        for &blocks in sizes {
-            for way in 0..7 {
-                for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
-                    worst.extend(fill_and_empty(version, blocks, way, then));
-                }
+    for &blocks in sizes {
+        for way in 0..7 {
+            for then in [Then::Remove, Then::Reopen, Then::Damaged, Then::Pinned] {
+                worst.extend(fill_and_empty(blocks, way, then));
             }
         }
     }
@@ -376,7 +385,7 @@ fn every_removal_succeeds_on_a_full_pool_of_more_sizes() {
 #[test]
 fn check_after_the_commits_around_a_pin_are_dropped() {
     for (files, removed) in [(2, 1), (5, 3), (30, 10)] {
-        let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+        let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
         let root = fs.root();
         for n in 0..files {
             let mut txn = fs.begin();
@@ -405,7 +414,7 @@ fn check_after_the_commits_around_a_pin_are_dropped() {
 /// One file of 4 KiB chunks, `chunks` long as far as it fits, and the rest of
 /// the pool filled with other files, whose names are answered.
 fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle, Vec<String>) {
-    let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
     let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
@@ -433,8 +442,8 @@ fn long_file_in_a_full_pool(blocks: u64, chunks: u64) -> (Fs<MemDevice>, Handle,
     (fs, file, names)
 }
 
-/// A change to a long file of format 2 writes all its chunk items again, for
-/// the version that is past: where there is no room for that, it is refused.
+/// A change to a long file, where there is hardly room for its nodes: done or
+/// refused.
 #[test]
 fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
     let pools: &[(u64, u64)] = &[(2048, 1500), (4096, 2000), (4096, 3000)];
@@ -446,7 +455,7 @@ fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
             let done = fs.truncate(&mut txn, &file, new).and_then(|()| fs.commit(txn, Durability::Durable));
             assert!(matches!(done, Ok(_) | Err(Error::NoSpace)) && !fs.info().failed, "{blocks}, {chunks}: {new}: {done:?}");
         }
-        // With the other files gone there is room for the copy.
+        // With the other files gone there is room for all of it.
         for name in &names {
             remove(&mut fs, name).unwrap_or_else(|e| panic!("{blocks}, {chunks}: {name}: {e:?}"));
         }
@@ -465,7 +474,7 @@ fn a_change_to_a_long_file_in_a_full_pool_never_fails_the_pool() {
 fn removals_in_batches_never_fail_a_full_pool() {
     for (blocks, count, every) in [(896, 5000, 200), (1024, 6000, 200)] {
         let context = format!("{blocks} blocks, every {every}");
-        let mut fs = Fs::format(MemDevice::new(blocks), FormatOptions { version: 2, ..options() }).unwrap();
+        let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
         let root = fs.root();
         let mut names = Vec::new();
         while names.len() < count {
@@ -513,7 +522,7 @@ fn removals_in_batches_never_fail_a_full_pool() {
 /// between dropped, no kept commit has the number of their death.
 #[test]
 fn check_after_the_commits_between_versions_are_dropped() {
-    let mut fs = Fs::format(MemDevice::new(4096), FormatOptions { version: 2, ..options() }).unwrap();
+    let mut fs = Fs::format(MemDevice::new(4096), options()).unwrap();
     let root = fs.root();
     let mut txn = fs.begin();
     let file = fs.create_file(&mut txn, &root, "f").unwrap();

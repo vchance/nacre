@@ -14,7 +14,7 @@ use crate::Error;
 use crate::device::BlockDevice;
 use crate::format::{
     ATTR_MAX, CHUNK_SHIFT_DEFAULT, CHUNK_SHIFT_MAX, CHUNK_SHIFT_MIN, FILE_MAX, INLINE_MAX, Kind, OBJECT_INLINE,
-    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts, VERSION_2,
+    OBJECT_NEVER_PURGE, OBJECT_NO_HISTORY, ObjectRecord, chunk_key, entry_decode, entry_encode, item, name_ok, object_key, object_key_parts,
 };
 use crate::fs::{Fs, ROOT, Reading, Src, Txn};
 
@@ -79,13 +79,10 @@ impl FileFlags {
     pub const NONE: Self = Self(0);
     /// Keep no history: only the current content exists. What is written
     /// over or removed is freed at the next checkpoint, and no older commit
-    /// can read the file. On version 1 the mark is chosen when the file is
-    /// made. On version 2 [`Fs::set_no_history`] can set it later.
+    /// can read the file. The mark is chosen when the file is made.
     pub const NO_HISTORY: Self = Self(1 << 0);
-    /// Never purge. On version 1 a commit that alone holds a version of the
-    /// file is not dropped, neither to make room nor by retention. On version
-    /// 2 the mark keeps that version of the file; dropping a snapshot does
-    /// not answer [`Error::NeverPurge`].
+    /// Never purge. A commit that alone holds a version of the file is not
+    /// dropped, neither to make room nor by retention.
     pub const NEVER_PURGE: Self = Self(1 << 1);
     /// Both marks.
     pub const ALL: Self = Self(3);
@@ -253,7 +250,7 @@ impl<D: BlockDevice> Fs<D> {
 
     pub(crate) fn record(&mut self, src: &mut Src<'_>, object: u64) -> Result<ObjectRecord, Error> {
         let bytes = self.item(src, &object_key(object, item::RECORD, &[]))?.ok_or(Error::NotFound)?;
-        crate::format::decode_object(self.version, &bytes)
+        ObjectRecord::decode(&bytes)
     }
 
     /// The record of the object a handle names, which must still be what the
@@ -281,14 +278,7 @@ impl<D: BlockDevice> Fs<D> {
     /// Saves a record whose object changed: it carries the sequence number
     /// of the commit the change will be in.
     fn touch(&mut self, src: &mut Src<'_>, object: u64, record: &mut ObjectRecord) -> Result<(), Error> {
-        let next = self.next();
-        let file = self.version == VERSION_2 && record.kind == Kind::File;
-        // Its bytes are this transaction's already: they stay so when another
-        // commit came between.
-        if file && src.txn()?.stamps.contains_key(&object) && record.content == record.changed {
-            record.content = next;
-        }
-        record.changed = next;
+        record.changed = self.next();
         src.txn()?.stamps.entry(object).or_insert(false);
         self.save(src, object, record)
     }
@@ -346,7 +336,6 @@ impl<D: BlockDevice> Fs<D> {
             created: self.next(),
             changed: self.next(),
             parent: if kind == Kind::Dir { dir.object } else { 0 },
-            content: if self.version == crate::format::VERSION_2 && kind == Kind::File { self.next() } else { 0 },
         };
         let txn = src.txn()?;
         txn.flagged |= flags != FileFlags::NONE;
@@ -373,9 +362,8 @@ impl<D: BlockDevice> Fs<D> {
 
     /// Creates an empty file with marks: [`FileFlags::NO_HISTORY`] for a
     /// log, a cache or a temporary file, [`FileFlags::NEVER_PURGE`] for data
-    /// whose versions must outlive the dropping of history. On version 1
-    /// `NO_HISTORY` can be chosen only here: every commit that holds the file
-    /// then says so. On version 2 [`Fs::set_no_history`] can set it later.
+    /// whose versions must outlive the dropping of history. `NO_HISTORY` can be
+    /// chosen only here: every commit that holds the file then says so.
     pub fn create_file_flagged(&mut self, txn: &mut Txn, dir: &Handle, name: &str, chunk_shift: u8, flags: FileFlags) -> Result<Handle, Error> {
         if !(CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift) {
             return Err(Error::InvalidArgument);
@@ -412,41 +400,6 @@ impl<D: BlockDevice> Fs<D> {
         }
         record.flags ^= OBJECT_NEVER_PURGE;
         src.txn()?.flagged |= on;
-        self.touch(&mut src, file.object, &mut record)
-    }
-
-    /// Sets [`FileFlags::NO_HISTORY`] on a file that already exists. One
-    /// checkpoint: the current version keeps its bytes, past content is
-    /// dropped, and an older name answers [`Error::NoHistory`]. Version 2
-    /// only. Already set is a no-op.
-    pub fn set_no_history(&mut self, txn: &mut Txn, file: &Handle) -> Result<(), Error> {
-        let out = self.set_no_history_in(txn, file);
-        self.overtaken(Some(txn), out)
-    }
-
-    fn set_no_history_in(&mut self, txn: &mut Txn, file: &Handle) -> Result<(), Error> {
-        if self.version != crate::format::VERSION_2 {
-            return Err(Error::InvalidArgument);
-        }
-        self.writable()?;
-        file.file()?;
-        file.need(Rights::WRITE)?;
-        let mut src = self.src(Some(txn), file)?;
-        let mut record = self.held(&mut src, file)?;
-        if record.no_history() {
-            return Ok(());
-        }
-        if record.never_purge() {
-            return Err(Error::NeverPurge);
-        }
-        if record.inline() {
-            self.spill(&mut src, file.object, &mut record)?;
-        }
-        record.flags |= OBJECT_NO_HISTORY;
-        record.flags &= !OBJECT_INLINE;
-        record.content = self.next();
-        src.txn()?.forget.insert(file.object);
-        src.txn()?.flagged = true;
         self.touch(&mut src, file.object, &mut record)
     }
 
@@ -684,9 +637,6 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         record.size = size;
-        if self.version == crate::format::VERSION_2 {
-            record.content = self.next();
-        }
         self.touch(src, object, record)
     }
 
@@ -780,9 +730,6 @@ impl<D: BlockDevice> Fs<D> {
             record.flags |= OBJECT_INLINE;
         }
         record.size = size;
-        if self.version == crate::format::VERSION_2 {
-            record.content = self.next();
-        }
         self.touch(&mut src, object, &mut record)
     }
 
@@ -894,18 +841,7 @@ impl<D: BlockDevice> Fs<D> {
     ) -> Result<Vec<u8>, Error> {
         let mut src = self.src(txn, file)?;
         let record = self.held(&mut src, file)?;
-        let gone = if file.at.is_some() {
-            if self.version == crate::format::VERSION_2 {
-                // The stub may predate the mark. The current record and key
-                // `08` still withhold the bytes.
-                self.content_withheld(file.object, &record)?
-            } else {
-                record.no_history()
-            }
-        } else {
-            false
-        };
-        if gone {
+        if file.at.is_some() && record.no_history() {
             return Err(Error::NoHistory);
         }
         if offset >= record.size {
@@ -1105,67 +1041,63 @@ mod damage_tests {
     /// transaction too, whatever else is committed meanwhile.
     #[test]
     fn missing_content_stays_damage() {
-        for version in [1, 2] {
-            let options = FormatOptions { version, pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
-            let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
-            let root = fs.root();
-            let mut txn = fs.begin();
-            let f = fs.create_file(&mut txn, &root, "f").unwrap();
-            fs.write(&mut txn, &f, 0, b"small").unwrap();
-            fs.commit(txn, Durability::Atomic).unwrap();
-            let mut txn = fs.begin();
-            txn.gone(object_key(f.object, item::INLINE, &[]));
-            fs.commit(txn, Durability::Atomic).unwrap();
-            let damaged = |out: Result<Vec<u8>, Error>| assert!(matches!(out, Err(Error::Corrupt(_))), "format {version}: {out:?}");
-            damaged(fs.read(None, &f, 0, 100));
-            // With nothing else committed, and with another file changed, by a
-            // transaction that only reads and by one that holds the record.
-            for holds in [false, true] {
-                for other in [false, true] {
-                    let mut txn = fs.begin();
-                    if holds {
-                        fs.set_attr(&mut txn, &f, "user.a", Some(b"x")).unwrap();
-                    }
-                    if other {
-                        let mut t = fs.begin();
-                        fs.create_file(&mut t, &root, if holds { "g" } else { "h" }).unwrap();
-                        fs.commit(t, Durability::Atomic).unwrap();
-                    }
-                    damaged(fs.read(Some(&mut txn), &f, 0, 100));
+        let (mut fs, f) = without_its_content();
+        let root = fs.root();
+        let damaged = |out: Result<Vec<u8>, Error>| assert!(matches!(out, Err(Error::Corrupt(_))), "{out:?}");
+        damaged(fs.read(None, &f, 0, 100));
+        // With nothing else committed, and with another file changed, by a
+        // transaction that only reads and by one that holds the record.
+        for holds in [false, true] {
+            for other in [false, true] {
+                let mut txn = fs.begin();
+                if holds {
+                    fs.set_attr(&mut txn, &f, "user.a", Some(b"x")).unwrap();
                 }
+                if other {
+                    let mut t = fs.begin();
+                    fs.create_file(&mut t, &root, if holds { "g" } else { "h" }).unwrap();
+                    fs.commit(t, Durability::Atomic).unwrap();
+                }
+                damaged(fs.read(Some(&mut txn), &f, 0, 100));
             }
         }
     }
+
+    /// A pool whose one file is inline and lacks its content.
+    fn without_its_content() -> (Fs<MemDevice>, Handle) {
+        let options = FormatOptions { pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
+        let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
+        let root = fs.root();
+        let mut txn = fs.begin();
+        let f = fs.create_file(&mut txn, &root, "f").unwrap();
+        fs.write(&mut txn, &f, 0, b"small").unwrap();
+        fs.commit(txn, Durability::Atomic).unwrap();
+        let mut txn = fs.begin();
+        txn.gone(object_key(f.object, item::INLINE, &[]));
+        fs.commit(txn, Durability::Atomic).unwrap();
+        (fs, f)
+    }
+
     /// A transaction that changed nothing sees no mix of two states, so what
     /// it cannot read is damage, whatever another commits meanwhile: a new file
     /// in the folder it listed, or the very file it reads.
     #[test]
     fn damage_met_by_a_transaction_that_only_reads_stays_damage() {
-        for version in [1, 2] {
-            let options = FormatOptions { version, pool: *b"a damaged pool!!", retention: Retention::DEFAULT, ..FormatOptions::default() };
-            let mut fs = Fs::format(MemDevice::new(2048), options).unwrap();
-            let root = fs.root();
-            let mut txn = fs.begin();
-            let f = fs.create_file(&mut txn, &root, "f").unwrap();
-            fs.write(&mut txn, &f, 0, b"small").unwrap();
-            fs.commit(txn, Durability::Atomic).unwrap();
-            let mut txn = fs.begin();
-            txn.gone(object_key(f.object, item::INLINE, &[]));
-            fs.commit(txn, Durability::Atomic).unwrap();
-            for sets in [false, true] {
-                for round in 0..3 {
-                    let mut txn = fs.begin();
-                    fs.list(Some(&mut txn), &root, None, 100).unwrap();
-                    let mut other = fs.begin();
-                    if sets {
-                        fs.set_attr(&mut other, &f, "user.a", Some(&[round])).unwrap();
-                    } else {
-                        fs.create_file(&mut other, &root, &format!("g{round}")).unwrap();
-                    }
-                    fs.commit(other, Durability::Atomic).unwrap();
-                    let out = fs.read(Some(&mut txn), &f, 0, 100);
-                    assert!(matches!(out, Err(Error::Corrupt(_))), "format {version}, sets {sets}, round {round}: {out:?}");
+        let (mut fs, f) = without_its_content();
+        let root = fs.root();
+        for sets in [false, true] {
+            for round in 0..3 {
+                let mut txn = fs.begin();
+                fs.list(Some(&mut txn), &root, None, 100).unwrap();
+                let mut other = fs.begin();
+                if sets {
+                    fs.set_attr(&mut other, &f, "user.a", Some(&[round])).unwrap();
+                } else {
+                    fs.create_file(&mut other, &root, &format!("g{round}")).unwrap();
                 }
+                fs.commit(other, Durability::Atomic).unwrap();
+                let out = fs.read(Some(&mut txn), &f, 0, 100);
+                assert!(matches!(out, Err(Error::Corrupt(_))), "sets {sets}, round {round}: {out:?}");
             }
         }
     }

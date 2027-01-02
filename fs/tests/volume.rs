@@ -644,7 +644,10 @@ fn versions_and_feature_flags() {
     // root that lacks the flag is NOT used instead.
     for read_only in [false, true] {
         assert_eq!(open(with_root(&image, |r| r.features[2] = 1 << 7), read_only).err(), Some(Error::Feature(1 << 7)));
-        assert_eq!(open(with_root(&image, |r| r.version = 3), read_only).err(), Some(Error::Version(3)));
+        // Version 2, whose code is gone, and one to come.
+        for version in [2, 9] {
+            assert_eq!(open(with_root(&image, |r| r.version = version), read_only).err(), Some(Error::Version(version)));
+        }
     }
 
     // The label's version.

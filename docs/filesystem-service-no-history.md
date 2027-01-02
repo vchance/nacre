@@ -1,5 +1,11 @@
 # Setting `NO_HISTORY` on a file that exists
 
+**Withdrawn, 2027-01-02.** It rested on format version 2, whose code is gone with
+stage S1 of `docs/design-strands.md`; the format that takes its place keeps the mark
+fixed when a file is made. What the owner asked for (12v.4) is line 2 of 10.2 there.
+The format's text is `git show 2002ee88:docs/filesystem-format.md`, section 14. What
+follows is as it was accepted.
+
 Status: **accepted**, 2026-12-18. `docs/filesystem-service.md` is not
 edited by this acceptance. Its request table, its status codes and its
 section 5.1 stay as they are until a later commit adds the operation.

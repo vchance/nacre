@@ -1386,7 +1386,6 @@ fn run_service<D: Rewirable>(
         name: "ram".into(),
         retention: Retention::DEFAULT,
         stamp: now(boot).stamp,
-        version: 1,
     };
     let opening = clock();
     let (fs, how) = match disk {

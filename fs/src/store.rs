@@ -10,7 +10,7 @@ use crate::Error;
 use crate::blake3;
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::runs::Runs;
-use crate::format::{Geometry, Hash, KEY_MAX, KIND_NODE, NODE, NodeImage, Pointer};
+use crate::format::{Geometry, Hash, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
 
 /// The most waiting runs one checkpoint frees.
@@ -67,8 +67,8 @@ impl Space {
         Some(start)
     }
 
-    /// Whether `start` is already free or waiting. Conversion must not defer
-    /// such a block again.
+    /// Whether `start` is already free or waiting.
+    #[cfg(test)]
     pub(crate) fn is_available(&self, start: u64) -> bool {
         let holds = |runs: &Runs| runs.at_or_before(start).is_some_and(|(s, len)| start < s.saturating_add(len));
         holds(&self.free) || self.waiting.values().any(holds)
@@ -364,9 +364,6 @@ pub(crate) struct Store<D> {
     /// The number of the checkpoint whose pool tree is being written early: a
     /// node born in it keeps its place when it is changed again.
     pub writing: Option<u64>,
-    /// Key limit used by the next [`Store::load`]. A caller sets it to the
-    /// tree it is about to read. The default is [`KEY_MAX`].
-    pub key_max: usize,
 }
 
 /// Chunk bytes: owned, or shared with the chunks kept so a hit copies nothing.
@@ -529,7 +526,6 @@ impl<D: BlockDevice> Store<D> {
             held: 0,
             held_peak: 0,
             writing: None,
-            key_max: KEY_MAX,
         }
     }
 
@@ -687,7 +683,7 @@ impl<D: BlockDevice> Store<D> {
             return Ok(node);
         }
         let bytes = self.read_run(pointer)?;
-        let image = NodeImage::decode_for(&bytes, self.key_max, Some(tree))?;
+        let image = NodeImage::decode(&bytes)?;
         if image.level != pointer.level || image.birth != pointer.birth || image.tree != tree {
             return Err(Error::Corrupt("node is not what its pointer says"));
         }
