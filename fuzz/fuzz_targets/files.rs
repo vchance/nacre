@@ -1297,6 +1297,17 @@ impl Rig {
                 assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
                 self.as_before("VOLUME");
             }
+            // The volume has one partition here, all of it in use, and it stays.
+            op::PARTS => {
+                let line = proto::PartLine::decode(out.as_slice().try_into().expect("one partition"));
+                let blocks = self.driver.drive.borrow().blocks();
+                let in_use = nacre_fs::format::PartState::InUse as u64;
+                assert_eq!((line.blocks, line.left, line.state), (blocks, 0, in_use), "the partition");
+                assert_eq!(words[0], out.len() as u64, "the partitions");
+                assert!(words[1] <= words[2] && words[2] < blocks, "{} blocks free, {} for data, of {blocks}", words[1], words[2]);
+                assert_eq!(words[3], self.service.generation(), "PARTS of another generation");
+                self.as_before("PARTS");
+            }
             op::LOOKUP => {
                 let dir = held(&client, a);
                 need(&dir, Rights::LOOKUP, "lookup");
