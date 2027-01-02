@@ -10,6 +10,7 @@ use core::ops::Range;
 use crate::Error;
 use crate::blake3;
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
+use crate::rings::PartId;
 use crate::runs::Runs;
 use crate::format::{Geometry, Hash, KIND_NODE, NODE, NodeImage, Pointer};
 use crate::tree::Node;
@@ -22,8 +23,8 @@ pub(crate) const MATURE_RUNS: usize = 16 << 10;
 /// tree.
 #[derive(Default)]
 pub(crate) struct Space {
-    /// The addresses there are.
-    addresses: Range<u64>,
+    /// The addresses there are: of each part, rising, and no two touching.
+    addresses: Vec<Range<u64>>,
     free: Runs,
     pub free_blocks: u64,
     /// By the sequence number they have waited since.
@@ -40,16 +41,22 @@ pub(crate) struct Space {
 }
 
 impl Space {
-    pub fn new(addresses: Range<u64>) -> Self {
+    pub fn new(addresses: Vec<Range<u64>>) -> Self {
         Self {
             addresses,
             ..Self::default()
         }
     }
 
+    /// Adds the addresses of a part that joins, all free.
+    pub fn grow(&mut self, addresses: Range<u64>) -> Result<(), Error> {
+        self.addresses.push(addresses.clone());
+        self.release(addresses.start, addresses.end - addresses.start)
+    }
+
     fn in_range(&self, start: u64, count: u64) -> Result<u64, Error> {
         match start.checked_add(count) {
-            Some(end) if count > 0 && start >= self.addresses.start && end <= self.addresses.end => Ok(end),
+            Some(end) if count > 0 && self.addresses.iter().any(|part| start >= part.start && end <= part.end) => Ok(end),
             _ => Err(Error::Corrupt("block run outside the data area")),
         }
     }
@@ -301,6 +308,13 @@ pub struct Written {
     pub checkpoints: u64,
 }
 
+/// One of the pool's parts, with the partition it is.
+pub(crate) struct PartHere<D> {
+    pub id: PartId,
+    pub dev: D,
+    pub geo: Geometry,
+}
+
 impl Written {
     /// Every byte written to the device.
     pub fn total(&self) -> u64 {
@@ -319,8 +333,8 @@ const CACHE_BYTES_ROOMY: usize = 16 << 20;
 pub const STREAM_BYTES_MOST: usize = STREAMS * STREAM_BYTES;
 
 pub(crate) struct Store<D> {
-    pub dev: D,
-    pub geo: Geometry,
+    /// The pool's parts, in the order of their first addresses. One at least.
+    pub parts: Vec<PartHere<D>>,
     pub space: Space,
     /// Clean nodes, named by address and checked against the hash, in two
     /// generations of half the bytes each: a node found in the older goes to
@@ -342,8 +356,8 @@ pub(crate) struct Store<D> {
     /// access to the device ([`Store::forget_run`]). `check` and every other
     /// reader go to the device through [`Store::read_run`] instead.
     streams: Vec<Stream>,
-    /// Writes held back, to go to the device in one `write_many`: device
-    /// block and whole blocks of bytes, pairwise disjoint (asserted when a
+    /// Writes held back, to go to each device in one `write_many`: address
+    /// and whole blocks of bytes, pairwise disjoint (asserted when a
     /// write is queued). Nothing between two flushes is ordered (rule 1 of
     /// `docs/design-storage-perf.md` section 3), so holding them back changes no
     /// order the format relies on; the queue is empty before every flush, root
@@ -513,11 +527,10 @@ impl Kept {
 }
 
 impl<D: BlockDevice> Store<D> {
-    pub fn new(dev: D, geo: Geometry) -> Self {
+    pub fn new(parts: Vec<PartHere<D>>) -> Self {
         Self {
-            dev,
-            geo,
-            space: Space::new(geo.addresses()),
+            space: Space::new(parts.iter().map(|part| part.geo.addresses()).collect()),
+            parts,
             cache: Default::default(),
             cached: [0; 2],
             cache_limit: CACHE_BYTES_ROOMY,
@@ -533,23 +546,36 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// Where the device has the `blocks` blocks from `address` on; `None` if
-    /// they are not all addresses of the part, or none.
-    fn place(&self, address: u64, blocks: u64) -> Option<u64> {
-        let part = self.geo.addresses();
+    /// The blocks of all parts' data areas.
+    pub fn data_blocks(&self) -> u64 {
+        self.parts.iter().map(|part| part.geo.data_blocks()).sum()
+    }
+
+    /// What one request holds, on whichever part.
+    fn batch_bytes(&self) -> usize {
+        self.parts.iter().map(|part| part.dev.batch_bytes()).min().unwrap_or(0)
+    }
+
+    /// Which part has the `blocks` blocks from `address` on, and where; `None`
+    /// if they are not all addresses of one part, or none.
+    fn place(&self, address: u64, blocks: u64) -> Option<(usize, u64)> {
         let end = address.checked_add(blocks)?;
-        (blocks > 0 && address >= part.start && end <= part.end).then(|| self.geo.device_block(address))
+        let at = self.parts.iter().position(|part| {
+            let has = part.geo.addresses();
+            blocks > 0 && address >= has.start && end <= has.end
+        })?;
+        Some((at, self.parts[at].geo.device_block(address)))
     }
 
     /// Reads and verifies the run a pointer names. Never returns bytes that
     /// failed their hash.
     pub fn read_run(&mut self, pointer: &Pointer) -> Result<Vec<u8>, Error> {
         let blocks = pointer.blocks();
-        let at = self.place(pointer.address, blocks).ok_or(Error::Corrupt("pointer outside the data area"))?;
+        let (part, at) = self.place(pointer.address, blocks).ok_or(Error::Corrupt("pointer outside the data area"))?;
         self.reads += 1;
-        self.drain_if_queued(at, blocks)?;
+        self.drain_if_queued(pointer.address, blocks)?;
         let mut bytes = vec![0; blocks as usize * BLOCK];
-        self.dev.read(at, &mut bytes).map_err(Error::Device)?;
+        self.parts[part].dev.read(at, &mut bytes).map_err(Error::Device)?;
         bytes.truncate(pointer.length as usize);
         if self.verify && blake3::hash(&bytes) != pointer.hash {
             return Err(Error::Mismatch(pointer.address));
@@ -601,7 +627,7 @@ impl<D: BlockDevice> Store<D> {
             self.streams.remove(0);
         }
         self.streams.push(stream);
-        hit.ok_or(ahead.min(self.dev.batch_bytes()))
+        hit.ok_or(ahead.min(self.batch_bytes()))
     }
 
     /// [`Store::read_run`] for a file's data, after [`Store::kept_chunk`] did
@@ -636,23 +662,29 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// One request for the chunk and those after it. `None`: the request
+    /// One request for the chunk and those after it that lie on the same part
+    /// (the rest is read when it is asked for). `None`: the request
     /// failed, or the chunk is not one to do this with, and the caller reads the
     /// chunk alone (which says what is wrong with it, if it is the one at fault).
     fn read_ahead(&mut self, spot: Spot, pointer: &Pointer, next: &[(u64, Pointer)]) -> Result<Option<Arc<[u8]>>, Error> {
-        let whole: Vec<(u64, &Pointer)> =
-            core::iter::once((spot.offset, pointer)).chain(next.iter().map(|(offset, p)| (*offset, p))).collect();
-        let mut places = Vec::with_capacity(whole.len());
-        for (_, p) in &whole {
-            let Some(at) = self.place(p.address, p.blocks()).filter(|_| p.length as usize <= RUN_KEPT) else {
+        let mut whole: Vec<(u64, &Pointer)> = Vec::with_capacity(1 + next.len());
+        let mut places = Vec::with_capacity(1 + next.len());
+        let mut part = None;
+        for (offset, p) in core::iter::once((spot.offset, pointer)).chain(next.iter().map(|(offset, p)| (*offset, p))) {
+            let Some((on, at)) = self.place(p.address, p.blocks()).filter(|_| p.length as usize <= RUN_KEPT) else {
                 return Ok(None);
             };
-            self.drain_if_queued(at, p.blocks())?;
+            if *part.get_or_insert(on) != on {
+                continue;
+            }
+            self.drain_if_queued(p.address, p.blocks())?;
+            whole.push((offset, p));
             places.push(at);
         }
+        let Some(part) = part else { return Ok(None) };
         let mut buffers: Vec<Vec<u8>> = whole.iter().map(|(_, p)| vec![0; p.blocks() as usize * BLOCK]).collect();
         let mut extents: Vec<(u64, &mut [u8])> = places.into_iter().zip(&mut buffers).map(|(at, b)| (at, &mut b[..])).collect();
-        match self.dev.read_many(&mut extents) {
+        match self.parts[part].dev.read_many(&mut extents) {
             Ok(()) => {}
             Err(error) => {
                 self.stop_ahead(spot.object);
@@ -733,7 +765,9 @@ impl<D: BlockDevice> Store<D> {
         if blocks == 0 {
             return Ok(blake3::hash(bytes));
         }
-        let block = self.place(address, blocks).ok_or(Error::Corrupt("write outside the data area"))?;
+        if self.place(address, blocks).is_none() {
+            return Err(Error::Corrupt("write outside the data area"));
+        }
         self.forget_node(address);
         self.forget_run();
         let mut data = bytes.to_vec();
@@ -743,30 +777,31 @@ impl<D: BlockDevice> Store<D> {
         // rule keeps that from happening; this is the check that it does.
         // (A vectored driver may have a batch in flight while the next is
         // queued; with depth above 1, the batches in flight are covered too.)
-        if self.queued(block, blocks) {
+        if self.queued(address, blocks) {
             return Err(Error::Internal("two queued writes overlap"));
         }
-        if !self.behind.is_empty() && self.behind_bytes + data.len() > self.dev.batch_bytes() {
+        let most = self.batch_bytes();
+        if !self.behind.is_empty() && self.behind_bytes + data.len() > most {
             self.drain()?;
         }
         self.behind_bytes += data.len();
-        self.behind.push((block, data));
-        if self.behind.len() >= BATCH_EXTENTS || self.behind_bytes >= self.dev.batch_bytes() {
+        self.behind.push((address, data));
+        if self.behind.len() >= BATCH_EXTENTS || self.behind_bytes >= most {
             self.drain()?;
         }
         Ok(blake3::hash(bytes))
     }
 
-    /// Whether a queued write names a block of `blocks` blocks from `block`.
-    fn queued(&self, block: u64, blocks: u64) -> bool {
-        self.behind.iter().any(|(at, data)| *at < block + blocks && block < *at + (data.len() / BLOCK) as u64)
+    /// Whether a queued write names one of the `blocks` blocks from `address`.
+    fn queued(&self, address: u64, blocks: u64) -> bool {
+        self.behind.iter().any(|(at, data)| *at < address + blocks && address < *at + (data.len() / BLOCK) as u64)
     }
 
-    fn drain_if_queued(&mut self, block: u64, blocks: u64) -> Result<(), Error> {
-        if self.queued(block, blocks) { self.drain() } else { Ok(()) }
+    fn drain_if_queued(&mut self, address: u64, blocks: u64) -> Result<(), Error> {
+        if self.queued(address, blocks) { self.drain() } else { Ok(()) }
     }
 
-    /// Hands the queued writes to the device in one request. They are gone
+    /// Hands the queued writes to each device in one request. They are gone
     /// from the queue whatever the answer: a failed batch is a failed write,
     /// and the pool is failed with it.
     pub fn drain(&mut self) -> Result<(), Error> {
@@ -776,8 +811,16 @@ impl<D: BlockDevice> Store<D> {
         let queued = core::mem::take(&mut self.behind);
         self.behind_bytes = 0;
         self.forget_run();
-        let extents: Vec<(u64, &[u8])> = queued.iter().map(|(block, data)| (*block, &data[..])).collect();
-        self.dev.write_many(&extents, false).map_err(Error::Device)
+        for part in &mut self.parts {
+            // A queued write lies on one part as a whole (`write_run`).
+            let has = part.geo.addresses();
+            let here = queued.iter().filter(|(address, _)| has.contains(address));
+            let extents: Vec<(u64, &[u8])> = here.map(|(address, data)| (part.geo.device_block(*address), &data[..])).collect();
+            if !extents.is_empty() {
+                part.dev.write_many(&extents, false).map_err(Error::Device)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether no write is held back.
@@ -798,7 +841,7 @@ impl<D: BlockDevice> Store<D> {
     pub fn sync(&mut self) -> Result<(), Error> {
         self.drain()?;
         self.forget_run();
-        self.dev.flush().map_err(Error::Device)
+        self.parts.iter_mut().try_for_each(|part| part.dev.flush()).map_err(Error::Device)
     }
 
     pub fn alloc(&mut self, blocks: u64) -> Result<u64, Error> {
