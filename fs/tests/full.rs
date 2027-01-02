@@ -736,9 +736,9 @@ fn small_chunks_in_many_leaves_leave_room_for_their_checkpoint() {
     const LEAVES: u64 = 150;
     // About what a leaf names that was filled from one side.
     const APART: u64 = 70;
-    let full = gaps_beside_a_long_file(14_000, 330, 0, LEAVES * APART);
+    let full = gaps_beside_a_long_file(15_500, 360, 0, LEAVES * APART);
     let (mut all, mut refused) = (0, 0);
-    for gone in (100..=330).step_by(if common::short() { 10 } else { 2 }) {
+    for gone in (100..=360).step_by(if common::short() { 10 } else { 2 }) {
         let mut fs = again(&full);
         for n in 0..gone {
             remove(&mut fs, &format!("gap{n}")).unwrap();
