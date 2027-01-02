@@ -48,8 +48,8 @@ pub fn ask(endpoint: u64, request: Request, caps: [Option<u64>; 2], deadline: u6
 pub const PLACES: usize = 8;
 /// The most bytes of one window's picture.
 const PICTURE_MOST: usize = 64 << 20;
-const EVENTS_AT: Spot = user::spot!(0x2_0000_0000, PLACES * PAGE);
-const PICTURES_AT: Spot = user::spot!(0x3_0000_0000, PLACES * PICTURE_MOST);
+const EVENTS_AT: Spot = crate::spot!(0x2_0000_0000, PLACES * PAGE);
+const PICTURES_AT: Spot = crate::spot!(0x3_0000_0000, PLACES * PICTURE_MOST);
 /// Where this module maps (`mapping::apart`).
 pub const SPOTS: &[Spot] = &[EVENTS_AT, PICTURES_AT];
 /// How long an answer of the screen program or the console is waited for.
