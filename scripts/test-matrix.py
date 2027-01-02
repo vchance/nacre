@@ -23516,6 +23516,10 @@ def next_prompt(text, line, start=0):
     return end
 
 
+# A command that has ended and a log that is quiet: after this long a line that is still waited for is not coming.
+GIVE_UP_QUIET_S = 300
+
+
 def type_script(process, log, timeout, type_text=None, script=None, ends=False):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
     returns the problem, or None. Says, once for the boot, which lines were found only with pieces of the log inside them.
@@ -23589,6 +23593,11 @@ def type_script_lines(process, log, timeout, type_text=None, script=None, ends=F
                 if (ends and want != "> " and line and time.monotonic() - since > 5
                         and prompt_behind(text[typed_at:], line) is not None):
                     return f"no '{want}' before the prompt after `{line}`"
+                # The shell has asked for the next line and nothing has been said for this long: what is waited for
+                # will not come, and the rest of the boot's time says no more. Not taken for `stuck`'s answers.
+                if (want != "> " and line and time.monotonic() - since > GIVE_UP_QUIET_S
+                        and prompt_behind(text[typed_at:], line) is not None):
+                    return stuck(want, text)
                 if process.poll() is not None:
                     return f"no '{want}' after typing"
                 if time.monotonic() - start > timeout:
