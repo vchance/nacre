@@ -268,6 +268,39 @@ yet, so today the second wait is nothing and the first is what it was.
 | Idle core finding nothing can run (`end_if_stuck`) | global | 64 threads, 32 lines; if stuck, every domain ended, which is the end of the run | small |
 | Boot and the end of the run (`clear`, memory checks) | global | everything; no program runs | not a concern |
 
+### Work of a hold, counted
+
+The table above is read from the code. This one is counted by it: in the host tests the capability tables, the
+threads' records, the derivation tree, the lists and queues, the objects and the locks count what is looked at
+(`core/src/tally.rs`; nothing of it is in a kernel), and `core/src/tests/holds.rs` makes the worst state the tables
+allow, takes one hold, and fails above the number here. D and T are the sizes of the tables of domains and threads (16 and
+64), S the slots of a capability table (64). The tests run with 16 domains and with 64 (`--features domains-64`), and
+the formulas fit both. A hold that has D or T in its row grows with the tables: docs/plan-more-programs.md takes them
+out one by one, before the tables grow. These are counts of steps, not times.
+
+| Hold | Counted | At most | Now |
+|---|---|---|---|
+| The smallest: any call that is not plain IPC | locks taken after the world lock | D + 6 | 20 |
+| | turns over threads (what is pending of faults, four times) | 4T + 6 | 260 |
+| | turns over domains (what is unmapped) | D | 16 |
+| Destroying one object | places read | D x S + 8 | 1 025 |
+| `DELETE` of a capability, C derived from it | links | C + 24, C up to all places | 964 for 960 |
+| The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
+| The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
+| A step of a `DESTROY` | turns over domains | 7D | 112 |
+| Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places | D x S + 8 | 1 025 |
+| | turns over threads | (D - 2) x S x T + 24T | 57 928 |
+| The end of a domain with every thread, all waiting | threads | 3T x T + 40T | 14 644 |
+| Destroying a notification every thread waits on | threads woken | T - 1 | 63 |
+| A new ceiling for a domain with every thread, no loans | threads | 10T | 578 |
+| A server on a donating endpoint receives again (the path of a message, no world lock) | threads | T + 24 | 78 |
+| A signal for W waiters behind I others (no world lock) | threads | 2I(W + 1) + 12W | 2 278 |
+| One thread due back from its period, interrupts off | threads | T + 8 | 67 |
+| Into a full run queue, or timer queue | entries | 2T | 125, 127 |
+
+The end of a domain with many threads was not known to be quadratic: each thread that goes looks at every other, for
+the calls it took, for who owes its account time, and for who waits for it to stop.
+
 What remains large needs more than a small change: the console needs a
 transmit interrupt and a buffer, and a `DELETE` relinks all the children of
 its capability. A domain's end and large mappings were on this list: they are in

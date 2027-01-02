@@ -46,7 +46,7 @@ PARTS = {
     "posix": r"^posix(-logic)?/|^scripts/posix-(third-party|float|toolchain)\.py$",
     # The locks and shared memory: each file of core/ with a part for loom.
     "loom": r"^(ring|ringloom|klog)/|^console/(Cargo\.toml|src/stream\.rs|tests/stream_loom\.rs)$|^core/Cargo\.toml$|^core/src/(cores|dma|entropy|frames|ipc|lib|loom_\w+|memory|metrics"
-            r"|object|pager|queue|scheduler|serial|shootdown|slots|space|sync|timer|tree|wallclock|world)(\.rs|/)",
+            r"|object|pager|queue|scheduler|serial|shootdown|slots|space|sync|tally|timer|tree|wallclock|world)(\.rs|/)",
 }
 
 # The parts of the host tests (scripts/ci-parts.py) that a pull request has only
