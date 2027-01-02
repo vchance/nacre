@@ -2351,7 +2351,7 @@ fn virtio_steps(
         delete(files).map_err(|_| "virtio-blk could not delete")?;
         let ranges = take_ranges(data_cap, more);
         let unknown = supervise_storage::Partitions::UNKNOWN;
-        let partitions = ranges.as_ref().map_or(unknown, |ranges| partitions(client_ep, driver_ep, ranges));
+        let partitions = ranges.as_ref().map_or(unknown, |ranges| known_partitions(client_ep, driver_ep, ranges));
         domain_end(store).map_err(|_| "storage manager did not end")?;
         wait_ended(store, "storage manager did not end")?;
         // Its session and the file service's first, as below. The supervisor
@@ -2569,7 +2569,7 @@ fn pin_first(data_cap: u64, driver_ep: u64, part: u32) -> Result<usize, &'static
 /// (`docs/design-strands.md` 7.1). Nothing is believed of a record that fails,
 /// or that is not told in full. And the numbers of the volume's partitions.
 #[inline(never)]
-fn partitions(client_ep: u64, driver_ep: u64, ranges: &supervise_storage::Ranges) -> supervise_storage::Partitions {
+fn known_partitions(client_ep: u64, driver_ep: u64, ranges: &supervise_storage::Ranges) -> supervise_storage::Partitions {
     use nacre_store::free::{Free, Record, FREE_BADGE, FREE_MOST, USED_AT};
     let ask = |endpoint: u64, badge: u64, at: u64| -> Option<[u64; 4]> {
         let asker = derive(endpoint, SEND, badge).ok()?;

@@ -48,6 +48,9 @@ static WHOLE_DISK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// (the client's next copy into the buffer meets memory that the revoke has taken away).
 #[cfg(feature = "usb-crash-test")]
 static END_AFTER_ANSWER: AtomicBool = AtomicBool::new(false);
+/// The same: where this program ends in a `JOIN` (`nacre_supervise::off::Fault`), as the root task said with it.
+#[cfg(feature = "usb-crash-test")]
+static JOIN_ENDS: AtomicU64 = AtomicU64::new(0);
 
 fn main(argument: usize) {
     // What the root task put in the table, before the library hands the
@@ -1672,6 +1675,8 @@ fn run_service<D: Rewirable>(
         let plain = |status: u32, words: [u64; 4]| Message::new(status, words);
         if supervisor && label == op::JOIN {
             let brought: Vec<u64> = all.into_iter().flatten().collect();
+            #[cfg(feature = "usb-crash-test")]
+            JOIN_ENDS.store(words[0], Ordering::Relaxed);
             join(&mut server, &mut current, &mut attachment, answer, &brought);
             continue;
         }
@@ -1937,6 +1942,8 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
             return refuse(status, 0);
         }
     };
+    #[cfg(feature = "usb-crash-test")]
+    join_ends_at(nacre_supervise::off::Fault::JoinBefore);
     // No secret: it only has to differ from the other parts'.
     let time = clock().to_le_bytes();
     let id = core::array::from_fn(|n| server.boot[n] ^ time.get(n).copied().unwrap_or(0));
@@ -1944,6 +1951,8 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
     WORK_UNTIL.store(0, Ordering::Relaxed);
     let micros = clock().saturating_sub(began) / 1000;
     println!("files: a partition was to join the volume: {joined:?}, after {micros} us");
+    #[cfg(feature = "usb-crash-test")]
+    join_ends_at(nacre_supervise::off::Fault::JoinAfter);
     match joined {
         Joined::Done | Joined::Unknown => current.push(device),
         _ => device.give_up(),
@@ -1954,6 +1963,15 @@ fn join<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: 
         Joined::Refused(reason) => refuse(status::FAILED, reason as u64 + 1),
         Joined::ReadOnly => refuse(status::READ_ONLY, 0),
         Joined::Failed => refuse(status::FAILED, 0),
+    }
+}
+
+/// This program ends here, if the test names this place.
+#[cfg(feature = "usb-crash-test")]
+fn join_ends_at(place: nacre_supervise::off::Fault) {
+    if JOIN_ENDS.load(Ordering::Relaxed) == place as u64 {
+        println!("files: ending in a join, as the test asks");
+        user::exit();
     }
 }
 

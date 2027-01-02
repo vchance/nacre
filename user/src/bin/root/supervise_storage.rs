@@ -132,7 +132,7 @@ fn end_driver_at(st: &State<'_>, place: nacre_supervise::off::Fault) {
     if ends_at(place) && let Some(running) = &st.driver {
         let _ = domain_end(running.domain);
         wait_end(running.domain);
-        println!("root: ended the storage driver in an off, as the test asks");
+        println!("root: ended the storage driver in {}, as the test asks", if place == nacre_supervise::off::Fault::JoinDriver { "a join" } else { "an off" });
     }
 }
 
@@ -1129,7 +1129,12 @@ fn join_partition(st: &mut State<'_>, asked: Free) -> Joined {
     let asks = || -> Result<Message, user::Error> {
         let driver = derive(driver_node, SEND | GRANT, badge)?;
         let answer = derive(range, READ, 0).and_then(|range| {
-            let message = Message::new(nacre_files::proto::op::JOIN, [0; 4]).with_capabilities(&[driver as u16, range as u16], false);
+            #[cfg(not(feature = "usb-crash-test"))]
+            let test = 0;
+            // Where the service is to end, in the test build alone.
+            #[cfg(feature = "usb-crash-test")]
+            let test = u64::from(OFF_FAULT.load(core::sync::atomic::Ordering::Relaxed));
+            let message = Message::new(nacre_files::proto::op::JOIN, [test, 0, 0, 0]).with_capabilities(&[driver as u16, range as u16], false);
             let answer = call(cap, &message, 0, clock().saturating_add(nacre_files::attach::JOIN_ANSWER_NS));
             let _ = delete(range);
             answer
@@ -1138,6 +1143,8 @@ fn join_partition(st: &mut State<'_>, asked: Free) -> Joined {
         answer
     };
     let joined = if pin_session(driver_ep, badge, extent.start, extent.blocks, true) {
+        #[cfg(feature = "usb-crash-test")]
+        end_driver_at(st, nacre_supervise::off::Fault::JoinDriver);
         match asks() {
             Ok(said) if said.label == nacre_files::proto::status::OK => return Joined::Done,
             Ok(said) if said.words[0] == 0 => match (said.label, said.words[1]) {

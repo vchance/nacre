@@ -1,7 +1,7 @@
 //! The record of free partitions: what is told of, and what the root task
 //! believes of it.
 
-use nacre_store::free::{free, Free, Record, Void, FREE_MOST};
+use nacre_store::free::{free, used, Free, Record, Void, FREE_MOST};
 use nacre_store::{Partition, Range, NACRE_POOL};
 
 const DRIVE: u64 = 10_000;
@@ -32,6 +32,8 @@ fn only_what_is_in_no_volume_is_told_of() {
     let many: Vec<Partition> = (0..20).map(|n| part(n + 1, NACRE_POOL, 10 * u64::from(n), true)).collect();
     let told = free(&many, &[many[0].range], &[]);
     assert_eq!((told.len(), told[0].number), (FREE_MOST, 2));
+    // The volume's own, in its order and not the table's.
+    assert_eq!(used(&found, &[found[4].range, found[1].range]), [entry(6, 50, 8), entry(2, 20, 8)]);
 }
 
 #[test]
@@ -84,4 +86,19 @@ fn only_what_was_confirmed_is_taken_and_only_of_the_same_drive() {
         assert!(!record.driver_restarted(said));
         assert_eq!(record, Record::NONE);
     }
+}
+
+#[test]
+fn what_was_taken_and_not_used_is_given_back_once() {
+    let told = [entry(3, 200, 10), entry(4, 300, 10)];
+    let mut record = Record::check(&told, DRIVE, &USED).unwrap();
+    record.take(told[0]);
+    record.give_back(told[0]);
+    record.give_back(told[0]);
+    assert_eq!(record.all(), [told[1], told[0]]);
+    // Not to a record that became void meanwhile.
+    record.take(told[0]);
+    assert!(!record.driver_restarted(None));
+    record.give_back(told[0]);
+    assert_eq!(record, Record::NONE);
 }

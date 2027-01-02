@@ -210,6 +210,13 @@ pub enum Fault {
     Sync = 5,
     /// Nothing ends: the root task cannot give its answer.
     Answer = 6,
+    /// The driver, as the file service is asked to take a partition into the
+    /// volume (`docs/design-strands.md` 7.1).
+    JoinDriver = 7,
+    /// The file service, asked that, before it has written anything.
+    JoinBefore = 8,
+    /// The file service, once the partition is a part, before it says so.
+    JoinAfter = 9,
 }
 
 impl Fault {
@@ -222,6 +229,9 @@ impl Fault {
             b"off-ends=service" => Some(Fault::Service),
             b"off-ends=sync" => Some(Fault::Sync),
             b"off-ends=answer" => Some(Fault::Answer),
+            b"join-ends=driver" => Some(Fault::JoinDriver),
+            b"join-ends=before" => Some(Fault::JoinBefore),
+            b"join-ends=after" => Some(Fault::JoinAfter),
             _ => None,
         })
     }
