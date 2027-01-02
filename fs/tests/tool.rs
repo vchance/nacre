@@ -138,6 +138,53 @@ fn make_fill_check_and_export() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A pool over two files, by the tool alone.
+#[test]
+fn a_file_joins_a_pool() {
+    let dir = std::env::temp_dir().join(format!("nacre-fs-join-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (one, two, small, source) = (path("one.img"), path("two.img"), path("small.img"), path("source"));
+    std::fs::write(&source, pattern(7, 9 << 20)).unwrap();
+    let image = |name: &str, mib: u64| std::fs::File::create(name).unwrap().set_len(mib << 20).unwrap();
+    image(&two, 64);
+    image(&small, 63);
+
+    assert!(tool(&["mkfs", &one, "8", "strand"]).0);
+    assert!(!tool(&["put", &one, "large", &source]).0, "9 MiB in 8");
+    let before = std::fs::read(&one).unwrap();
+    // Nothing without the word for it, and nothing that is refused.
+    for wrong in [&["join", &one, &two][..], &["join", &one, &small, "--erase"], &["join", &one, &one, "--erase"], &["join", &one, "--erase"]] {
+        assert!(!tool(wrong).0, "{wrong:?}");
+    }
+    assert!(std::fs::read(&one).unwrap() == before);
+    let (ok, out) = tool(&["join", &one, &two, "--erase"]);
+    assert!(ok && out.matches("InUse").count() == 2, "{out}");
+    assert!(!tool(&["join", &one, &two, "--with", &two, "--erase"]).0);
+
+    // Right after it the first part shows what was there before.
+    let (ok, out) = tool(&["check", &one]);
+    assert!(!ok && out.contains("WARNING") && out.contains("before that part joined"), "{out}");
+    let (ok, out) = tool(&["put", &two, "large", &source, "--with", &one]);
+    assert!(ok, "{out}");
+    let (ok, out) = tool(&["info", &one]);
+    assert!(!ok && out.contains("has a part that is not here"), "{out}");
+    for order in [[&one, &two], [&two, &one]] {
+        let (ok, out) = tool(&["check", order[0], "--with", order[1]]);
+        assert!(ok && out.contains("sound"), "{out}");
+        let (ok, out) = tool(&["info", "--with", order[1], order[0]]);
+        assert!(!ok, "an option before the image: {out}");
+        let (ok, out) = tool(&["parts", order[0], "--with", order[1]]);
+        assert!(ok && out.matches("InUse").count() == 2, "{out}");
+        let to = path("out");
+        assert!(tool(&["export", order[0], &to, "--with", order[1]]).0);
+        assert!(std::fs::read(Path::new(&to).join("large")).unwrap() == pattern(7, 9 << 20));
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn put_makes_a_file_and_its_folders() {
     let dir = std::env::temp_dir().join(format!("nacre-fs-put-{}", std::process::id()));

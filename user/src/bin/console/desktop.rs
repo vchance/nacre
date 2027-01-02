@@ -10,9 +10,12 @@ use console::draw::{Rect, screen_colour};
 use console::picture::{self, Alive, HEADER, Header, READ, RECTS};
 use console::protocol::Chunk;
 use console::render::{Format, Surface};
+use console::pointer;
 use console::scene;
-use console::window::{self, Event, Focus};
-use user::{clock, delete, guarded, map};
+use console::window::{self, Event, Focus, MOST};
+use user::gui::to_message as window_message;
+use user::link::console::DESK_ORDER;
+use user::{clock, delete, guarded, map, send};
 
 use super::windows::Manager;
 use super::{Framebuffer, PICTURE, SPAN};
@@ -80,6 +83,9 @@ pub struct Desktop {
     pane_fresh: bool,
     /// Copied text is held: said in the line.
     copied: bool,
+    /// Two windows that are to change places once the screen program takes
+    /// the order.
+    swap_asked: Option<(u32, u32)>,
 }
 
 impl Desktop {
@@ -101,6 +107,7 @@ impl Desktop {
             windows: Manager::default(),
             pane_fresh: false,
             copied: false,
+            swap_asked: None,
         }
     }
 
@@ -116,6 +123,10 @@ impl Desktop {
 
     /// Draws the console's line.
     pub fn line(&self) {
+        self.line_on(&mut Framebuffer(0));
+    }
+
+    fn line_on(&self, surface: &mut impl Surface) {
         let mut text = [0; COLUMNS];
         let focused = self.windows.focused();
         let face = match (self.shown, self.windows.is_empty()) {
@@ -142,7 +153,78 @@ impl Desktop {
             ""
         };
         let len = bar::compose(face, holder, words, &mut text);
-        bar::draw(&self.format, &mut Framebuffer(0), self.width, &text[..len]);
+        bar::draw(&self.format, surface, self.width, &text[..len]);
+    }
+
+    /// The windows' numbers in the order of their tiles, and how many.
+    pub fn numbers(&self) -> ([u32; MOST], usize) {
+        self.windows.numbers()
+    }
+
+    /// Where things are, for the pointer.
+    pub fn layout<'a>(&self, windows: &'a [u32]) -> pointer::Layout<'a> {
+        pointer::Layout { width: self.width, area: self.area, line: bar::height(self.width), windows }
+    }
+
+    /// A press chose the window or the pane: whether another has the keys now.
+    pub fn choose(&mut self, focus: Focus) -> bool {
+        let chosen = self.windows.choose(focus);
+        if chosen {
+            self.changed();
+        }
+        chosen
+    }
+
+    /// Writes `event` for window `number`.
+    pub fn tell(&mut self, number: u32, event: Event, spare: bool) {
+        self.windows.tell(number, event, spare);
+    }
+
+    /// Two windows change places, here and then in the screen program.
+    pub fn swap(&mut self, a: u32, b: u32) -> bool {
+        self.swap_asked = Some((a, b));
+        self.try_swap()
+    }
+
+    /// Makes the swap the person asked for, once the screen program has taken
+    /// the new order, and not before: **until then this list is as the picture
+    /// is**, so that a press and the keys go to what is seen. It is not waited
+    /// for: the send's deadline has passed, so that it goes only if the program
+    /// is waiting to receive, and is tried again at the next turn if not. A
+    /// program that keeps it busy can make the swap late, and nothing else.
+    /// Whether it was made now.
+    fn try_swap(&mut self) -> bool {
+        let made = self.windows.swap_when_taken(&mut self.swap_asked, |numbers| {
+            let message = window_message(&window::Request::Order { numbers }.encode(), [None, None]);
+            send(DESK_ORDER, &message, 0).is_ok()
+        });
+        if made {
+            self.changed();
+        }
+        made
+    }
+
+    /// Draws `rect` of the console's part as it is with the picture shown, but
+    /// for the shell's pane: for putting back what the pointer covered.
+    pub fn paint(&self, rect: Rect, surface: &mut impl Surface) {
+        let above = bar::height(self.width);
+        if rect.y < above {
+            self.line_on(surface);
+        }
+        let limit = above + self.copied_height();
+        let mut pixels = [0u32; pointer::ARROW_SPAN];
+        for y in rect.y.max(above)..(rect.y + rect.height).min(limit) {
+            let count = pixels.len().min(rect.width).min(self.width.saturating_sub(rect.x));
+            // SAFETY: the pixels' bytes, of this program's own.
+            let into = unsafe { core::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), count * 4) };
+            let from = PICTURE.here() + HEADER + ((y - above) * self.width + rect.x) * 4;
+            // SAFETY: a part of a line of the picture, which is mapped (`take`)
+            // or gone, which the copy answers; `into` is not part of it.
+            if self.memory.is_some() && unsafe { guarded::copy_in(from as *const u8, into) }.is_ok() {
+                surface.write(y * self.format.stride + rect.x, &pixels[..count]);
+            }
+        }
+        self.frame_focus_on(surface);
     }
 
     /// The list of windows or the focus changed: the line says so, a window
@@ -234,30 +316,30 @@ impl Desktop {
     }
 
     /// Fills `rect` of the picture's part of the screen with `colour`.
-    fn fill(&self, rect: Rect, colour: u32) {
+    fn fill(&self, surface: &mut impl Surface, rect: Rect, colour: u32) {
         let pixels = [screen_colour(self.format.layout, colour); SPAN];
         let top = bar::height(self.width);
         for y in rect.y..rect.y + rect.height {
             for x in (rect.x..rect.x + rect.width).step_by(SPAN) {
                 let count = SPAN.min(rect.x + rect.width - x);
-                Framebuffer(0).write((top + y) * self.format.stride + x, &pixels[..count]);
+                surface.write((top + y) * self.format.stride + x, &pixels[..count]);
             }
         }
     }
 
     /// Draws what says which has the keys: the frame of a window, over the
     /// one the screen program drew, and the strip over the shell's pane.
-    fn frame_focus(&self) {
+    fn frame_focus_on(&self, surface: &mut impl Surface) {
         if self.windows.is_empty() {
             return;
         }
         let scale = font::scale(self.width);
         let strip = if self.windows.focus() == Focus::Shell { scene::FOCUS } else { scene::FRAME };
-        self.fill(Rect::new(0, self.tiles(), self.width, window::edge(scale)), strip);
+        self.fill(surface, Rect::new(0, self.tiles(), self.width, window::edge(scale)), strip);
         if let Some((index, count, ..)) = self.windows.focused() {
             let tile = window::outer(self.width, self.tiles(), count, index);
             for side in scene::focus(tile, scale) {
-                self.fill(side, scene::FOCUS);
+                self.fill(surface, side, scene::FOCUS);
             }
         }
     }
@@ -362,6 +444,7 @@ impl Desktop {
         if !self.shown {
             return Step::Idle;
         }
+        self.try_swap();
         let started = clock();
         if self.work.is_done() {
             let Some(header) = self.header() else {
@@ -423,7 +506,7 @@ impl Desktop {
         if !self.work.is_done() {
             return Step::More;
         }
-        self.frame_focus();
+        self.frame_focus_on(&mut Framebuffer(0));
         if let Some(spent) = self.whole.take() {
             self.took = (spent / 1000).max(1);
         }

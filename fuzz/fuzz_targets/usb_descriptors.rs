@@ -79,9 +79,10 @@ fuzz_target!(|data: &[u8]| {
         Named {
             keyboard: Some(port),
             net: Some(port),
+            mouse: Some(port),
         },
     ] {
-        let mut bound = [0; 4];
+        let mut bound = [0; 5];
         for (number, outcome) in bind(&device, &config, port, &named).iter() {
             let Outcome::Bound(grant) = outcome else {
                 continue;
@@ -97,6 +98,10 @@ fuzz_target!(|data: &[u8]| {
                 Kind::Ecm | Kind::Ncm => {
                     assert!(named.net == Some(port));
                     3
+                }
+                Kind::Mouse => {
+                    assert!(named.mouse == Some(port));
+                    4
                 }
             };
             bound[slot] += 1;
@@ -128,6 +133,7 @@ fn check_choice(device: &Device, configs: &[Result<Configuration, Error>]) {
     let named = Named {
         keyboard: Some(port),
         net: None,
+        mouse: None,
     };
     let looked = configs.len().min(usize::from(device.configurations));
     let usable = |i: usize| {

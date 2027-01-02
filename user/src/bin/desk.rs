@@ -355,6 +355,15 @@ fn run(argument: Argument) -> Result<(), &'static str> {
                 let _ = reply(reply_slot, &window_message(&answer.encode(), [None, None]));
             }
             Ok(got) => {
+                // The console's, sent and not answered: the tiles' new order.
+                if !got.message.called()
+                    && u64::from(got.message.label) >> 16 == window::PROTOCOL
+                    && let Some(Ask::Order { numbers }) =
+                        window::gate(Server::Desk, got.badge, &from_window(&got.message))
+                {
+                    desk.windows.reorder(&numbers);
+                    desk.whole();
+                }
                 for slot in capabilities(&got.message).into_iter().flatten() {
                     let _ = delete(slot);
                 }

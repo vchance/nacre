@@ -29,6 +29,7 @@ struct Shown {
     typed: [u8; TYPED],
     len: usize,
     probe: Option<(u8, u8)>,
+    pointer: Option<(u16, u16, u8)>,
 }
 
 fn draw(window: &mut Window, word: &[u8], shown: &Shown) -> bool {
@@ -36,7 +37,7 @@ fn draw(window: &mut Window, word: &[u8], shown: &Shown) -> bool {
         return false;
     };
     let typed = &shown.typed[..shown.len];
-    panes::draw(&mut canvas, &Panes { word, typed, probe: shown.probe });
+    panes::draw(&mut canvas, &Panes { word, typed, probe: shown.probe, pointer: shown.pointer });
     window.show_all()
 }
 
@@ -84,7 +85,7 @@ fn run(start: &start::Start<'_>) -> Result<u32, &'static str> {
     let word = start.args().nth(1).unwrap_or(b"panes");
     let note = create_notification(BUDGET).map_err(|_| "no notification")?;
     let mut window = Window::open(desk, console, 0, note)?;
-    let mut shown = Shown { typed: [0; TYPED], len: 0, probe: None };
+    let mut shown = Shown { typed: [0; TYPED], len: 0, probe: None, pointer: None };
     draw(&mut window, word, &shown);
     loop {
         let Some(event) = window.event() else {
@@ -123,6 +124,7 @@ fn run(start: &start::Start<'_>) -> Result<u32, &'static str> {
                 _ => continue,
             },
             Event::Resize { .. } | Event::Lost => {}
+            Event::Pointer { x, y, buttons } => shown.pointer = Some((x, y, buttons)),
             // What a program that means harm might answer with: Enter, Esc
             // and control bytes, which the console leaves out of a paste.
             Event::Copy => {

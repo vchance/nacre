@@ -531,6 +531,57 @@ fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
     }
 }
 
+/// Between two steps of the `DESTROY` that closes an endpoint, another domain
+/// that can receive from it copies its capability, and deletes one of the two.
+#[test]
+fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
+    let mut c = Client::new();
+    let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
+    let endpoint = c
+        .rig
+        .ok(c.p, call::CREATE, [budget, abi::kind::ENDPOINT, 0, 0])[1];
+    let object = c.rig.object_in(c.p, endpoint).unwrap();
+    let other = c.rig.budget(300);
+    let q = c.rig.spawn(&[], other);
+    let held = c
+        .rig
+        .scheduler
+        .give(c.rig.domain(c.p), endpoint, c.rig.domain(q), rights::ALL);
+    let batch = crate::scheduler::HANDLER_BATCH as u64;
+    let regions = attached(&mut c, endpoint, batch + 4);
+    c.rig.paused = true;
+    assert_eq!(
+        c.rig.call(c.p, call::DESTROY, [budget, 0, 0, 0]),
+        Outcome::Blocked
+    );
+    assert!(c.rig.exists(object), "pagers are left for the next step");
+    let copy = c.rig.ok(q, call::DERIVE, [held, rights::ALL, 0, 0])[1];
+    c.rig.check();
+    c.rig.ok(q, call::DELETE, [held, 0, 0, 0]);
+    c.rig.check();
+    // It is closed all the same: nothing is sent, and who waits is told.
+    let sent = [copy, 0, crate::scheduler::NONE, NEVER];
+    assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
+    let reply = c.rig.ok(q, call::CREATE, [B, abi::kind::REPLY, 0, 0])[1];
+    let receive = [copy | reply << 16, 0, crate::scheduler::NONE, NEVER];
+    assert_eq!(c.rig.call(q, call::RECEIVE, receive), Outcome::Blocked);
+    c.rig.check();
+    for _ in 0..8 {
+        if c.rig.step(c.p) != Outcome::Blocked {
+            break;
+        }
+        c.rig.check();
+    }
+    c.rig.paused = false;
+    assert!(!c.rig.exists(object));
+    assert_eq!(c.rig.woken(q), Some([status::GONE, 0, 0]));
+    assert_eq!(c.rig.call(q, call::SEND, sent), failed(status::GONE));
+    c.rig.check();
+    for region in regions {
+        c.delete(region);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Attach(usize, usize),

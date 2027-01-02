@@ -12,7 +12,7 @@
 pub const KERNEL: &[&[u8]] = &[b"trusted-dma=", b"hot-plug-ports=", b"shared-groups=off", b"shared-groups=on"];
 
 /// The root task's.
-pub const ROOT: &[&[u8]] = &[b"usb=off", b"usb-keyboard=", b"usb-net=", b"nvme=off", b"nvme=on"];
+pub const ROOT: &[&[u8]] = &[b"usb=off", b"usb-keyboard=", b"usb-net=", b"usb-mouse=", b"nvme=off", b"nvme=on"];
 
 /// What the kernel appends to the text it gives the root task
 /// (`iommu::config::root_text`): no words of the owner's.

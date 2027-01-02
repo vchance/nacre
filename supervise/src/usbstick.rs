@@ -51,6 +51,8 @@ pub enum Device {
     Adapter,
     /// The named keyboard.
     Keyboard,
+    /// The named mouse.
+    Mouse,
 }
 
 /// Which of them had a session bound when the driver ended.
@@ -63,13 +65,16 @@ pub struct Bound {
     pub adapter: bool,
     /// The keyboard was.
     pub keyboard: bool,
+    /// The mouse was.
+    pub mouse: bool,
 }
 
 impl Faults {
     /// The controller's driver ended with DMA faults. Nothing says whose
     /// transfer faulted, so from the [`FAULTS`]th end in ten minutes on, each
-    /// turns one port off: the stick's, else the adapter's, else the
-    /// keyboard's, which is what a person has left to see and act with.
+    /// turns one port off: the stick's, else the adapter's, else the mouse's,
+    /// else the keyboard's, which is what a person has left to see and act
+    /// with.
     pub fn ended(&mut self, now: u64, bound: Bound) -> Option<Device> {
         self.at.rotate_left(1);
         self.at[FAULTS - 1] = now.max(1);
@@ -81,6 +86,7 @@ impl Faults {
             .stick
             .map(Device::Stick)
             .or(bound.adapter.then_some(Device::Adapter))
+            .or(bound.mouse.then_some(Device::Mouse))
             .or(bound.keyboard.then_some(Device::Keyboard))
     }
 }
@@ -626,7 +632,7 @@ mod tests {
         assert_eq!(listings.no_saves_before(2, OFTEN, 26 + OFTEN.within), 0);
     }
 
-    const ALL: Bound = Bound { stick: Some(2), adapter: true, keyboard: true };
+    const ALL: Bound = Bound { stick: Some(2), adapter: true, keyboard: true, mouse: false };
     const STICK: Option<Device> = Some(Device::Stick(2));
 
     #[test]
@@ -643,6 +649,7 @@ mod tests {
                 Some(Device::Stick(_)) => bound.stick = None,
                 Some(Device::Adapter) => bound.adapter = false,
                 Some(Device::Keyboard) => bound.keyboard = false,
+                Some(Device::Mouse) => bound.mouse = false,
                 None => {}
             }
         }
@@ -651,7 +658,7 @@ mod tests {
     #[test]
     fn the_third_turns_off_the_first_of_those_bound() {
         for n in 0..8 {
-            let bound = Bound { stick: (n & 1 != 0).then_some(2), adapter: n & 2 != 0, keyboard: n & 4 != 0 };
+            let bound = Bound { stick: (n & 1 != 0).then_some(2), adapter: n & 2 != 0, keyboard: n & 4 != 0, mouse: false };
             let first = if bound.stick.is_some() {
                 STICK
             } else if bound.adapter {
@@ -678,6 +685,9 @@ mod tests {
         // The stick's place is the one that was bound.
         assert_eq!(faults.ended(5 * MS, Bound { stick: Some(9), ..ALL }), Some(Device::Stick(9)));
         assert_eq!(faults.ended(6 * MS, Bound { stick: None, ..ALL }), Some(Device::Adapter));
+        // The mouse goes before the keyboard, which the person has left.
+        let hands = Bound { keyboard: true, mouse: true, ..Bound::default() };
+        assert_eq!(faults.ended(7 * MS, hands), Some(Device::Mouse));
     }
 
     #[test]
