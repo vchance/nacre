@@ -413,7 +413,8 @@ such round also takes something away.
   core gets two calls in a gap. A node costs at most 1/K of a hold for the mark and
   3/(4K) for its three links. With A = 16(c - 1) nodes added in a gap that is
   1.75 x 2 128 / (K - 1.75 A), which is 3 724 / (4c + 92). This is without beginning
-  again.
+  again. The number grows with the places: with tables for 64 domains (8 511 places) it
+  is fewer than 160. What one hold does stays the same.
 - **Passes:** one, and one more for each `REVOKE` broken off as above.
 - **If the revoker is preempted**, others get a whole slice, but there are never more
   than 2 128 nodes, and what it needs is fewer than 40 holds in a row in its own slice of 10 ms.
@@ -448,8 +449,9 @@ program can see `GONE` from a capability that is good afterwards.
   root in every gap of the other.
 - The root deleted and its node used again for another capability before the revoker's
   next hold: what is derived from that one is born open.
-- The bound: fewer than 40 holds of the first pass with a full tree, and two calls that
-  add what they can from each other core in every gap.
+- The bound, by its formula, for 1 to 16 cores and for 16 and 64 domains: a full tree,
+  and two calls that add what they can from each other core in every gap. The worst
+  seen was 34 holds on 1 core and 16 on 6.
 - Random derives, moves, deletes, `shed_children`, and up to three `REVOKE`s with holds of
   a few steps: the order of children against a plain list after each; with one
   `REVOKE` at a time, that all before its place is closed; and that each ends.
@@ -458,6 +460,9 @@ program can see `GONE` from a capability that is good afterwards.
 
 ### Not shown
 
-One call a core in a gap is an argument from the ticket lock, not a measurement;
-the boot that revokes is to count the holds of the first pass. The same for the time
-of a hold: only its work is counted.
+One call a core in a gap is an argument from the ticket lock, not a measurement.
+The same for the time of a hold: only its work is counted.
+
+Measured on a runner, hosted (`bench-compare`, 2027-01-02): a message and its answer
+580.2 ns before and 579.6 ns after; with a capability moved there and back, 2 069 ns and
+2 077 ns.

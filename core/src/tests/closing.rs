@@ -553,10 +553,11 @@ fn nested_revokes_end_in_every_order_whichever_is_broken_off() {
 
 /// The bound of `docs/revocation.md` section 9: a tree as large as there can
 /// be, and in every gap each other core adds as much as two calls can, at the
-/// open end, in the places of what is closed. Fewer than 40 holds.
+/// open end, in the places of what is closed. With 16 domains that is fewer
+/// than 40 holds; it grows with the places, and what a hold does does not.
 #[test]
 #[cfg_attr(miri, ignore = "too slow under Miri; runs natively")]
-fn a_first_pass_over_a_full_tree_takes_fewer_than_forty_holds() {
+fn a_first_pass_over_a_full_tree_ends_within_its_bound() {
     const WORDS: usize = ALL.div_ceil(64);
     /// What one call adds at most: four copies each way.
     const A_CALL: usize = 2 * crate::ipc::CAPS;
@@ -598,8 +599,10 @@ fn a_first_pass_over_a_full_tree_takes_fewer_than_forty_holds() {
                     chain.push_back(first);
                 }
             }
-            println!("first pass: {cores} cores, {siblings} siblings: {holds} holds");
-            assert!(holds < 40, "{cores} cores, {siblings} siblings: {holds} holds");
+            // 1.75 N / (K - 1.75 A), rounded up.
+            let bound = (7 * ALL).div_ceil(4 * (4 * cores + 92));
+            println!("first pass: {cores} cores, {siblings} siblings: {holds} holds, at most {bound}");
+            assert!(holds <= bound, "{cores} cores, {siblings} siblings: {holds} holds, over {bound}");
             assert!(tree.all_closed(tree.node(0).unwrap()));
             tree.check();
         }
