@@ -162,7 +162,7 @@ pub fn run(full: bool) {
     }
     let data = vec![9; BUFFER];
     let changed = |rig: &mut budget::Rig| rig.service.fs().unwrap().changed_held();
-    let mut file = 0;
+    let (mut file, mut passed, mut written) = (0, 0, 0);
     if full {
         // The pool holds so much content not written back, and so much of
         // changed nodes, and past either writes a checkpoint, which takes both
@@ -172,7 +172,15 @@ pub fn run(full: bool) {
         // so many names. The content once those hold what they may.
         file = rig.create(0, ROOT_HANDLE, 0, "unwritten", kind::FILE);
         println!("changed nodes before: {} KiB", changed(&mut rig) >> 10);
+        // A retention pass now, which gives nothing up without a known time, and
+        // this checkpoint shortly before the next: so that one comes due while
+        // no checkpoint is, and with both still on the heap.
+        rig.now += Config::F3.retention_every;
+        rig.ok(0, op::STAT, [file, 0, 0, 0], &[]);
+        passed = rig.now;
+        rig.now += Config::F3.retention_every - Config::F3.checkpoint_every / 2;
         rig.ok(0, op::WRITE | DURABLE, [file, 0, 0, 4096], &data[..4096]);
+        written = rig.now;
         assert!(changed(&mut rig) < CHANGED_LIMIT / 4, "no checkpoint was made");
         let mut more = 0;
         while changed(&mut rig) + (128 << 10) < CHANGED_LIMIT {
@@ -238,13 +246,22 @@ pub fn run(full: bool) {
     assert!(!gone(&mut rig), "the commit was given up early");
     println!("{} runs as the commit is given up", rig.service.fs().unwrap().free_pieces());
     assert!(rig.service.fs().unwrap().free_pieces() >= RUNS * 98 / 100);
-    for _ in 0..200 {
-        rig.now += 61_000_000_000;
+    for pass in 1..=200 {
+        let now = passed + Config::F3.retention_every;
+        if full && pass == 1 {
+            assert!(rig.now < now && now < written + Config::F3.checkpoint_every, "a checkpoint is due before the pass");
+            rig.now = now;
+        } else {
+            rig.now += 61_000_000_000;
+        }
         // Not earlier than any commit's stamp, or nothing is dropped by age.
         let wall = NOW + (rig.now / 1_000_000_000) as i64;
         let clock = Clock { time: Default::default(), monotonic: rig.now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(wall) } };
         rig.service.tick(&clock);
         if gone(&mut rig) {
+            println!("given up in pass {pass}");
+            // With all the rest still held, or that would be another peak.
+            assert!(!full || pass == 1, "not in the pass that found everything full");
             break;
         }
     }
