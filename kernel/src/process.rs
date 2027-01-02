@@ -282,6 +282,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         switched_from: None,
         since: None,
         budget: NEVER,
+        probe: [0; 4],
     };
     loop {
         // After a direct switch nothing else is looked at: the next thread
@@ -351,7 +352,13 @@ struct Cpu {
     /// When the budget or the period of the thread this core holds ends, as
     /// of its last charge (`Scheduler::charge`); `NEVER` without a budget.
     budget: u64,
+    /// PROBE: when the program was entered, what the timer was set for, and
+    /// the ends of the budget and of the slice then.
+    probe: [u64; 4],
 }
+
+/// PROBE: when each core was last told to look at its thread again.
+static KICKED: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 /// A thread's event, handled: who it was and what the scheduler answered.
 struct Handled {
@@ -583,6 +590,7 @@ impl Cpu {
             let run = self.current.as_mut().expect("a thread to run");
             #[cfg(all(feature = "bench", target_arch = "x86_64"))]
             arch::laptop::entering_program();
+            self.probe = [arch::now_ns(), target, self.budget, slice];
             let trap = arch::run(&mut run.context);
             #[cfg(all(feature = "bench", target_arch = "x86_64"))]
             arch::laptop::left_program();
@@ -602,9 +610,32 @@ impl Cpu {
         trap
     }
 
+    /// PROBE: the thread held had a budget and its interrupt came late: says
+    /// what the timer had been set for, and how long a kick was on its way.
+    /// All times from when the program was entered, in microseconds.
+    fn probe(&self, scheduler: &Scheduler, kicked: u64) {
+        let [entered, target, budget, slice] = self.probe;
+        let Some(trapped) = self.since else { return };
+        if budget == NEVER {
+            return;
+        }
+        let after = |time: u64| if time == NEVER { -1 } else { (time as i64 - entered as i64) / 1000 };
+        let late = trapped.saturating_sub(target.max(entered));
+        let kick = if kicked == 0 { 0 } else { trapped.saturating_sub(kicked.max(entered)) };
+        if late > 3_000_000 || kick > 3_000_000 {
+            scheduler.log(format_args!(
+                "PROBE core {}: interrupted at {} us; timer set for {} us, the budget's end at {} us, the slice's at {} us; kicked at {} us",
+                self.core, after(trapped), after(target), after(budget), after(slice),
+                if kicked == 0 { -1 } else { after(kicked) },
+            ));
+        }
+    }
+
     /// The thread held was interrupted.
     fn interrupted(&mut self, scheduler: &Scheduler) {
         let core = self.core;
+        let kicked = KICKED[core].swap(0, Relaxed);
+        self.probe(scheduler, kicked);
         let run = self.current.as_ref().expect("a thread held");
         let (id, domain) = (run.id(), run.domain);
         per_core().metrics.interrupt(core);
@@ -880,6 +911,7 @@ impl Host for Hw {
     }
 
     fn reschedule(core: usize) {
+        KICKED[core].store(arch::now_ns(), Relaxed);
         kick_core(core);
     }
 

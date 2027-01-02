@@ -352,6 +352,16 @@ fn taken_back(servers: u64, runs_on: bool, wanted: u32) -> Result<bool, Error> {
 
 fn test() -> Result<(), Error> {
     use abi::reply::WITHDRAWN;
+    // PROBE: both rounds, many times.
+    for n in 0..20 {
+        let [lent, after, used, _] = round(CALLER_NS, LARGE_NS, false)?;
+        println!("donation: PROBE {n}: lent {lent}, said {after}, the caller used {} us", used / 1000);
+        let [lent, after, _, used] = round(LARGE_NS, SMALL_NS, true)?;
+        println!(
+            "donation: PROBE {n}: taken back, lent {lent}, said {after}, ran {} us more, used {} us, {} pauses, DELETE {} us",
+            RAN.load(SeqCst) / 1000, used / 1000, HOLES.load(SeqCst), TOOK.load(SeqCst) / 1000
+        );
+    }
     let [lent, after, used, _] = round(CALLER_NS, LARGE_NS, false)?;
     if lent != 0 && after & WITHDRAWN != 0 && (CALLER_LEAST_NS..=CALLER_BOUND_NS).contains(&used) {
         println!("donation: a server was sent home when its caller's budget ran out");
