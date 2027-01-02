@@ -48,8 +48,12 @@ touches is later work.
 ## 5. Decisions (owner, 2026-12-14)
 
 1. **A capability works until the revocation reaches it**, as in seL4.
-   `REVOKE` promises that everything derived is gone when it returns. A holder
-   may derive more meanwhile; the walk removes that too.
+   `REVOKE` promises that everything derived is gone when it returns.
+   **Changed by the owner, 2027-01-02:** from the moment a `REVOKE` reaches a
+   capability, adding to it and passing it on answer `GONE`. What was there goes
+   on working until it is taken, and if the `REVOKE` is broken off everything
+   works again. (Before: a holder could derive more meanwhile, and the walk
+   removed that too. Section 9 says why that did not end.)
 2. **A revocation whose revoker is ended stops where it is.** What remains
    stays valid until the parent's holder calls `REVOKE` again or teardown
    removes it. No kernel background work.
@@ -287,8 +291,9 @@ nothing and is as today.
 
 ### What a closed capability refuses
 
-What would put something under it or on its rings: `DERIVE`, `DOMAIN_GIVE`, a copy
-in a message (looked at in `can_take`, before anything changes hands),
+What would put something under it or on its rings, and what passes it on: `DERIVE`,
+`DOMAIN_GIVE`, a message that carries it, as a copy or with `MOVE` (looked at in
+`can_take`, before anything changes hands),
 `FAULT_HANDLER`, `REGION_ATTACH` (endpoint and memory, before the old attachment is
 touched), `MAP`, `MAP_INTO`, the next hold of either, and `DMA_MAP` (the capability to
 the memory). The answer is `GONE`, for a message what it is today when the
@@ -296,14 +301,23 @@ capability is revoked while the message waits. All of these hold the world lock
 exclusively, so a mark needs no ordering of its own.
 
 Everything else works until the second pass takes the capability: sending through
-it, reading through its mappings, `DELETE`, and `MOVE`. A move keeps the node, so
-the mark goes along, and the capability stays below the same root. `DMA_ATTACH`
+it, reading through its mappings, and `DELETE`. (A `MOVE` would do no harm to the
+walk, as the node and its mark go along. It is refused because it passes the capability
+on: section 5, point 1.) `DMA_ATTACH`
 need not refuse: a device stands in the way only of the last holder of a space, and
 the root is another. `REGION_MAP` and a region's faults add no node and no record.
 
-The revoked capability itself is not closed: it is the caller's. If other threads
-of the caller's own domain go on giving out from it, they can keep their own
-`REVOKE` going.
+The revoked capability itself is not closed: it is the caller's. But **a child made
+from it while its `REVOKE` goes on is born with that one's mark**, and so is one more
+leaf to take. Otherwise a client of a server with several threads could
+ask for one new grant after another while one thread revokes, and each, being open, would cost
+a whole first pass. To know this at once, a node also has the thread slot (16 bits) of
+the last `REVOKE` that began with it as the root, good while that slot's number
+is not 0 and its root is this node: 2 bytes a node, 4 KB. With two `REVOKE`s of one
+root the later one counts. If that one is broken off, the other finds what was born
+of it open and runs its first pass once more. What `MAP_INTO` makes from the root
+itself goes at the very end, as today, and can be added to by the caller's own
+domain alone.
 
 ### The first pass misses nothing
 
@@ -315,25 +329,33 @@ come or done. Between two holds the tree changes in these ways only:
 |---|---|
 | A child of a closed node | Refused |
 | A child of a node not yet closed | It is below a node still to come, so it is still to come |
-| `MOVE` | Changes no link |
+| `MOVE` of a capability not yet closed | Changes no link |
 | A capability is deleted and its children go to its parent | Today they become the parent's *first* children, which the pass may be past. They must take the deleted node's place in the list instead. `remove` walks these children already |
 | The same, a part at a time, at a domain's end (`shed_children`) | The moved ones go directly before the node. A place on the node with its children to come steps back to before the moved ones |
 | The node of the place is deleted, its children to come | The place becomes the sibling before, done, or with none the parent, to come |
 | The same, its children done | The place becomes the last of the children, done; with no children, as above |
 
 The last three rows are constant time: the mark on the node names the thread whose place
-may be there, and only that one is looked at.
+may be there, and only that one is looked at. A repair writes the whole place anew, as
+the sibling before can have another's mark.
 
 A place can also be on a node with *another's* live mark: one this pass left alone,
 or one written over later. Then no repair finds it. So a place also keeps the capability's
-id, the mark the node had and the node's first child. If one of them has changed, and
-it was not repaired, the pass begins again at its root. It cannot do that for ever:
+id and the mark the node had. If either has changed, the pass begins again at its
+root. **Only if the mark it saw is not its own**, it keeps the id of the node's first
+child too, and begins again if that has changed, since `shed_children` changes neither of
+the others. On its own mark it must not look at the first child: a holder could
+delete first children, one in each gap, and make it begin again for ever, where
+nothing needs repair.
 
-- Written over: only by a `REVOKE` further out, whose own first pass ends.
-- Deleted, or its children moved, by a holder below: of two or more passes in one part
-  of the tree, the one furthest on stands on a node it has just marked itself, so
-  its place is repaired. It reaches the end, and then everything is closed: nothing
-  is added any more, and deletions run out.
+That it begins again only so often follows from the *outermost* of the `REVOKE`s in
+progress in one part of the tree, the one whose own root is open. It writes over every
+mark but those of the same root. So it always stands on its own mark, where it is
+repaired, or behind another of the same root that does. Its first pass ends, and
+then everything there is closed: nothing is added any more, and deletions run out. Those
+further in may begin again until then. One case is left: of two with one root, one is
+broken off and leaves open nodes, whose holders may write over marks of the other. That is
+once for each, and the caller's own domain's doing.
 
 ### Two `REVOKE`s in one tree
 
@@ -360,37 +382,41 @@ Who can make that happen again and again:
   root itself.
 - A holder *below*, in the same way, but only while a `REVOKE` from above the root is
   in progress and has not come by yet. When that one has closed its part, or is broken
-  off, this ends.
+  off, this ends. That can take as long as the thread further up gets no processor
+  time: a revoker of low priority above, and a busy holder below, delay the one between
+  them for that long.
+
+A hold that ends a first pass goes on with the second in the same hold, so that each
+such round also takes something away.
 
 ### The bound
 
 - **Added in a gap:** the lock is a ticket lock, so about one call from each other
   core; section 8 has the same argument. One call adds at most 8 nodes: four
   copies in an answer and four in the message it then receives (`REPLY_RECEIVE`).
-- **Closed in a hold:** 16 for each core the kernel runs, and 64 more, so 160 on 6
-  cores. That is twice what the other cores can add in one call each, so it still gains
-  at least 64 if each of them gets two calls in.
-- **Links in a hold:** at most four for each node it may close, so that climbing out
-  of a deep branch, or passing nodes that are closed already, is bounded too.
-- **Holds of a first pass:** 2 128 / 64, or 34, on any number of cores; and some that
-  reach the limit of links instead. There are at most about three links a node, so at
-  most 20 such holds, and what others add in those costs up to some 20 more. So
-  fewer than 80 in all, if it does not begin again.
+- **Closed in a hold:** K = 32 for each of the c cores the kernel runs, and 64 more, so
+  256 on 6 cores.
+- **Links in a hold:** at most 4K, so that climbing out of a deep branch, or passing
+  nodes that are closed already, is bounded too.
+- **Holds of a first pass: fewer than 40**, on any number of cores, even if each other
+  core gets two calls in a gap. A node costs at most 1/K of a hold for the mark and
+  3/(4K) for its three links. With A = 16(c - 1) nodes added in a gap that is
+  1.75 x 2 128 / (K - 1.75 A), which is 3 724 / (4c + 92). This is without beginning
+  again.
 - **Passes:** one, and one more for each `REVOKE` broken off as above.
 - **If the revoker is preempted**, others get a whole slice, but there are never more
-  than 2 128 nodes, and what it needs is fewer than 80 holds in a row in its own slice of 10 ms.
+  than 2 128 nodes, and what it needs is fewer than 40 holds in a row in its own slice of 10 ms.
 - **The second pass** has a fixed amount to do, and every hold does some of it.
-- **Work of a hold of the first pass:** for 6 cores at most 160 marks and 640 links; no
-  shootdown, no thread looked at, nothing freed. It does not grow with domains or
-  threads. A row in the table of holds (docs/realtime.md section 7) is to show it.
+- **Work of a hold of the first pass:** for 6 cores at most 256 marks and 1 024 links; no
+  shootdown, no thread looked at, nothing freed. It grows with the cores, not with
+  domains or threads. A row in the table of holds (docs/realtime.md section 7) is to show it.
 
 ### What a program sees
 
-The call, its answers and the version stay. Point 2 of section 5 stays whole. Point
-1 does not stay whole in one sentence: "a holder may derive more meanwhile; the walk removes that
-too". From when the first pass reaches a capability, deriving and mapping answer `GONE`,
-while the rest of it still works. If the revoker then stops half way, they work again:
-a program can see `GONE` from a capability that is good afterwards.
+The call, its answers and the version stay. Point 2 of section 5 stays whole, and
+point 1 is as the owner changed it on 2027-01-02. "Reaches" is when the first pass
+comes by. If the revoker then stops half way, adding and passing on work again: a
+program can see `GONE` from a capability that is good afterwards.
 
 ### Tests to come with the code
 
@@ -401,6 +427,11 @@ a program can see `GONE` from a capability that is good afterwards.
 - Three nested `REVOKE`s in each order, each of them broken off; among them: two above Y,
   the outer one broken off after it wrote over Y's mark, and Y deriving in every gap.
 - Two `REVOKE`s of one root in a tree of more than one hold.
+- A closed node behind more than K others, with a chain below it: in every gap its first
+  child is deleted and one more derived at the end of the chain.
+- A child made from the root in every gap of both passes.
+- The bound: fewer than 40 holds of the first pass with a full tree, and two calls that
+  add what they can from each other core in every gap.
 - `remove` and `shed_children` under a place, one repaired and one with another's mark;
   the order of children against a plain list.
 - After every random call: what is before a first pass's place is closed.
