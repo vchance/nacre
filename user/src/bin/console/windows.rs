@@ -13,7 +13,8 @@ use user::{Error, allocate, delete, guarded, map, signal};
 
 /// From one window's page to the next: the page, and the guard behind it.
 const APART: usize = PAGE + 4096;
-const PAGES_AT: Spot = user::spot!(0x2400_0000, MOST * APART);
+/// One more than there are windows: the last is the space's (`Events::SPACE`).
+const PAGES_AT: Spot = user::spot!(0x2400_0000, (MOST + 1) * APART);
 /// A window's answer to a copy, while it is read: a page, and the guard.
 const COPY_AT: Spot = user::spot!(0x2500_0000, APART);
 /// Where this module maps (`mapping::apart`).
@@ -38,15 +39,15 @@ pub fn copied(memory: u64, into: &mut [u8]) -> bool {
 /// longer than a page is refused (as `make_guards` of the streams).
 pub fn make_guards() -> Result<(), Error> {
     let guard = allocate(1)?;
-    for place in 0..MOST {
+    for place in 0..=MOST {
         map(guard, PAGES_AT.part(place * APART + PAGE, 4096))?;
     }
     map(guard, COPY_AT.part(PAGE, 4096))?;
     Ok(())
 }
 
-/// A window's ring of events.
-struct Events {
+/// The ring of events of a window, or of the space.
+pub struct Events {
     memory: u64,
     note: u64,
     place: usize,
@@ -54,7 +55,16 @@ struct Events {
 }
 
 impl Events {
-    fn send(&mut self, event: Event) {
+    /// The place of the space's, which no window has.
+    pub const SPACE: usize = MOST;
+
+    /// Maps the page of events in `memory` at `place`, which is free: the
+    /// capabilities are the ring's if there is one then.
+    pub fn open(memory: u64, note: u64, place: usize) -> Option<Events> {
+        map(memory, PAGES_AT.part(place * APART, PAGE)).is_ok().then(|| Events { memory, note, place, sender: Sender::default() })
+    }
+
+    pub fn send(&mut self, event: Event) {
         // SAFETY: the page is mapped there, or gone with the program's memory,
         // which the guarded accesses answer; only words of that page are used.
         let page: Mapped<Guarded> = unsafe { Mapped::new(PAGES_AT.here() + self.place * APART) };
@@ -149,12 +159,12 @@ impl Manager {
             return false;
         };
         // One ring a window.
-        if window.own.events.is_some() || map(memory, PAGES_AT.part(place * APART, PAGE)).is_err() {
+        if window.own.events.is_some() {
             return false;
         }
-        window.own.events = Some(Events { memory, note, place, sender: Sender::default() });
+        window.own.events = Events::open(memory, note, place);
         window.own.sized = size;
-        true
+        window.own.events.is_some()
     }
 
     /// The size of the content of window `number` in an area `width` by

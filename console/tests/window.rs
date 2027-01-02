@@ -30,6 +30,7 @@ fn all() -> Vec<Request> {
         Request::Where,
         Request::Copied { len: 12 },
         Request::Order { numbers: [3, 1, 2, 0, 0, 0, 0, 0] },
+        Request::Space { width: 960, height: 427 },
     ]
 }
 
@@ -68,7 +69,9 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             }
             let shell = match request {
                 Request::Add { .. } | Request::Remove { .. } => server != Server::Term,
-                Request::Where => server == Server::Console,
+                Request::Where | Request::Ring | Request::Size | Request::Bare | Request::Space { .. } => {
+                    server == Server::Console
+                }
                 Request::Open { .. } | Request::Ended { .. } => server == Server::Term,
                 _ => false,
             };
@@ -122,7 +125,13 @@ fn events_arrive_in_order_and_a_full_ring_says_what_it_lost() {
     let page = Page::new();
     let (mut console, mut program) = (Sender::default(), Receiver::default());
     assert_eq!(program.next(&page), Ok(None));
-    let events = [Event::key(b"\x1b[A"), Event::Resize { width: 10, height: 20 }, Event::Scroll { up: true }];
+    let events = [
+        Event::key(b"\x1b[A"),
+        Event::Resize { width: 10, height: 20 },
+        Event::Scroll { up: true },
+        Event::Seen { shown: true },
+        Event::Seen { shown: false },
+    ];
     for event in events {
         assert_eq!(console.send(&page, event), Ok(true));
     }

@@ -21,8 +21,8 @@
 //! text of the console's part are its own line, and it can show the screen
 //! program's picture below that line in place of the text: a third thread
 //! copies the picture's changed rectangles. **Ctrl-\** always ends at the
-//! text, and Ctrl-] at the shell's prompt goes to the picture; the console
-//! acts on both alone and asks nobody.
+//! text, and Ctrl-] goes between the text, the windows and the shell's picture
+//! of the space; the console acts on both alone and asks nobody.
 #![no_std]
 #![no_main]
 
@@ -34,12 +34,12 @@ use console::pace::Pace;
 use console::render::{Format, Surface};
 use console::stream::{self, Step, Streams, Turns};
 use console::terminal::{Scroll, Terminal};
-use console::bar;
+use console::bar::{self, Face};
 use console::clipboard::{self, Clipboard};
 use console::keyboard::{Chord, Keyboard, Keys};
 use console::window::{self, Event, Focus, LastLine, Reply as WindowReply, Request as WindowRequest, Server};
 use user::gui::{from_message as from_window, to_message as window_message};
-use console::picture::{self, Alive, Header};
+use console::picture;
 use console::protocol::{Chunk, DESK_BADGE, Op};
 use console::uart::{Cause, Uart};
 use console::{Console, Gate, Handled, Ring, Sent, Settle, Signal, Transmit, gate, is_window};
@@ -82,6 +82,10 @@ const COPY_STACK: Spot = user::spot!(0x2300_0000, STACK_PAGES * 4096);
 /// and a picture of 64 MiB, and the page that guards it.
 const PICTURE_MOST: usize = picture::HEADER + (64 << 20) + 4096;
 const PICTURE: Spot = user::spot!(0x6000_0000, PICTURE_MOST);
+/// The same of the shell's picture of the space (docs/design-ui.md 9e).
+const SPACE: Spot = user::spot!(0x6800_0000, PICTURE_MOST);
+/// How long a command of the shell's has worked when the line says so.
+const BUSY: u64 = 1_000_000_000;
 /// Output not yet in the port.
 const OUTPUT: usize = 4096;
 /// The interrupt thread's stack.
@@ -277,9 +281,12 @@ mod keyboard {
 
 #[path = "console/desktop.rs"]
 mod desktop;
+#[path = "console/source.rs"]
+mod source;
 #[path = "console/windows.rs"]
 mod windows;
-use desktop::{Desktop, Step as Copied};
+use desktop::Desktop;
+use source::Step as Copied;
 
 /// The console's part of the screen, mapped write-combining and only written.
 struct Screen {
@@ -491,6 +498,8 @@ struct State {
     desktop: Option<Desktop>,
     /// The read that waits is a lent program's, not the shell's.
     reader_lent: bool,
+    /// Since when a command of the shell's own works.
+    busy_since: Option<u64>,
     uart: Option<port::Port>,
     screen: Option<Screen>,
     keyboard: Option<keyboard::Ps2>,
@@ -714,7 +723,7 @@ impl State {
         };
         let (numbers, count) = desktop.numbers();
         let layout = desktop.layout(&numbers[..count]);
-        if !desktop.is_shown() {
+        if desktop.face() != Face::Work {
             self.mouse.unseen(report, &layout);
             return;
         }
@@ -850,18 +859,61 @@ impl State {
         self.urgent = true;
     }
 
-    /// Goes to the screen program's picture, if there is one that may still
-    /// answer.
-    fn to_picture(&mut self) {
-        if let Some(desktop) = &mut self.desktop
-            && desktop.show(clock())
-        {
-            let width = self.screen.as_ref().map_or(0, |s| s.width);
-            set_arrow(self.mouse.arrow(width));
-            // The line was drawn before the arrow was there.
-            desktop.line();
-            notify(DESK_FRAMES, SHOWN);
+    /// The Nacre key, where no program has the terminal: the next face
+    /// (`Desktop::turn`).
+    fn turn(&mut self) {
+        let Some(desktop) = &mut self.desktop else {
+            return;
+        };
+        if !desktop.turn(clock()) {
+            return;
         }
+        match desktop.face() {
+            Face::Text => self.text_again(),
+            Face::Work => {
+                let width = self.screen.as_ref().map_or(0, |s| s.width);
+                set_arrow(self.mouse.arrow(width));
+                // The line was drawn before the arrow was there.
+                desktop.line();
+                notify(DESK_FRAMES, SHOWN);
+                self.urgent = true;
+            }
+            Face::Space => self.space_shown(),
+        }
+    }
+
+    /// The space has come in the windows' or the text's place: there is no
+    /// arrow in it, and the copier waits for its picture.
+    fn space_shown(&mut self) {
+        set_arrow(None);
+        self.mouse.let_go();
+        self.marking = None;
+        notify(DESK_FRAMES, SHOWN);
+    }
+
+    /// Whether what is typed at the terminal is a program's: of one that the
+    /// shell named, or whose read waits.
+    fn is_programs(&self) -> bool {
+        self.desktop.as_ref().is_some_and(Desktop::is_lent) || self.console.is_reading() && self.reader_lent
+    }
+
+    /// Has the line say that a command of the shell's own works, once it has
+    /// for a while, and no longer when the shell reads again or a program has
+    /// the terminal: when this is to be asked again, if it is.
+    fn busy(&mut self, now: u64) -> Option<u64> {
+        let works = self.desktop.is_some() && !self.console.is_reading() && !self.is_programs();
+        let desktop = self.desktop.as_mut()?;
+        if !works {
+            self.busy_since = None;
+            desktop.set_busy("");
+            return None;
+        }
+        let due = self.busy_since.get_or_insert(now).saturating_add(BUSY);
+        if now < due {
+            return Some(due);
+        }
+        desktop.set_busy(if self.console.is_watched() { bar::BUSY } else { bar::WORKING });
+        None
     }
 
     /// Copies a piece of the picture: what it came to.
@@ -871,7 +923,6 @@ impl State {
         };
         let step = desktop.piece(PIECE);
         if step == Copied::Gone {
-            desktop.hide();
             self.text_again();
         }
         step
@@ -963,10 +1014,15 @@ impl State {
             // the keys (`Desktop::add_window`).
             let in_pane = self.in_pane();
             self.last_line.typed(byte, keyboard, in_pane);
-            // At the shell's prompt there is nothing to take back: the key
-            // goes to the picture as well as to the shell.
-            if byte == ATTENTION && keyboard && self.console.is_reading() && !self.reader_lent {
-                self.to_picture();
+            // With no program to take the terminal back from, the key
+            // changes the face. The shell hears of it if it is reading, where
+            // it may have asked something; a command of its own that works is
+            // not stopped by looking at another face.
+            if byte == ATTENTION && keyboard && !self.is_programs() {
+                self.turn();
+                if !self.console.is_reading() {
+                    return;
+                }
             }
         }
         // A line that waits to be written again is written at once.
@@ -1004,7 +1060,21 @@ impl State {
             return;
         }
         if let Some(desktop) = &mut self.desktop
-            && desktop.is_work()
+            && desktop.face() == Face::Space
+        {
+            // In the space the keys are the shell's drawing thread's, and no
+            // program's; nothing typed there is a command.
+            self.last_line.acted();
+            match keys.as_bytes() {
+                [] => {}
+                [TEXT_KEY] => self.typed(TEXT_KEY, true),
+                [ATTENTION] => self.turn(),
+                bytes => desktop.space_event(Event::key(bytes)),
+            }
+            return;
+        }
+        if let Some(desktop) = &mut self.desktop
+            && desktop.is_shown()
             && desktop.focus() != Focus::Shell
         {
             // A window has the keys, or nobody: then only the text key does
@@ -1018,8 +1088,8 @@ impl State {
                 match keys.as_bytes() {
                     [] => {}
                     [TEXT_KEY] => self.typed(TEXT_KEY, true),
-                    // The Nacre key, kept for the space: never a program's.
-                    [ATTENTION] => {}
+                    // The Nacre key, never a program's.
+                    [ATTENTION] => self.turn(),
                     bytes => desktop.send(Event::key(bytes)),
                 }
             }
@@ -1027,11 +1097,6 @@ impl State {
         }
         match keys.scroll() {
             Some(way) => self.scroll(way),
-            // The Nacre key, among the windows: kept for the space. While a
-            // program has the terminal it takes it back, as on the text face.
-            None if self.in_pane()
-                && keys.as_bytes() == [ATTENTION]
-                && !self.desktop.as_ref().is_some_and(Desktop::is_lent) => {}
             None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
         }
     }
@@ -1159,8 +1224,30 @@ impl State {
                     caps = [None, None];
                     true
                 }
+                // The shell's, for the space.
+                (None, [Some(memory), Some(note)]) if desktop.attach_space(memory, note) => {
+                    caps = [None, None];
+                    true
+                }
                 _ => false,
             },
+            (Some(WindowRequest::Size), Some(desktop)) => {
+                let _ = reply(from, &window_message(&desktop.size().encode(), [None, None]));
+                return;
+            }
+            (Some(WindowRequest::Space { width, height }), Some(desktop)) => match caps[0] {
+                Some(memory) if desktop.take_space(memory, width, height) => {
+                    caps[0] = None;
+                    true
+                }
+                _ => false,
+            },
+            (Some(WindowRequest::Bare), Some(desktop)) => {
+                if desktop.no_space() {
+                    self.text_again();
+                }
+                true
+            }
             _ => false,
         };
         for slot in caps.into_iter().flatten() {
@@ -1172,8 +1259,14 @@ impl State {
             notify(DESK_FRAMES, SHOWN);
             self.urgent = true;
         }
-        // A window added while the text is shown is not seen: the shell says so.
-        let unseen = matches!(request, Some(WindowRequest::Add { .. })) && !self.is_picture();
+        let face = self.desktop.as_ref().map(Desktop::face);
+        // The last window went, and the space came in its place.
+        if done && face == Some(Face::Space) && matches!(request, Some(WindowRequest::Remove { .. })) {
+            self.space_shown();
+        }
+        // A window added while the windows are not shown is not seen: the
+        // shell says so.
+        let unseen = matches!(request, Some(WindowRequest::Add { .. })) && face != Some(Face::Work);
         let answer = match done {
             true if unseen => WindowReply::Unseen,
             true => WindowReply::Done,
@@ -1235,8 +1328,8 @@ impl State {
                     [s.width, s.height, s.format.stride, s.width * s.height * 4].map(|n| n as u64)
                 }),
                 SCREEN_TIMES => {
-                    let picture = self.desktop.as_ref().map_or(0, |d| d.took);
-                    self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], picture, 0])
+                    let [picture, space] = self.desktop.as_ref().map_or([0; 2], Desktop::took);
+                    self.screen.as_ref().map_or([0; 4], |s| [s.times[0], s.times[1], picture, space])
                 }
                 _ => [c.bytes_in, c.bytes_out, c.dropped, c.resets],
             };
@@ -1464,7 +1557,7 @@ extern "C" fn copier(packed: usize) -> ! {
             stand_aside(nap);
             match STATE.with(lock, |s| s.as_mut().map_or(Copied::Idle, State::copy_piece)) {
                 Copied::More => {}
-                Copied::Idle => break,
+                Copied::Idle | Copied::Done => break,
                 Copied::Gone => {
                     picture(lock, Some(nap));
                     break;
@@ -1501,7 +1594,9 @@ fn start_desktop(screen: &Screen, lock: u64) -> Result<Desktop, Error> {
     let area = screen.height - screen.top;
     let desktop = Desktop::new(screen.format, screen.width, area);
     let bytes = picture::bytes(screen.width, area).filter(|&bytes| bytes < PICTURE_MOST).ok_or(Error::Invalid)?;
-    map(allocate(1)?, PICTURE.part(bytes, 4096))?;
+    let guard = allocate(1)?;
+    map(guard, PICTURE.part(bytes, 4096))?;
+    map(guard, SPACE.part(bytes, 4096))?;
     desktop.line();
     let stack = allocate(STACK_PAGES)?;
     map(stack, COPY_STACK.at(STACK_PAGES * 4096))?;
@@ -1593,6 +1688,7 @@ fn setup(to: Argument) -> Result<Setup, Error> {
             lock,
             desktop,
             reader_lent: false,
+            busy_since: None,
             uart,
             screen,
             keyboard,
@@ -1654,7 +1750,13 @@ fn main(argument: usize) {
     let mut pace = Pace::new();
     // When the rings are next looked at; `None` while none is to be.
     let mut look: Option<u64> = None;
+    // When the line may have to say that a command works.
+    let mut busy: Option<u64> = None;
     loop {
+        if busy.is_some_and(|at| clock() >= at) {
+            stand_aside(nap);
+            busy = STATE.with(lock, |s| s.as_mut().and_then(|s| s.busy(clock())));
+        }
         let due = pace.due().unwrap_or(NEVER);
         if due != NEVER && clock() >= due {
             picture(lock, Some(nap));
@@ -1677,7 +1779,7 @@ fn main(argument: usize) {
             look = awake.then(|| clock() + stream::POLL);
             continue;
         }
-        let received = receive(SERVICE, current, 2, due.min(look.unwrap_or(NEVER)));
+        let received = receive(SERVICE, current, 2, due.min(look.unwrap_or(NEVER)).min(busy.unwrap_or(NEVER)));
         WAKES.fetch_add(1, Relaxed);
         let got = match received {
             Ok(got) => got,
@@ -1737,10 +1839,11 @@ fn main(argument: usize) {
         let turn = STATE.with(lock, |s| {
             s.as_mut().map(|s| {
                 let held = s.message(&got.message, got.badge, cap, current);
-                (held, core::mem::take(&mut s.urgent), s.is_changed(), s.streams.is_awake())
+                (held, core::mem::take(&mut s.urgent), s.is_changed(), s.streams.is_awake(), s.busy(clock()))
             })
         });
-        let (held, urgent, changed, awake) = turn.unwrap_or_default();
+        let (held, urgent, changed, awake, works) = turn.unwrap_or_default();
+        busy = works;
         look = awake.then(|| look.unwrap_or_else(|| clock() + stream::POLL));
         // The USB keyboard's keys are seen at once; output in its own time.
         if urgent {
@@ -1755,7 +1858,7 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE],
+    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE, SPACE],
     windows::SPOTS,
     user::gui::SPOTS,
     user::stream::SPOTS,

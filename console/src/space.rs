@@ -273,6 +273,11 @@ impl Names {
         }
     }
 
+    /// There are `more` besides, which were counted and not kept.
+    pub fn left_out(&mut self, more: usize) {
+        self.more = self.more.plus(more);
+    }
+
     /// There are others that were not looked at.
     pub fn unfinished(&mut self) {
         self.more.exact = false;
@@ -462,6 +467,17 @@ impl Space {
         }
     }
 
+    /// Empties it where it lies, a piece at a time: a whole new one would be
+    /// put together on the stack first.
+    pub fn clear(&mut self) {
+        self.slabs.iter_mut().for_each(|slab| *slab = None);
+        self.runs.iter_mut().for_each(|run| *run = None);
+        self.programs.iter_mut().for_each(|program| *program = None);
+        (self.slab_count, self.run_count, self.program_count) = (0, 0, 0);
+        self.slabs_more = More::NONE;
+        (self.run_refused, self.program_refused) = (false, false);
+    }
+
     /// The run named last, if it was kept.
     fn last_run(&mut self) -> Option<&mut Run> {
         let last = self.run_count.checked_sub(1).filter(|_| !self.run_refused)?;
@@ -575,7 +591,16 @@ impl Space {
     /// it. What is past [`HOLDS`] is counted, and has its thread all the same;
     /// what is in no slab has none, and is counted too.
     pub fn holds(&mut self, path: &str, how: How, slab: u64) {
-        let index = self.index_of(slab);
+        self.hold(Label::path(path.as_bytes()), how, self.index_of(slab));
+    }
+
+    /// The program added last holds a thing of another volume, by the name the
+    /// shell has for it: it is in no slab.
+    pub fn holds_elsewhere(&mut self, name: &str, how: How) {
+        self.hold(Label::name(name.as_bytes()), how, None);
+    }
+
+    fn hold(&mut self, path: Label, how: How, index: Option<usize>) {
         let last = self.program_count.checked_sub(1).filter(|_| !self.program_refused);
         let Some(program) = last.and_then(|last| self.programs[last].as_mut()) else {
             return;
@@ -587,7 +612,7 @@ impl Space {
         }
         match program.holds.get_mut(program.count) {
             Some(hold) => {
-                *hold = Some(Hold { path: Label::path(path.as_bytes()), how });
+                *hold = Some(Hold { path, how });
                 program.count += 1;
             }
             None => program.more += 1,

@@ -69,6 +69,9 @@ mod waiting;
 mod desktop;
 #[path = "shell/undo.rs"]
 mod undo;
+#[path = "shell/space.rs"]
+mod space;
+use console::space::How;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
 
@@ -444,6 +447,8 @@ struct Folders {
     paths: alloc::vec::Vec<(alloc::string::String, bool)>,
     /// Whether they are of a Pearl stick's file service and not of the pool's.
     pearl: bool,
+    /// Where each is in the pool, in the same order; none of a stick's.
+    there: alloc::vec::Vec<alloc::string::String>,
 }
 
 /// The folders of the stick that a program is handed to read: one grant of its
@@ -1121,6 +1126,7 @@ impl Jobs {
                 if let Some(notes) = job.notes {
                     self.sweep(notes);
                 }
+                space::ended(job.number);
                 // The window itself goes by what heard of the end.
                 if let Some(window) = job.window {
                     drop_window(window);
@@ -1135,7 +1141,7 @@ impl Jobs {
                     self.stale_on_pearl.extend(job.folders);
                 } else if let Some(grant) = job.folders {
                     // Its grant is taken away by what asks it who else wrote.
-                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, before, grant));
+                    let gone = before.filter(|_| !self.off.files_off()).is_some_and(|before| self.run_ended(job.number, job.name.text(), before, grant));
                     if !gone {
                         self.stale.push(grant);
                     }
@@ -1210,7 +1216,8 @@ impl Jobs {
     fn watch_keys(&mut self) {
         if let Ok(endpoint) = derive(CONSOLE, SEND | GRANT, LENT) {
             if (Client { endpoint }).watch(self.interrupt, 1).is_err() {
-                println!("shell: Ctrl-C will not stop this; Ctrl-] will");
+                // With a desktop Ctrl-] only changes what the screen shows.
+                println!("shell: Ctrl-C will not stop this; {} will", if self.desktop { "Ctrl-\\" } else { "Ctrl-]" });
             }
             let _ = delete(endpoint);
         }
@@ -1621,6 +1628,17 @@ impl Jobs {
         Ok(Some(Notes { page, grant, writable }))
     }
 
+    /// A path as it was typed, as the space shows it: by where it is in the
+    /// pool, or as it is if it names another volume, or may be on one.
+    fn held(&self, path: &str, how: How) -> space::Held {
+        let at = At::typed(path);
+        let full = nacre_posix::path::Full::of(at.path.as_bytes()).ok().filter(|_| at.volume.is_none() && self.default.is_none());
+        match full.as_ref().and_then(|full| core::str::from_utf8(full.bytes()).ok()) {
+            Some(there) => space::Held { path: there.into(), how, here: true },
+            None => space::Held { path: path.into(), how, here: false },
+        }
+    }
+
     /// Starts `start` and keeps it among the jobs.
     fn take_on(&mut self, start: &Start<'_>) -> Result<u32, RunError> {
         // A round of network time holds a place and memory that this may need: a program a person starts goes first.
@@ -1662,6 +1680,24 @@ impl Jobs {
         let libraries: alloc::vec::Vec<alloc::string::String> =
             start.library_paths.iter().map(|(path, _)| path.as_ref().into()).collect();
         let remembered = core::mem::take(&mut self.from_remembered);
+        if self.desktop {
+            // The same for the space, by where each thing is in the pool.
+            let how = |write| if write { How::Change } else { How::Read };
+            let mut holds = alloc::vec::Vec::new();
+            for folders in start.folders {
+                holds.extend(folders.paths.iter().enumerate().map(|(n, (opened, write))| match folders.there.get(n) {
+                    Some(path) => space::Held { path: path.clone(), how: how(*write), here: true },
+                    None => space::Held { path: opened.clone(), how: how(*write), here: false },
+                }));
+            }
+            let files = start.files.iter().filter(|(path, _)| input.is_none() || *path != INPUT_NAME).map(|(path, _)| *path);
+            holds.extend(files.chain(input.as_deref()).map(|path| self.held(path, How::Read)));
+            holds.extend(output.as_deref().map(|path| self.held(path, How::Change)));
+            // A library that the system ships is named, and not by its path.
+            let others = start.on_stick.iter().flat_map(|stick| &stick.paths).chain(&libraries);
+            holds.extend(others.map(|path| space::Held { path: path.clone(), how: How::Read, here: false }));
+            space::started(self.number, start.name.text(), domain, holds);
+        }
         if !handed.is_empty() || !libraries.is_empty() || input.is_some() || output.is_some() || remembered || window.is_some() {
             self.handed.push((self.number, Handed { input, output, paths: handed, libraries, remembered }));
         }
@@ -1840,7 +1876,8 @@ impl Jobs {
                     println!("shell: what this run changes will not be remembered");
                 }
             }
-            *folders = Some(Folders { capability, number, paths: opened_as, pearl: false });
+            let there = there.into_iter().map(|(path, _)| path).collect();
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: false, there });
         }
         if let Some((_, _, called, volume, path)) = pearl_folders.first() {
             if pearl_folders.iter().any(|(_, _, other, _, _)| other != called) {
@@ -1865,7 +1902,7 @@ impl Jobs {
             let slot = grant.slot();
             let (capability, number) = self.attended(|_| storage::grant(&paths, 0, slot).map_err(storage::stick_failure))?;
             let opened_as = pearl_folders.into_iter().map(|(_, opened, _, _, _)| (opened, false)).collect();
-            *folders = Some(Folders { capability, number, paths: opened_as, pearl: true });
+            *folders = Some(Folders { capability, number, paths: opened_as, pearl: true, there: alloc::vec::Vec::new() });
         }
         if let Some(&(volume, path, _)) = stick_folders.first() {
             // The session of the last look was replaced by the reading of any
@@ -3694,9 +3731,12 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
         }
         // What one start of a machine says of how fast its screen is written.
-        if let Ok(([width, height, stride, bytes], [blank, copy, picture])) = self.console.screen()
+        if let Ok(([width, height, stride, bytes], [blank, copy, picture, space])) = self.console.screen()
             && bytes != 0
         {
+            if let Some((us, blended)) = space::drawn() {
+                writeln!(self, "console: the space drawn in {us} us, {blended} pixels blended; copied whole in {space} us")?;
+            }
             if picture != 0 {
                 writeln!(self, "console: screen program's picture copied whole in {picture} us")?;
             }
@@ -3752,6 +3792,9 @@ fn setup(argument: u64) -> Result<Jobs, Error> {
     let faults = hear_crashes(&boot)?;
     if argument & user::link::shell::WITH_DESK != 0 && desktop::start().is_err() {
         println!("shell: no program gets a window");
+    }
+    if argument & user::link::shell::WITH_DESK != 0 && space::start().is_err() {
+        println!("shell: no space is shown");
     }
     if waiting::start().is_err() {
         println!("shell: a long wait for a stick will not be said");
@@ -3887,6 +3930,7 @@ const _: () = assert!(user::mapping::apart(&[
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     desktop::SPOTS,
+    space::SPOTS,
     user::gui::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,

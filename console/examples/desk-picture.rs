@@ -13,7 +13,8 @@
 //! fed the bytes of `FILE`, scrolled back `PAGES` and marked between two cells.
 //! `FOCUS`, which may end in `@X,Y` for the mouse's arrow there, is
 //! the number of the one with the keys, `shell` for the shell's pane or `0`
-//! for nobody, with `+copied` while copied text is held. A PPM picture of the
+//! for nobody, with `+copied` while copied text is held and then `+mark` for
+//! the test's square. A PPM picture of the
 //! screen QEMU emulates, whose first byte of a pixel is blue. **The shell's
 //! pane is not drawn**: what is below the strip over it is not compared.
 
@@ -170,6 +171,11 @@ fn main() {
         }
         None => (focus, None),
     };
+    // `+mark`, last: with the test's square over the picture.
+    let (focus, marked) = match focus.strip_suffix("+mark") {
+        Some(focus) => (focus, true),
+        None => (focus, rest.iter().any(|word| word == "mark")),
+    };
     let (focus, copied) = match focus.strip_suffix("+copied") {
         Some(focus) => (focus, bar::COPIED),
         None => (focus, ""),
@@ -181,27 +187,26 @@ fn main() {
     };
     let focused = windows.iter().position(|w| focus.parse() == Ok(w.number));
     let mut text = [0; COLUMNS];
-    let len = match focused {
-        Some(at) => {
-            let holder = (windows[at].name.as_bytes(), Some(windows[at].number));
-            bar::compose(Face::Work, Some(holder), copied, &mut text)
-        }
-        None if windows.is_empty() => bar::compose(Face::Space, None, copied, &mut text),
-        None if focus == "shell" => bar::compose(Face::Work, lent, copied, &mut text),
+    let (holder, words) = match focused {
+        Some(at) => (Some((windows[at].name.as_bytes(), Some(windows[at].number))), copied),
+        None if windows.is_empty() => (None, copied),
+        None if focus == "shell" => (lent, copied),
         // Nobody has the keys.
-        None => bar::compose(Face::Work, None, bar::NOBODY, &mut text),
+        None => (None, bar::NOBODY),
     };
+    let keys = bar::keys(Face::Work, !windows.is_empty(), true, focused.is_none() && lent.is_some());
+    let len = bar::compose(Face::Work, holder, words, keys, bar::columns(width), &mut text);
     bar::draw(&format, &mut memory, width, &text[..len]);
     let area = height - line;
     let below = &mut memory.0[line * width..];
     if windows.is_empty() {
         let mut canvas = Canvas::new(below, width, area, Layout::Bgr).expect("a picture");
         still(&mut canvas);
-        if rest.iter().any(|word| word == "mark") {
-            mark(&mut canvas);
-        }
     } else {
         windows_picture(below, width, area, &windows);
+    }
+    if marked {
+        mark(&mut Canvas::new(below, width, area, Layout::Bgr).expect("a picture"));
     }
     // The console draws, over the picture, the strip above the shell's pane
     // and the frame of the window with the keys.

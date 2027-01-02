@@ -5,7 +5,7 @@
 mod common;
 
 use common::invariants::picture;
-use console::bar::{COLUMNS, Face, compose, height};
+use console::bar::{COLUMNS, COPIED, Face, NO_ANSWER, compose, height, keys};
 use console::clipboard::{ANSWER, Clipboard, KEPT, MOST};
 use console::draw::{Canvas, Rect, mark, still};
 use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes};
@@ -14,8 +14,42 @@ use proptest::prelude::*;
 
 fn line(face: Face, program: Option<&[u8]>, words: &str) -> String {
     let mut out = [0; COLUMNS];
-    let len = compose(face, program.map(|p| (p, None)), words, &mut out);
+    let len = compose(face, program.map(|p| (p, None)), words, "", COLUMNS, &mut out);
     String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+/// The same with `keys`, on a screen of `columns`.
+fn with_keys(face: Face, program: Option<(&[u8], Option<u32>)>, words: &str, keys: &str, columns: usize) -> String {
+    let mut out = [0; COLUMNS];
+    let len = compose(face, program, words, keys, columns, &mut out);
+    String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+#[test]
+fn the_keys_stand_at_the_right_end_and_what_is_said_gives_way() {
+    let said = with_keys(Face::Text, None, "", keys(Face::Text, false, true, false), 60);
+    assert_eq!(said, format!("{:<46} {}", " text   keys: Nacre", "Ctrl-] space"));
+    // Words that do not fit are cut, and not the keys.
+    let said = with_keys(Face::Text, None, NO_ANSWER, "Ctrl-] space", 60);
+    assert_eq!(said, format!("{:<46} {}", " text   keys: Nacre   the screen program doe", "Ctrl-] space"));
+    // A name of control bytes alone, with the longest keys, on the narrowest screen.
+    let keys = keys(Face::Work, true, true, true);
+    let said = with_keys(Face::Work, Some((&[1; 23], Some(u32::MAX))), COPIED, keys, 120);
+    assert!(said.contains("...\" 4294967295   ") && said.ends_with(keys) && said.len() == 119, "{said}");
+    // Without room for them they are left out.
+    assert_eq!(with_keys(Face::Text, None, "", "Ctrl-] space", 15), " text   keys: N");
+}
+
+#[test]
+fn the_keys_say_what_ctrl_bracket_does() {
+    for windows in [false, true] {
+        for space in [false, true] {
+            assert!(keys(Face::Text, windows, space, true).contains("takes the keys back"));
+            assert_eq!(keys(Face::Text, windows, space, false).is_empty(), !windows && !space);
+            assert_eq!(keys(Face::Space, windows, space, false).contains("windows"), windows);
+            assert!(keys(Face::Work, windows, space, false).ends_with("Ctrl-\\ text"));
+        }
+    }
 }
 
 #[test]
@@ -25,7 +59,7 @@ fn the_line_says_the_face_and_who_gets_the_keys() {
     assert_eq!(line(Face::Text, Some(b"edit"), ""), " text   keys: program \"edit\"");
     assert_eq!(line(Face::Text, None, "no"), " text   keys: Nacre   no");
     let mut out = [0; COLUMNS];
-    let len = compose(Face::Work, Some((b"panes 7", Some(12))), "", &mut out);
+    let len = compose(Face::Work, Some((b"panes 7", Some(12))), "", "", COLUMNS, &mut out);
     assert_eq!(&out[..len], b" work   keys: program \"panes 7\" 12");
 }
 
@@ -47,6 +81,21 @@ proptest! {
         prop_assert!(said.ends_with('"'));
         prop_assert_eq!(said.matches('"').count(), 2);
         prop_assert!(said.bytes().all(|b| (b' '..=b'~').contains(&b)));
+    }
+
+    /// Whatever the name, the number, the words and the width: the line is as long as the screen at the most, the name
+    /// is between two quotes, and the keys are there.
+    #[test]
+    fn the_line_is_whole_on_any_screen(
+        name in proptest::collection::vec(any::<u8>(), 0..30),
+        number in proptest::option::of(any::<u32>()),
+        words in "[a-z ]{0,60}",
+        columns in 105usize..300,
+    ) {
+        let keys = keys(Face::Work, true, true, true);
+        let said = with_keys(Face::Work, Some((&name, number)), &words, keys, columns);
+        prop_assert!(said.len() < columns.min(COLUMNS) && said.ends_with(keys));
+        prop_assert_eq!(said.matches('"').count(), 2);
     }
 
     #[test]

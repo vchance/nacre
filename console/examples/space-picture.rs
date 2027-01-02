@@ -174,7 +174,8 @@ fn main() {
 
     let mut memory = Memory(vec![0; width * height]);
     let mut text = [0; COLUMNS];
-    let len = bar::compose(Face::Space, None, "", &mut text);
+    let keys = bar::keys(Face::Space, false, true, false);
+    let len = bar::compose(Face::Space, None, "", keys, bar::columns(width), &mut text);
     bar::draw(&Format { stride: width, scale, layout: Layout::Bgr }, &mut memory, width, &text[..len]);
     for y in 0..high * by {
         for x in 0..wide * by {
