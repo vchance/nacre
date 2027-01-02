@@ -8010,6 +8010,12 @@ def desk_space_session(screen):
     old = ["then|garden.txt", "then|gone", "then|ideas.txt"]
     key("ret")
     save_png(screen.space([*there, "was|notes|2", *old], "ru"), stem + "-stage6-lifted.png")
+    # So does leaving, however soon the person is back.
+    key("ctrl-bracket_right")
+    key("ctrl-bracket_right")
+    screen.space(there, "ru")
+    key("ret")
+    screen.space([*there, "was|notes|2", *old], "ru")
     key("left")
     screen.space(there, "rul")
     key("ret")

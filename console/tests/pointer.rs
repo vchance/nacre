@@ -6,6 +6,7 @@ use console::draw::Rect;
 use console::pointer::{ARROW_PIXELS, Action, Arrow, Hit, LEFT, Layout, Mouse, Patch};
 use console::protocol::Pointer;
 use console::render::Surface;
+use console::space::read_enlarged;
 use console::window::{self, Focus};
 
 /// The console's part of a screen of 1280 by 800.
@@ -15,6 +16,38 @@ const HEIGHT: usize = 716;
 fn layout(windows: &[u32]) -> Layout<'_> {
     let line = bar::height(WIDTH);
     Layout { width: WIDTH, area: HEIGHT - line, line, windows, space: false }
+}
+
+/// What the arrow covered of an enlarged picture is put back as it was: in the
+/// middle, over the right and the lower edge, and where the division left a
+/// rest at either, at each size of the arrow.
+#[test]
+fn what_the_arrow_covered_of_an_enlarged_picture_comes_back() {
+    let (width, height) = (601, 403);
+    for by in 1..=3 {
+        let size = (width / by, height / by);
+        let own = |x: usize, y: usize| (y * size.0 + x + 1) as u32;
+        let shown = |x: usize, y: usize| if x / by < size.0 && y / by < size.1 { own(x / by, y / by) } else { 0 };
+        for scale in 1..=4 {
+            for (x, y) in [(0, 0), (100, 100), (101, 101), (102, 103), (width - 5, 50), (50, height - 3), (width - 1, height - 1)] {
+                let rect = Arrow { x, y, scale }.bounds().clip(width, height);
+                for y in rect.y..rect.y + rect.height {
+                    let mut pixels = vec![7; rect.width];
+                    assert!(read_enlarged(by, size, (rect.x, y), &mut pixels, |x, y, into| {
+                        assert!(y < size.1 && x + into.len() <= size.0, "a read past the picture");
+                        for (n, pixel) in into.iter_mut().enumerate() {
+                            *pixel = own(x + n, y);
+                        }
+                        true
+                    }));
+                    let wanted: Vec<u32> = (rect.x..rect.x + rect.width).map(|x| shown(x, y)).collect();
+                    assert_eq!(pixels, wanted, "by {by}, arrow {scale}, line {y}");
+                }
+            }
+        }
+    }
+    // A picture that is gone is said to be.
+    assert!(!read_enlarged(2, (300, 200), (10, 10), &mut [0; 20], |_, _, _| false));
 }
 
 #[test]

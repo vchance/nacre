@@ -1198,8 +1198,8 @@ says "no longer kept", and where there was no such folder "was not there". The n
 was renamed since is not followed.
 
 **The mouse in the space** (`full-desk-usb`). The arrow is there as over the windows. A press with the left button goes to what is under it: a pane
-by its tab or by what is seen of its sheet, the folder by its words, a program by its block. A press on the pane the person is at already is as
-Enter. The console tells the shell of that press alone, and not where the arrow goes. All of it can be done by keys.
+by its tab or by its sheet where no newer one lies on it, the folder by its words, a program by its block. The sheet of a lifted pane counts as far
+as its edge goes round, though there is no glass: a press there puts it back. A press on the pane the person is at already is as Enter. The console tells the shell of that press alone, and not where the arrow goes. All of it can be done by keys.
 
 **What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
 2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. A command that gave up on the file service does

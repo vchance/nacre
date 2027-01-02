@@ -171,7 +171,9 @@ impl Desktop {
         if next != before && !self.go(next, now) && next == Face::Work {
             // The screen program ended, hung or was held up while its picture
             // was not shown, which is seen only now: the key goes on to where
-            // it leads without it. The picture stays, for the next key.
+            // it leads without it. The picture stays, for the next key: that
+            // of a program that ended too, as nothing here tells the two
+            // apart, and until another is handed in.
             self.silent = true;
             let next = self.next();
             if next == before || !self.go(next, now) {
@@ -285,6 +287,12 @@ impl Desktop {
         // gone again already, the copier finds that, and lets it go.
         self.space.begin(clock());
         true
+    }
+
+    /// Whether the space is the face and its picture is still to come: what is
+    /// on the screen is the face before.
+    pub fn awaits_space(&self) -> bool {
+        self.face == Face::Space && !self.space.is_there()
     }
 
     /// The shell has no memory for a picture of the space: whether the face

@@ -222,6 +222,21 @@ proptest! {
     }
 }
 
+/// The space may be drawn before the folders are known, when a program that
+/// runs is: the person begins at the first folder all the same, unless they
+/// went to the program themselves.
+#[test]
+fn the_person_begins_at_a_folder_whatever_is_known_first() {
+    let places = |space: &Space| Places::of(space, 1280, 684, 1);
+    let (early, whole) = (made(0, &[], 1), made(1, &[], 1));
+    let at = early.settle(None, &places(&early));
+    assert_eq!(at, None);
+    assert_eq!(whole.settle(at, &places(&whole)), Some(At::Slab(0)));
+    let gone = early.moved(at, Arrow::Down, &places(&early));
+    assert_eq!(gone, Some(At::Program(100)));
+    assert_eq!(whole.settle(gone, &places(&whole)), gone);
+}
+
 #[test]
 fn a_run_lies_on_every_folder_it_changed() {
     let all: Vec<u64> = (0..SLABS as u64).collect();
