@@ -140,4 +140,4 @@ fn main(argument: usize) {
     unsafe { exit(&start, code) };
 }
 
-const _: () = assert!(user::mapping::apart(&[user::start::SPOTS, gui::SPOTS]));
+const _: () = assert!(user::mapping::apart(&[user::start::SPOTS, user::gui::SPOTS]));

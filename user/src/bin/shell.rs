@@ -3784,6 +3784,7 @@ const _: () = assert!(user::mapping::apart(&[
     &[LIBRARY_1, LIBRARY_2, LIBRARY_3, LIBRARY_4],
     waiting::SPOTS,
     desktop::SPOTS,
+    user::gui::SPOTS,
     user::boot::SPOTS,
     user::files::SPOTS,
     user::net::SPOTS,

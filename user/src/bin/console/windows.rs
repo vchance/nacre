@@ -13,7 +13,9 @@ use user::{Error, allocate, delete, map, signal};
 
 /// From one window's page to the next: the page, and the guard behind it.
 const APART: usize = PAGE + 4096;
-pub const PAGES_AT: Spot = user::spot!(0x2400_0000, MOST * APART);
+const PAGES_AT: Spot = user::spot!(0x2400_0000, MOST * APART);
+/// Where this module maps (`mapping::apart`).
+pub const SPOTS: &[Spot] = &[PAGES_AT];
 
 /// Maps a page of its own behind each window's place, and keeps it: what is
 /// longer than a page is refused (as `make_guards` of the streams).

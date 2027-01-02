@@ -1392,7 +1392,9 @@ fn main(argument: usize) {
 }
 
 const _: () = assert!(user::mapping::apart(&[
-    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE, windows::PAGES_AT],
+    &[STACK, FRAMEBUFFER, TEXT_AT, COPY_STACK, PICTURE],
+    windows::SPOTS,
+    user::gui::SPOTS,
     user::stream::SPOTS,
     #[cfg(target_arch = "aarch64")]
     port::SPOTS,

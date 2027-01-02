@@ -406,4 +406,4 @@ fn main(argument: usize) {
     }
 }
 
-const _: () = assert!(user::mapping::apart(&[&[PICTURE, THEIRS]]));
+const _: () = assert!(user::mapping::apart(&[&[PICTURE, THEIRS], user::gui::SPOTS]));
