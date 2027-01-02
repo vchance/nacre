@@ -14,7 +14,9 @@
 //!     cargo test -p nacre-core --lib tests::holds --features domains-64
 //!
 //! A number is an upper bound and a close one: a count under seven eighths of
-//! it fails too, as a bound nobody reaches says nothing.
+//! it fails too, as a bound nobody reaches says nothing. It is close at every
+//! size the tests run with: 16 domains and 64 threads, 64 and 64, and under
+//! Miri 8 and 16, where a constant that was rounded up weighs most.
 
 use super::harness::{OK, Outcome, Rig};
 use crate::cap::{self, ObjectId, rights};
@@ -31,6 +33,8 @@ const B: u64 = BUDGET_SLOT as u64;
 const ENTRY: u64 = USER_BASE as u64 + 0x40;
 const STACK: u64 = USER_BASE as u64 + 0x10_0000;
 const MS: u64 = 1_000_000;
+/// How many domains a step of a `DESTROY` looks at, or all there can be.
+const L: usize = if D < SWEEP_STEP.0 { D } else { SWEEP_STEP.0 };
 
 /// The most that one exclusive hold of the world lock did in `run`, each
 /// count for itself.
@@ -183,7 +187,7 @@ fn a_call_that_finds_nothing_to_do() {
     let did = longest(|| {
         rig.call(p, call::CONTEXT_INFO, [40, 0, 0, 0]);
     });
-    row("the smallest hold: locks", did.locks, D + 6);
+    row("the smallest hold: locks", did.locks, D + 4);
     row("the smallest hold: threads", did.threads, 4 * T + 6);
     row("the smallest hold: domains", did.domains, 0);
 }
@@ -312,7 +316,7 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
     domains(&mut rig, p, B, 0);
     let did = longest(|| assert_eq!(rig.call(t, call::EXIT, [0; 4]), Outcome::Ended));
     // Its own table is read a few times besides.
-    row("a payer's end: places", did.places, D * S + 9 * S);
+    row("a payer's end: places", did.places, D * S + 6 * S + 8);
 }
 
 /// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
@@ -325,8 +329,8 @@ fn a_step_of_a_destroy() {
     others_deep_down(&mut rig, p, 1);
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY: domains", did.domains, 2 * D + 16);
-    row("a step of a DESTROY: objects", did.objects, 17 * 16 + 32);
+    row("a step of a DESTROY: domains", did.domains, 2 * D + L);
+    row("a step of a DESTROY: objects", did.objects, 17 * (L + 1));
 }
 
 /// The same where nothing runs on the budget: the pass over the domains, then
@@ -338,8 +342,8 @@ fn a_step_of_a_destroy_that_ends_nothing() {
     made(&mut rig, p, sub, kind::REPLY, 0);
     others_deep_down(&mut rig, p, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("a step of a DESTROY that ends nothing: domains", did.domains, 16);
-    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 32);
+    row("a step of a DESTROY that ends nothing: domains", did.domains, L);
+    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * (L + 1) + 9);
 }
 
 /// A program destroys a budget, runs on one as far below it as can be, and
@@ -389,7 +393,7 @@ fn the_end_of_a_domain_during_a_destroy() {
     assert_eq!(rig.call(p, call::DESTROY, [sub, 0, 0, 0]), Outcome::Blocked);
     let did = longest(|| assert_eq!(rig.call(t, call::EXIT, [0; 4]), Outcome::Ended));
     assert_eq!(doomed, D - 2);
-    row("a domain's end with devices: places", did.places, (doomed - 1) * S + 9 * S);
+    row("a domain's end with devices: places", did.places, (doomed - 1) * S + 7 * S + 8);
 }
 
 /// A program whose fault is queued at a handler that does not receive: each
@@ -432,7 +436,7 @@ fn the_end_of_a_domain_of_many_threads() {
         assert_eq!(rig.call(t, call::WAIT, [9, 0, 0, NEVER]), Outcome::Blocked);
     }
     let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_END, [child, 0, 0, 0]), Outcome::Reply(OK)));
-    row("a domain's end: threads", did.threads, 3 * T * T + 40 * T);
+    row("a domain's end: threads", did.threads, 3 * T * T + 33 * T);
 }
 
 /// The same with each of them in a run queue, which it is looked for in.
@@ -445,8 +449,8 @@ fn the_end_of_a_domain_of_many_runnable_threads() {
         rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
     }
     let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_END, [child, 0, 0, 0]), Outcome::Reply(OK)));
-    row("a domain's end, runnable: threads", did.threads, 3 * T * T + 40 * T);
-    row("a domain's end, runnable: links", did.links, T * T / 2 + 2 * T);
+    row("a domain's end, runnable: threads", did.threads, 3 * T * T + 27 * T);
+    row("a domain's end, runnable: links", did.links, T * (T - 1) / 2);
 }
 
 /// Every thread's own handler goes at once, and each fault is delivered again
@@ -485,7 +489,7 @@ fn destroying_what_every_thread_waits_on() {
     }
     let (woken, did) = woken_by_destroy(&mut rig, p, sub, &waiters);
     row("destroying a notification: threads woken", woken, T - 1);
-    row("destroying a notification: links", did.links, T * T / 2);
+    row("destroying a notification: links", did.links, (T - 1) * (T - 2) / 2 + 8);
 }
 
 /// The same for an endpoint, whose senders are told by other code.
@@ -503,7 +507,7 @@ fn destroying_what_every_thread_sends_to() {
     }
     let (woken, did) = woken_by_destroy(&mut rig, p, sub, &senders);
     row("destroying an endpoint: threads woken", woken, T - 1);
-    row("destroying an endpoint: links", did.links, T * T / 2);
+    row("destroying an endpoint: links", did.links, (T - 1) * (T - 2) / 2 + 8);
 }
 
 /// A message that moves four notifications away looks at who waits on them:
@@ -535,7 +539,7 @@ fn moving_away_what_threads_wait_on() {
         if waiting {
             row("moving four, all waiting: threads", did.threads, 27 * T);
         } else {
-            row("moving four, nobody waiting: threads", did.threads, 4 * T + 32);
+            row("moving four, nobody waiting: threads", did.threads, 4 * T + 8);
         }
     }
 }
@@ -550,7 +554,7 @@ fn a_new_ceiling() {
     all_on_contexts(&mut rig, p, child);
     let did = longest(|| assert_eq!(rig.call(p, call::DOMAIN_CEILING, [child, 3, 0, 0]), Outcome::Reply(OK)));
     row("a new ceiling: threads", did.threads, 10 * T + 8);
-    row("a new ceiling: links", did.links, 3 * T * T);
+    row("a new ceiling: links", did.links, 3 * (T - 1) * (T - 1));
 }
 
 /// A server on a donating endpoint that receives again looks at every thread
@@ -576,7 +580,7 @@ fn a_server_receives_again() {
     assert_eq!(rig.call8(server, call::REPLY, [reply, 9, NONE, 0, 5, 0, 0, 0]), Outcome::Reply(OK));
     let (did, holds) = watch(|| assert_eq!(rig.call8(server, call::RECEIVE, receive), Outcome::Blocked));
     assert!(holds.is_empty(), "no world lock");
-    row("a server receives again: threads", did.threads, T + 24);
+    row("a server receives again: threads", did.threads, T + 14);
 }
 
 /// A signal that satisfies many waiters behind many it does not: each is
@@ -605,7 +609,7 @@ fn a_signal_for_many_waiters() {
         assert!(rig.woken(t).is_some());
     }
     // Two looks at each waiter passed over, for its mask and its link.
-    row("a signal: threads", did.threads, 2 * idle * (woken.len() + 1) + 12 * woken.len());
+    row("a signal: threads", did.threads, 2 * (idle + 5) * woken.len());
 }
 
 /// Every thread is due back from its period at once: one core puts each in its
@@ -626,7 +630,7 @@ fn every_thread_due_back() {
     let (did, _) = watch(|| assert!(rig.scheduler.replenish(0, now)));
     assert!(!rig.scheduler.has_throttled(), "all of them");
     row("threads due back: threads", did.threads, 4 * T);
-    row("threads due back: links", did.links, T * T);
+    row("threads due back: links", did.links, (T - 1) * (T - 2));
 }
 
 /// Putting a thread in a core's run queue, or its deadline in a core's timer
