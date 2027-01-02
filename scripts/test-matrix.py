@@ -14246,8 +14246,8 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 USB_HOOKS_MARK = b"as the test asks"
 DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
 # A line each of the network's and the stick's programs (`vnet`, `igb`, `net`, `usbnet`, `usbdisk`, `usbread`): no desktop holds any.
-NET_STICK_MARKS = (b"vnet: refused a call before the hand-over", b"igb: refused a call before the hand-over", b"net: ATTACH failed: ",
-                   b"usbnet: the adapter did not start", b"usbdisk: a client's call used up its time", b"usbread: ready")
+NET_STICK_MARKS = (b"vnet: device status at the hand-over", b"igb: link up after ", b"net: ATTACH failed: ",
+                   b"usbnet: the adapter did not start", b"usbdisk: the stick did not start: ", b"usbread: ready")
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
