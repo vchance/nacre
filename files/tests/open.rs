@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use nacre_files::open::{Holds, Opened, Refusal, holds, may_format, open_pool, partition_info};
+use nacre_files::open::{Holds, Opened, Refusal, holds, may_format, open_pool, open_volume, partition_info, volume_of};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo, MemDevice};
 use nacre_fs::format::{Geometry, Label, RootRecord};
 use nacre_fs::{Durability, Error, FormatOptions, Fs, OpenOptions};
@@ -321,4 +321,59 @@ fn the_cache_and_flush_of_the_device_decide_what_may_be_written() {
     assert!(partition_info(BLOCKS, true, true, false).flush);
     assert!(!partition_info(BLOCKS, true, false, false).flush);
     assert!(partition_info(BLOCKS, false, true, true).read_only);
+}
+
+/// A volume of two partitions, each written to.
+fn of_two() -> (Vec<Vec<u8>>, [u8; 16]) {
+    let mut fs = Fs::format(MemDevice::new(400), options().unwrap()).unwrap();
+    fs.set_smallest_part(256);
+    fs.join(MemDevice::new(300), [7; 16]).unwrap();
+    let joined: Vec<Vec<u8>> = fs.devices().map(|device| device.image().to_vec()).collect();
+    assert_eq!(joined.len(), 2);
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let file = fs.create_file(&mut txn, &root, "f").unwrap();
+    fs.write(&mut txn, &file, 0, &[5; 300_000]).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    let pool = fs.info().pool;
+    (joined.into_iter().chain(fs.into_devices().into_iter().map(MemDevice::into_image)).collect(), pool)
+}
+
+/// Its partitions say which volume they are of; it opens with both, in any
+/// order, and is never formatted; and what is said where one is missing.
+#[test]
+fn a_volume_of_two_partitions() {
+    let (images, pool) = of_two();
+    let device = |n: usize| MemDevice::from_image(images[n].clone());
+    for n in 0..4 {
+        assert_eq!(volume_of(&mut device(n)), Some(pool));
+        assert_eq!(holds(&mut device(n)), Holds::Volume);
+    }
+    assert_eq!(volume_of(&mut MemDevice::new(300)), None);
+    // By its second label, if the first is gone.
+    let mut first_gone = images[2].clone();
+    first_gone[..BLOCK].fill(0);
+    assert_eq!(volume_of(&mut MemDevice::from_image(first_gone)), Some(pool));
+
+    for order in [[2, 3], [3, 2]] {
+        let (mut fs, how) = open_volume(order.map(device).into(), options()).unwrap();
+        assert_eq!((how, fs.parts().len()), (Opened::Existing, 2));
+        let root = fs.root();
+        let file = fs.lookup(None, &root, "f").unwrap();
+        assert_eq!(fs.read(None, &file, 0, 400_000).unwrap(), [5; 300_000]);
+    }
+    for (n, other) in [(2, [7; 16]), (3, nacre_fs::format::first_part(&pool))] {
+        let why = open_volume(vec![device(n)], options()).err();
+        assert_eq!(why, Some(Refusal::Pool(Error::MissingPart(other))));
+        assert!(format!("{}", why.unwrap()).contains("missing"));
+    }
+    let twice = open_volume(vec![device(2), device(3), device(3)], options()).err();
+    assert_eq!(twice, Some(Refusal::Pool(Error::CopiedPart)));
+    // Right after the joining it can be read as it was before.
+    let (fs, how) = open_volume(vec![device(0)], options()).unwrap();
+    assert!(how == Opened::BeforeJoining && fs.info().read_only);
+    // Two that are blank are never formatted, and nor is one beside a volume.
+    for devices in [vec![MemDevice::new(300), MemDevice::new(300)], vec![device(2), device(3), MemDevice::new(300)]] {
+        assert_eq!(open_volume(devices, options()).err(), Some(Refusal::Pool(Error::NotFormatted)));
+    }
 }

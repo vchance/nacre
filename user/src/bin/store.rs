@@ -18,9 +18,9 @@ extern crate alloc;
 
 use user::mapping::Spot;
 use nacre_blk::{answer, info_flag, op, Unflushed};
-use nacre_files::open::{holds, Holds};
+use nacre_files::open::{holds, volume_of, Holds};
 use nacre_fs::device::{BlockDevice, DeviceError, DeviceInfo, BLOCK};
-use nacre_store::{choose, may_look, partitions_from, Range, INFO_NACRE, NACRE_POOL};
+use nacre_store::{choose, may_look, partitions_from, same_volume, Range, INFO_NACRE, INFO_OTHERS_SHIFT, NACRE_POOL, PARTS_MOST};
 use user::{
     allocate, call, clock, create_reply, delete, guarded, map, println, receive, reply, Message,
     BUDGET, NEVER, NO_SLOT,
@@ -49,6 +49,10 @@ const _: () = assert!(WINDOW < WINDOW_STRIDE);
 /// How long one call to the driver may take: longer than any wait the driver makes.
 const PATIENCE_NS: u64 = nacre_blk::DRIVER_CALL_WAIT_NS;
 const PAGE: usize = 4096;
+/// The EFI partition, and those of one volume.
+const RANGES_MOST: usize = 1 + PARTS_MOST;
+const _: () = assert!(PARTS_MOST == nacre_fs::format::PARTS_MOST && PARTS_MOST == nacre_blk::PARTS_MOST as usize);
+const _: () = assert!(RANGES_MOST * WINDOW_STRIDE <= 512 << 20);
 /// What of the driver's `INFO` flags a partition's client is told.
 const FLAGS_PASSED: u64 = info_flag::VOLATILE
     | info_flag::FLUSH
@@ -118,6 +122,24 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
             println!("store: partition {n} {}: {verdict}", said(what));
         }
     }
+    // The other partitions of the volume that was taken, by their labels. They
+    // have the time that is left of their own share.
+    let (mut parts, left_out) = match chosen.pool {
+        Some(pool) => same_volume(&found, pool, &mut |range| {
+            let mut part = Part { range, logical: logical_usize, several, first, own: clock(), dead, late: false };
+            let volume = volume_of(&mut part);
+            dead = part.dead;
+            volume
+        }),
+        None => (alloc::vec::Vec::new(), 0),
+    };
+    for range in parts.iter().skip(1) {
+        let n = found.iter().position(|part| part.range.start == range.start).map_or(0, |at| at + 1);
+        println!("store: partition {n} is of the same volume, and is handed out with it");
+    }
+    if left_out != 0 {
+        println!("store: WRONG, {left_out} partitions more say that they are of that volume: not handed out");
+    }
     if chosen.esp.is_none() {
         return Err("the disk has no writable EFI system partition");
     }
@@ -131,7 +153,7 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
     // A range of a disk that takes no writes does not either: the driver
     // would refuse to derive a writable one.
     if flags & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) != 0 {
-        for range in [chosen.esp.as_mut(), chosen.pool.as_mut()].into_iter().flatten() {
+        for range in chosen.esp.iter_mut().chain(&mut parts) {
             range.write = false;
         }
     }
@@ -145,8 +167,14 @@ fn run(foreign_esp: bool) -> Result<(), &'static str> {
         }
     }
     println!("store: its range capability is refused INFO and OPEN, so every call but RANGE");
-    // Badge 1 is the EFI partition and badge 2 the pool.
-    serve(&[chosen.esp, chosen.pool], chosen.alone, logical_usize, flags)
+    // Badge 1 is the EFI partition and badge 2 the pool; what other partitions
+    // its volume has are badges 3 and up.
+    let mut ranges = [None; RANGES_MOST];
+    ranges[0] = chosen.esp;
+    for (place, range) in ranges[1..].iter_mut().zip(parts) {
+        *place = Some(range);
+    }
+    serve(&ranges, chosen.alone, logical_usize, flags)
 }
 
 /// Reads whole logical blocks of the disk through this program's buffer,
@@ -244,10 +272,11 @@ struct Session {
 }
 
 /// `alone`: the pool is the disk's only partition of its type.
-fn serve(ranges: &[Option<Range>; 2], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
+fn serve(ranges: &[Option<Range>; RANGES_MOST], alone: bool, logical: usize, device: u64) -> Result<(), &'static str> {
     guarded::arm().map_err(|_| "no recovery")?;
     let answer_slot = create_reply(BUDGET).map_err(|_| "could not make a reply")?;
-    let mut sessions: [Option<Session>; 2] = [None, None];
+    let mut sessions: [Option<Session>; RANGES_MOST] = [const { None }; RANGES_MOST];
+    let others = ranges[1..].iter().flatten().count().saturating_sub(1) as u64;
     // The driver knows of one client here, this program: which of its own has
     // writes that no flush has covered is kept here (`nacre_blk::Unflushed`).
     let mut unflushed = Unflushed::new();
@@ -266,7 +295,11 @@ fn serve(ranges: &[Option<Range>; 2], alone: bool, logical: usize, device: u64) 
             match incoming.message.label {
                 op::INFO => {
                     drop_slot(brought);
-                    let pool = if index == 1 && alone { INFO_NACRE } else { 0 };
+                    let pool = match index {
+                        0 => 0,
+                        _ if alone => INFO_NACRE,
+                        _ => others << INFO_OTHERS_SHIFT,
+                    };
                     let read_only = if named.write { 0 } else { info_flag::READ_ONLY };
                     let flags = device | read_only | pool;
                     (answer::OK, [named.blocks, logical as u64, named.start, flags], None)

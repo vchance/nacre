@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The two longest pull request checks, each in parts that run at once (ci.yml).
 
-    scripts/ci-parts.py host core|fs|files|usb|rest   the host tests of some crates
+    scripts/ci-parts.py host core|fs|fs-cuts|files|usb|rest   the host tests of some crates
     scripts/ci-parts.py unsafe I/N              every N-th clippy run, from the I-th
     scripts/ci-parts.py --self-test             the parts together are everything, once
 
@@ -15,27 +15,33 @@ import re
 import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
 # What takes minutes has a part of its own: the scheduler's tests, the file
-# system's power cuts, the file service's tests, and the USB controller's hubs.
+# system's, its power cuts, the file service's tests, and the USB controller's hubs.
 # On a pull request the file system's long tests run in a short form
 # (NACRE_SHORT, ci.yml), and those of DAILY not at all. ci-changed.py says which
 # parts a pull request has.
 HOST = {
     "core": ["nacre-core"],
     "fs": ["nacre-fs"],
+    "fs-cuts": ["nacre-fs"],
     "files": ["nacre-files"],
     "usb": ["nacre-xhci", "nacre-usb", "nacre-usbstor", "nacre-usbnic"],
 }
+# The files of fs/tests/ that are the part `fs-cuts`: minutes each, and a test
+# program runs only after the one before it. Every other file is in `fs` by itself.
+FS_CUTS = ["crash", "promises"]
 # Run after the crates of the part.
 HOST_MORE = {
     # What a hold looks at, with tables of another size (docs/realtime.md 7): the same formulas must fit.
     "core": ["cargo test -p nacre-core --lib --features domains-64 tests::holds"],
-    # The file system and its service must also build without std.
-    "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
+    # Cargo runs the examples in the documentation only by themselves. The file system and its service must also build without std.
+    "fs": ["cargo test -p nacre-fs --doc", "cargo build -p nacre-fs --lib --no-default-features"],
+    "fs-cuts": [],
     "files": ["cargo build -p nacre-files --lib"],
     # docs/design-usb.md stage U5: a fake stick and a hostile one, write build.
     "usb": ["cargo test -p nacre-usbstor --features write", "cargo test -p nacre-usbstor --features write,strict-attention in_the_strict_build"],
@@ -68,6 +74,7 @@ DAILY = {
             "a_hub_whose_requests_fail_or_go_unanswered", "hubs_leave_places_for_the_controllers_ports",
             "pulled_at_every_moment_of_enumeration"],
 }
+DAILY["fs-cuts"] = DAILY["fs"]
 
 UNSAFE = "-- -A clippy::all -D clippy::undocumented_unsafe_blocks"
 HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nacre-fs nacre-files nacre-virtio
@@ -95,10 +102,18 @@ def host_crates():
     return words[1::2]
 
 
+def fs_targets(name):
+    """What of nacre-fs the part `name` tests, as cargo's options; nothing for a part of other crates."""
+    if name == "fs-cuts":
+        return "".join(f" --test {test}" for test in FS_CUTS)
+    others = sorted(f.stem for f in (ROOT / "fs/tests").glob("*.rs") if f.stem not in FS_CUTS)
+    return " --lib" + "".join(f" --test {test}" for test in others) if name == "fs" else ""
+
+
 def host(name, short=False):
     crates = HOST[name] if name in HOST else [c for c in host_crates() if not any(c in p for p in HOST.values())]
     skip = " --" + "".join(f" --skip {test}" for test in DAILY[name]) if short and name in DAILY else ""
-    return ["cargo test " + " ".join(f"-p {c}" for c in crates) + skip] + HOST_MORE[name]
+    return ["cargo test " + " ".join(f"-p {c}" for c in crates) + fs_targets(name) + skip] + HOST_MORE[name]
 
 
 def unsafe():
@@ -129,8 +144,21 @@ def part(runs, text):
 
 
 def self_test():
-    tested = [w for name in HOST_MORE for w in host(name)[0].split()[3::2]]
+    def after(option, name):
+        words = host(name)[0].split()
+        return [b for a, b in zip(words, words[1:]) if a == option]
+
+    assert set(HOST) < set(HOST_MORE)
+    tested = [c for name in HOST_MORE if name != "fs-cuts" for c in after("-p", name)]
     assert sorted(tested) == sorted(host_crates()), "a crate of host-test is in no part, or in two"
+    # nacre-fs is in two parts, by its test files. What else cargo would test there, it must not have.
+    assert after("-p", "fs") == after("-p", "fs-cuts") == ["nacre-fs"] and " --lib " in host("fs")[0]
+    assert sorted(after("--test", "fs") + after("--test", "fs-cuts")) == sorted(f.stem for f in (ROOT / "fs/tests").glob("*.rs"))
+    manifest = tomllib.loads((ROOT / "fs/Cargo.toml").read_text(encoding="utf-8"))
+    assert "test" not in manifest and not list((ROOT / "fs/tests").glob("*/main.rs")), "a test of nacre-fs that is no file of fs/tests/"
+    assert not any((ROOT / "fs" / other).exists() for other in ("examples", "benches", "src/main.rs"))
+    untested = {b["path"] for b in manifest["bin"] if b.get("test") is False}
+    assert {f"src/bin/{f.name}" for f in (ROOT / "fs/src/bin").iterdir()} == untested, "a program of nacre-fs with tests is in no part"
     # A test of DAILY that is renamed would be back in every pull request, unseen.
     for name, tests in DAILY.items():
         source = "".join(f.read_text(encoding="utf-8") for c in HOST[name] for f in (ROOT / c.removeprefix("nacre-")).rglob("*.rs"))

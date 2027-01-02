@@ -1113,7 +1113,7 @@ name (`usb-mouse=PORT`), the keyboard likewise (`usb-keyboard=`); the built-in P
 request, which the mouse's badge alone may send. No kernel ABI, kernel limit or disk format changed, and no rule was loosened. The boot is
 `x86-full-desk-mouse`, in the daily run.
 
-**What the person does and sees.** An arrow appears when the mouse first moves, on the windows' face only. A **press** on a window or on the shell's
+**What the person does and sees.** An arrow appears when the mouse first moves, on the windows' face and in the space (9e). A **press** on a window or on the shell's
 pane gives it the keys. **Dragging a window's title onto another window** swaps the two. **Dragging in a text window or in the pane** marks text,
 which Alt-C copies. A drawn window's program is told of the pointer, in its own pixels, only while it is over its content or held from there. Alt-Tab
 and the keyboard do all they did.
@@ -1145,9 +1145,10 @@ has the keys. A hang of `desk` does not stop the pointer, and a press then still
 ## 9e. Stage 6: the space, to look at
 
 Approved by the owner in the emulator. It shows and changes nothing; acting in it is stage 7, which is not approved. It is built in four
-parts. **Built so far: the first two**, `console/src/space.rs` (pure, host-tested): what is known of folders, runs and programs, where each
-lies, how the arrows go, and the drawing. Nothing on the screen has changed yet. `console/examples/space-picture.rs` draws it with made-up folders,
-for a person to look at.
+parts. **Built so far: the first three.** `console/src/space.rs` (pure, host-tested) is what is known of folders, runs and programs, where each
+lies, how the arrows go, and the drawing; `user/src/bin/shell/space.rs` is the shell's two threads; `user/src/bin/console/desktop.rs` shows
+their picture. `console/examples/space-picture.rs` draws it on the host, with made-up folders or with those a file tells of: the boot
+`x86-full-desk-space`, in the daily run, compares the screen with that, pixel for pixel.
 
 | Part | What |
 |---|---|
@@ -1156,7 +1157,7 @@ for a person to look at.
 | 3 | On the screen, in the desktop kernels: the console takes the shell's picture and gives it the keys; Ctrl-]; the line's words; the shell's two threads; drawing only what changed, if the measured time asks for it. The first boot, in the daily run |
 | 4 | Lift; the mouse in the space; the boots with a hung file service and with a long `undo` |
 
-**Changed from the design, and why** (decided before the building; parts 2 to 4 are still to be built):
+**Changed from the design, and why** (decided before the building):
 
 | What the text said | What is decided | Why |
 |---|---|---|
@@ -1182,11 +1183,47 @@ slab it is known to have changed, and the pane shows what it did in that folder 
 pane; the command `changes` lists it. What a run changed is kept from the look the shell already
 takes when it ends, so panes cost no request.
 
-**Memory.** The picture comes out of the shell's budget, which also pays for the programs it starts
+**When the last window goes** while the windows are shown, the space comes in its place, and not the text, where what is still being typed would
+be a command. Where there is no memory for the space then, the screen program's still picture stays, and the line says why. That happens on a
+machine with 256 MiB when two programs with windows have just ended: each has 2 MiB and its picture, and keeps them until the shell's next
+command. If the screen program stops answering, the key leads to the space all the same, also where it ended or hung while the text was shown:
+its beat is the time it was written, so that the console sees at the key that it is old. The picture is kept then, and looked at again at the next
+key and while the space is shown: a program that was only held up has its windows back.
+
+**Lift.** Enter on a pane lifts it, and those above it with it: the slab shows what the folder held before that run, under "before run N:", and
+only the panes' edges stay where they lay. Enter again, an arrow, or leaving the space puts them back. Nothing is changed by it. The old names are
+read by the reading thread with the calls that `versions` and `undo` use (`OPEN_AT` of the commit before the run), only if the file service is at
+the generation that the run was remembered in, since the number could mean another commit at any other. Where the state is not kept any more it
+says "no longer kept", and where there was no such folder "was not there". The names have no marks. It is the folder at that *path* then: one that
+was renamed since is not followed.
+
+**The mouse in the space** (`full-desk-usb`). The arrow is there as over the windows. A press with the left button goes to what is under it: a pane
+by its tab or by what is seen of its sheet, the folder by its words, a program by its block. A press on the pane the person is at already is as
+Enter. The console tells the shell of that press alone, and not where the arrow goes. All of it can be done by keys.
+
+**What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
+2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. A command that gave up on the file service does
+not keep these looks from asking it, nor the other way round. While it is not shown nothing is read and nothing
+is drawn. Runs and programs are told by the shell's first thread, so a run's pane appears when the shell has taken its look at the end of the
+run, which is at its next prompt. A program that ended is no longer shown from the next redraw on.
+
+**The line's right end** names the keys of the face that is shown. Where the line is too long, a program's name and then the words are cut, and
+not the keys. After a second of a command's own work it says "working: Ctrl-C stops it".
+
+**Memory.** The picture is there only while the space is shown. It comes out of the shell's budget, which also pays for the programs it starts
 (`filesystem-service.md`, "The shell's memory"). On a machine with 256 MiB that budget is 16 MiB, and the picture of a 1280x800 screen takes
 3.7 MiB of it: about two programs of 2 MiB fewer. Where the picture would take more than half of the budget, it is to be made with one pixel a
 dot of the font: 2 MiB for 1920x1080, 3.9 MiB for 2560x1600. Where that is still more than half (a screen just under 1920 wide, whose font has
-one pixel a dot already), there is no space, and the line says that the memory does not suffice. (Part 3; not built yet.)
+one pixel a dot already), there is no space, and the line says that the memory does not suffice.
+
+**Capability places.** The shell has 64, and eight text programs in windows need nearly all that are free: with seven more places taken the
+seventh did not start. The space keeps three while it is not shown: one notification, which the lock and both threads wait on by bits of their
+own; a capability that signals it; and the memory of both stacks, which are one object. The ring of its keys and its picture are made when it is
+shown. A text window's start no longer holds a console of the shell's that nobody was lent. 36 places are free before the first program.
+
+**Time, measured** in the emulator on a hosted runner, not on the laptop: at 1280x716 drawing the space of the boot takes 16 ms (0.16 million
+pixels blended) and copying it whole 46 ms. So it is drawn whole each time, and not only what changed.
+After each drawing the shell tells the console, which copies it at once.
 
 **Threads.** The shell's two come out of the kernel's 64: the shares, with what is kept for a restart, go from 58 to 60 in `full-desk` and from
 61 to 63 in `full-desk-usb`. **The USB desktop then has one thread left**, until the kernel's limit goes up

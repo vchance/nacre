@@ -338,7 +338,8 @@ impl State {
                     _ => {}
                 });
             }
-            Event::Lost => {}
+            // The second is never a window's.
+            Event::Lost | Event::Seen { .. } => {}
         }
     }
 

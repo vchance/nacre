@@ -20,7 +20,8 @@ pub const STATS: u32 = 1;
 pub const INTERRUPTS: u64 = 1;
 /// In the first word of that request: the answer's words are instead how long
 /// the last picture of half the screen's lines or more took to draw and the
-/// longest of them, in microseconds, and how many there have been.
+/// longest of them, in microseconds, and how many there have been; then the
+/// microseconds from the last key in the space to what it changed, 0 for none.
 pub const PICTURES: u64 = 2;
 /// In the first word of that request: the answer's words are instead how many
 /// writes came as messages, the bytes they gave, and how many times the
@@ -36,8 +37,8 @@ pub const STREAMS: u64 = 4;
 pub const SCREEN: u64 = 5;
 /// In the first word of that request: the answer's words are instead the
 /// microseconds the blanking at the start took, one copy of the whole part
-/// from memory right after it, and the last copy of the whole of the screen
-/// program's picture (0 if there was none).
+/// from memory right after it, and the last copies of the whole of the screen
+/// program's picture and of the space's (0 where there was none).
 pub const SCREEN_TIMES: u64 = 6;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
@@ -205,10 +206,10 @@ impl Client {
     }
 
     /// The last and the longest time of a picture of half the screen's lines
-    /// or more, in microseconds, and how many there were; for the lender.
-    pub fn pictures(&self) -> Result<[u64; 3], Failed> {
-        let [last, longest, count, _] = self.counters(PICTURES)?;
-        Ok([last, longest, count])
+    /// or more, in microseconds, and how many there were, and the time from
+    /// the last key in the space to the screen; for the lender.
+    pub fn pictures(&self) -> Result<[u64; 4], Failed> {
+        self.counters(PICTURES)
     }
 
     /// Writes that came as messages, their bytes, and the console's
@@ -227,10 +228,8 @@ impl Client {
     /// The console's part of the screen ([`SCREEN`]: width, height, pixels
     /// per line, bytes) and the microseconds its blanking and a copy of it
     /// took ([`SCREEN_TIMES`]); for the lender.
-    pub fn screen(&self) -> Result<([u64; 4], [u64; 3]), Failed> {
-        let part = self.counters(SCREEN)?;
-        let [blank, copy, picture, _] = self.counters(SCREEN_TIMES)?;
-        Ok((part, [blank, copy, picture]))
+    pub fn screen(&self) -> Result<([u64; 4], [u64; 4]), Failed> {
+        Ok((self.counters(SCREEN)?, self.counters(SCREEN_TIMES)?))
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

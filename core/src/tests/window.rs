@@ -168,6 +168,7 @@ const WHEN: [usize; 3] = [1, 3, 7];
 fn a_destroy_waits_for_the_core_that_is_zeroing() {
     for at in WHEN {
         let mut w = world();
+        w.rig.whole_pass();
         let total = w.rig.left(w.budget) + SUB as usize;
         let (q, theirs, sub_object) = (w.q, w.theirs, w.sub_object);
         let waited = Rc::new(RefCell::new(false));

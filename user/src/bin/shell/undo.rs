@@ -263,6 +263,15 @@ impl Tally {
     }
 }
 
+/// Has the space show `run`, which is kept, by the look that was taken at it:
+/// `whole` if that saw all.
+fn show(number: u32, program: &str, run: &Run, tally: &Tally, whole: bool) {
+    let folders = run.roots.iter().map(|root| root.folder.clone()).collect();
+    let others = tally.others || run.others.is_none();
+    let then = super::space::Then { commit: run.before, generation: run.generation };
+    super::space::remembered(number, program, then, folders, &tally.first, tally.total, whole, others);
+}
+
 impl Jobs {
     fn path(&mut self, path: &str) -> core::fmt::Result {
         print_bytes(self, path.as_bytes(), false)
@@ -350,13 +359,16 @@ impl Jobs {
 
     /// The job `number` has ended: what it changed is looked at, remembered
     /// and said in a line. `false` if its grant is still to be taken away.
-    pub(super) fn run_ended(&mut self, number: u32, before: Before, grant: u64) -> bool {
+    pub(super) fn run_ended(&mut self, number: u32, program: &str, before: Before, grant: u64) -> bool {
         let Ok(mut session) = Session::open(FILES) else { return false };
         let (run, gone) = finish(&mut session, before, grant);
         let _ = session.close();
         if let Some(run) = run {
             self.attended(|shell| {
                 let (tally, done) = shell.look(&run, PAGES);
+                if done.is_err() || tally.total != 0 {
+                    show(number, program, &run, &tally, done.is_ok());
+                }
                 let _ = shell.say_run(number, run, &tally, done);
             });
         }
@@ -525,6 +537,12 @@ impl Jobs {
                 self.number += 1;
                 let number = self.number;
                 writeln!(self, "(`undo {number}` takes this back)")?;
+                if self.desktop {
+                    self.attended(|shell| {
+                        let (tally, done) = shell.look(&undone, PAGES);
+                        show(number, "undo", &undone, &tally, done.is_ok());
+                    });
+                }
                 self.runs.keep(number, undone);
             }
             Ok::<(), core::fmt::Error>(())
