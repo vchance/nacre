@@ -860,7 +860,7 @@ impl Held<'_> {
             if self.adapter.is_some() {
                 deadline = deadline.min(clock().saturating_add(netlink::LOOK_NS));
             }
-            if !starting(disk) && !self.keyboard_starting() {
+            if !starting(&one.disk) && !self.keyboard_starting() {
                 deadline = deadline.min(self.ask.deadline());
             }
             // Either may have come during the wait after a driver's end.
@@ -1054,7 +1054,7 @@ impl Held<'_> {
             }
             // A keyboard or mouse on a port that is not named: not while a
             // driver starts, as it may end the one of a port.
-            if read && !starting(disk) && !self.keyboard_starting() {
+            if read && !starting(&one.disk) && !self.keyboard_starting() {
                 let records = &listed.lists.printed[..listed.count];
                 self.ask.tick(xhci, records, &mut self.keyboard, &mut self.mouse)?;
             }
