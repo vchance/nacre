@@ -11,7 +11,7 @@ use console::scene::{Title, compose, focus};
 use console::stream::{Lost, Shared, TAIL};
 use console::window::{
     Event, Focus, LastLine, MOST, PAGE, Places, RECORDS, Receiver, Reply, Request, Sender, Server, Windows, badge, content, focus_without,
-    gate, number_of, outer,
+    ORDER_BADGE, gate, number_of, outer,
 };
 use font::Layout;
 use proptest::prelude::*;
@@ -29,6 +29,7 @@ fn all() -> Vec<Request> {
         Request::Ended { number: 7 },
         Request::Where,
         Request::Copied { len: 12 },
+        Request::Order { numbers: [3, 1, 2, 0, 0, 0, 0, 0] },
     ]
 }
 
@@ -37,7 +38,7 @@ fn every_request_and_reply_comes_back() {
     for request in all() {
         assert_eq!(Request::decode(&request.encode()), Some(request));
     }
-    for reply in [Reply::Done, Reply::Size { width: 3, height: 4, layout: 1 }, Reply::Refused] {
+    for reply in [Reply::Done, Reply::Size { width: 3, height: 4, layout: 1 }, Reply::Refused, Reply::Unseen] {
         assert_eq!(Reply::decode(&reply.encode()), Some(reply));
     }
 }
@@ -61,7 +62,9 @@ fn only_the_shell_adds_and_a_window_has_its_own_and_no_more() {
             let message = request.encode();
             let may = |b| gate(server, b, &message).is_some();
             for b in refused {
-                assert!(!may(b), "{request:?} with badge {b:#x}");
+                // The console's one request of the screen program.
+                let console = matches!(request, Request::Order { .. }) && server == Server::Desk && b == ORDER_BADGE;
+                assert_eq!(may(b), console, "{request:?} with badge {b:#x}");
             }
             let shell = match request {
                 Request::Add { .. } | Request::Remove { .. } => server != Server::Term,
@@ -286,4 +289,30 @@ fn the_list_keeps_its_order() {
     let order: Vec<u32> = list.iter().map(|w| w.number).collect();
     assert_eq!(order, [1, 2, 4, 5, 6, 7, 8, 99]);
     assert_eq!(list.index_of(99), Some(7));
+}
+
+#[test]
+fn two_windows_change_places_only_once_the_new_order_is_taken() {
+    let mut list = Windows::<()>::new();
+    for number in [3, 4, 5] {
+        assert!(list.add(number, Chunk::take(b"x"), ()));
+    }
+    let order = |list: &Windows<()>| list.iter().map(|w| w.number).collect::<Vec<u32>>();
+    let mut asked = Some((3, 5));
+    // The screen program is not waiting, however often it is tried: this list stays as its picture is.
+    for _ in 0..3 {
+        assert!(!list.swap_when_taken(&mut asked, |sent| {
+            assert_eq!(sent, [5, 4, 3, 0, 0, 0, 0, 0]);
+            false
+        }));
+        assert_eq!(order(&list), [3, 4, 5]);
+        assert_eq!(asked, Some((3, 5)));
+    }
+    assert!(list.swap_when_taken(&mut asked, |_| true));
+    assert_eq!((order(&list), asked), (vec![5, 4, 3], None));
+    // One of the two goes before it is taken: nothing is sent, and nothing is left to do.
+    asked = Some((5, 4));
+    list.remove(4);
+    assert!(!list.swap_when_taken(&mut asked, |_| panic!("sent")));
+    assert_eq!((order(&list), asked), (vec![5, 3], None));
 }

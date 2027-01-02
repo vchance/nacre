@@ -690,6 +690,11 @@ impl<'s> Bus<'s> {
         self.named.net = path;
     }
 
+    /// The same for the port path `usb-mouse=` named.
+    pub fn name_mouse(&mut self, path: Option<PortPath>) {
+        self.named.mouse = path;
+    }
+
     /// The place of a port path's word: a controller's port is its number.
     fn place_of(&self, word: u32) -> Option<usize> {
         if word == 0 {

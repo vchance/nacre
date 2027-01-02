@@ -161,6 +161,7 @@ fn a_keyboard_is_bound_where_the_whole_path_is_named() {
     let named = Named {
         keyboard: Some(path("2.1")),
         net: None,
+        mouse: None,
     };
     let mut rig = rig_named(Fake::for_bus(), named);
     let ports = vec![(1, keyboard_slow(1)), (2, keyboard_slow(1))];
@@ -708,6 +709,7 @@ fn places_that_are_off_are_given_to_later_hubs_as_a_last_choice() {
     let named = Named {
         keyboard: Some(path("2.1")),
         net: None,
+        mouse: None,
     };
     let mut rig = rig_named(Fake::for_bus(), named);
     assert!(rig.bus.port_off(&mut rig.fake, path("2.1").word()));

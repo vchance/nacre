@@ -17,6 +17,9 @@ pub struct Panes<'a> {
     /// Requests this program may not make that it made, and how many were
     /// refused.
     pub probe: Option<(u8, u8)>,
+    /// What the window was last told of the pointer, if ever: its place in
+    /// the window and the buttons.
+    pub pointer: Option<(u16, u16, u8)>,
 }
 
 /// A line of text put together without an allocator.
@@ -55,6 +58,9 @@ pub fn draw(canvas: &mut Canvas<'_>, panes: &Panes<'_>) {
     say(canvas, 8, 2, 0xe8_f4f2, format_args!("{}", shown(panes.word)));
     say(canvas, 48, 1, 0x9f_d8d0, format_args!("typed: {}", shown(panes.typed)));
     say(canvas, 68, 1, 0x80_8080, format_args!("size {width}x{height}"));
+    if let Some((x, y, buttons)) = panes.pointer {
+        say(canvas, 108, 1, 0x9f_d8d0, format_args!("pointer {x},{y} buttons {buttons}"));
+    }
     if let Some((made, refused)) = panes.probe {
         say(canvas, 88, 1, 0xff_c040, format_args!("probe: {refused} of {made} refused"));
     }
