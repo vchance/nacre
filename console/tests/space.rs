@@ -478,7 +478,7 @@ proptest! {
             let mut wanted = vec![0; width * height];
             draw(&mut Canvas::new(&mut wanted, width, height, layout).unwrap(), &space, at, dot);
             let wrong = pixels.iter().zip(&wanted).position(|(one, other)| one != other);
-            prop_assert_eq!(wrong.map(|n| (n % width, n / width)), None, "{:?}", damage.rects());
+            prop_assert_eq!(wrong.map(|n| (n % width, n / width)), None, "{:?}", damage);
             (before, was) = (space, at);
         }
     }

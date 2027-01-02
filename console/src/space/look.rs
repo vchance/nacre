@@ -591,7 +591,7 @@ pub fn redraw(canvas: &mut Canvas<'_>, space: &Space, at: Option<At>, dot: usize
     let (width, height) = canvas.size();
     let places = Places::of(space, width, height, dot);
     let at = space.settle(at, &places);
-    for &rect in damage.rects() {
+    for rect in damage.rects() {
         canvas.clip(rect);
         paint(canvas, space, at, &places);
     }

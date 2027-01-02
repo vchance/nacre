@@ -8,7 +8,7 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use console::bar;
 use console::draw::Rect;
-use console::picture::{self, Alive, COUNT_AT, Damage, HEADER, Header, READ, RECTS, RECTS_AT};
+use console::picture::{self, Alive, COUNT_AT, Damage, HEADER, Header, READ, RECTS_AT};
 use console::render::{Format, Surface};
 use console::space::read_enlarged;
 use user::mapping::Spot;
@@ -17,24 +17,22 @@ use user::{clock, delete, guarded, map};
 use super::{Framebuffer, PICTURE_MOST, SPAN};
 
 /// What is left of the frame being copied.
-#[derive(Default)]
 struct Work {
-    rects: [Rect; RECTS],
-    count: usize,
+    damage: Damage,
     next: usize,
     /// Lines of the rectangle `next` that are copied.
     line: usize,
 }
 
 impl Work {
-    fn of(rects: &[Rect]) -> Work {
-        let mut work = Work { count: rects.len().min(RECTS), ..Work::default() };
-        work.rects[..work.count].copy_from_slice(&rects[..work.count]);
-        work
+    const NONE: Work = Work::of(Damage::NONE);
+
+    const fn of(damage: Damage) -> Work {
+        Work { damage, next: 0, line: 0 }
     }
 
     fn is_done(&self) -> bool {
-        self.next >= self.count
+        self.next >= self.damage.count()
     }
 }
 
@@ -89,7 +87,7 @@ impl Source {
             memory: None,
             alive: Alive::new(0, 0),
             frame: 0,
-            work: Work::default(),
+            work: Work::NONE,
             pending: Damage::NONE,
             spent: [0; 2],
             last: [0; 2],
@@ -139,7 +137,7 @@ impl Source {
 
     /// Stops the copy under way.
     pub fn rest(&mut self) {
-        self.work = Work::default();
+        self.work = Work::NONE;
         self.pending = Damage::NONE;
         self.whole = None;
     }
@@ -182,7 +180,7 @@ impl Source {
 
     /// Has the first `height` lines copied again.
     pub fn again(&mut self, height: usize) {
-        self.work = Work::of(&[Rect::new(0, 0, self.width, height)]);
+        self.work = Work::of(Damage::whole(self.width, height));
         self.spent = [0; 2];
         self.whole = None;
     }
@@ -222,7 +220,7 @@ impl Source {
             if !alive {
                 return Step::Gone;
             }
-            self.work = Work::of(core::mem::replace(&mut self.pending, Damage::NONE).rects());
+            self.work = Work::of(core::mem::replace(&mut self.pending, Damage::NONE));
             self.spent = [0; 2];
             if self.work.is_done() {
                 return Step::Idle;
@@ -230,8 +228,10 @@ impl Source {
         }
         let mut pixels = [0u32; SPAN];
         let (by, top) = (self.by, bar::height(width));
-        while !self.work.is_done() && clock().saturating_sub(started) < most {
-            let rect = self.work.rects[self.work.next].clip(self.width, limit);
+        while let Some(rect) = self.work.damage.rect(self.work.next)
+            && clock().saturating_sub(started) < most
+        {
+            let rect = rect.clip(self.width, limit);
             let y = rect.y + self.work.line;
             if self.work.line >= rect.height {
                 self.work.next += 1;

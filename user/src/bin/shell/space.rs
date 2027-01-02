@@ -577,13 +577,13 @@ impl Picture {
         // sees by this number that they change (`picture::is_settled`).
         word(COUNT_AT, RECTS as u32 + 1);
         fence(SeqCst);
-        for (n, rect) in damage.rects().iter().enumerate() {
+        for (n, rect) in damage.rects().enumerate() {
             for (m, value) in [rect.x, rect.y, rect.width, rect.height].into_iter().enumerate() {
                 word(RECTS_AT + n * 16 + m * 4, value as u32);
             }
         }
         fence(SeqCst);
-        word(COUNT_AT, damage.rects().len() as u32);
+        word(COUNT_AT, damage.count() as u32);
         self.frame += 1;
         // The pixels and the rectangles are there before the number says so.
         fence(SeqCst);

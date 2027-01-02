@@ -42,19 +42,24 @@ pub const fn bytes(width: usize, height: usize) -> Option<usize> {
 }
 
 /// What changed of a picture: at most [`RECTS`] rectangles that hold all of it,
-/// and more where they do not suffice.
+/// and more where they do not suffice. Kept small, as the console puts its
+/// state together on a stack of a few pages: no picture is larger than
+/// [`MOST`], which 16 bits hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Damage {
-    rects: [Rect; RECTS],
+    /// x, y, width and height of each.
+    rects: [[u16; 4]; RECTS],
     count: usize,
 }
+
+const _: () = assert!(MOST <= u16::MAX as usize);
 
 fn area(rect: Rect) -> usize {
     rect.width.saturating_mul(rect.height)
 }
 
 impl Damage {
-    pub const NONE: Damage = Damage { rects: [Rect::new(0, 0, 0, 0); RECTS], count: 0 };
+    pub const NONE: Damage = Damage { rects: [[0; 4]; RECTS], count: 0 };
 
     /// A whole picture of that size.
     pub fn whole(width: usize, height: usize) -> Damage {
@@ -67,35 +72,47 @@ impl Damage {
         self.count == 0
     }
 
-    pub fn rects(&self) -> &[Rect] {
-        &self.rects[..self.count]
+    /// How many rectangles there are.
+    pub const fn count(&self) -> usize {
+        self.count
+    }
+
+    /// The one at `n`, if there are so many.
+    pub fn rect(&self, n: usize) -> Option<Rect> {
+        let [x, y, width, height] = self.rects[..self.count].get(n)?.map(usize::from);
+        Some(Rect::new(x, y, width, height))
+    }
+
+    pub fn rects(&self) -> impl Iterator<Item = Rect> {
+        (0..self.count).filter_map(|n| self.rect(n))
     }
 
     /// The pixels of them all, one in two of them twice.
     pub fn pixels(&self) -> usize {
-        self.rects().iter().fold(0, |all: usize, &rect| all.saturating_add(area(rect)))
+        self.rects().fold(0, |all: usize, rect| all.saturating_add(area(rect)))
     }
 
     /// `rect` changed too. Two are made one that holds both where that is no
     /// more to copy, and where there is no room for another the two that cost
-    /// least that way.
-    pub fn add(&mut self, mut rect: Rect) {
+    /// least that way. What is past [`MOST`] is in no picture, and left out.
+    pub fn add(&mut self, rect: Rect) {
+        let mut rect = rect.clip(MOST, MOST);
         if area(rect) == 0 {
             return;
         }
         loop {
-            let more = |one: &Rect| area(one.union(rect)).saturating_sub(area(*one).saturating_add(area(rect)));
-            let Some((n, cost)) = self.rects().iter().map(more).enumerate().min_by_key(|(_, cost)| *cost) else {
+            let more = |one: Rect| area(one.union(rect)).saturating_sub(area(one).saturating_add(area(rect)));
+            let Some((n, cost)) = self.rects().map(more).enumerate().min_by_key(|(_, cost)| *cost) else {
                 break;
             };
             if cost != 0 && self.count < RECTS {
                 break;
             }
-            rect = rect.union(self.rects[n]);
+            rect = self.rect(n).map_or(rect, |one| one.union(rect));
             self.count -= 1;
             self.rects[n] = self.rects[self.count];
         }
-        self.rects[self.count] = rect;
+        self.rects[self.count] = [rect.x, rect.y, rect.width, rect.height].map(|n| n as u16);
         self.count += 1;
     }
 

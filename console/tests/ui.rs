@@ -180,7 +180,7 @@ fn a_frame_that_was_missed_is_the_whole_picture() {
         let mut damage = Damage::NONE;
         damage.add(Rect::new(60, 20, 1, 1));
         damage.follow(&newest, seen, 100, 50);
-        damage.rects().to_vec()
+        damage.rects().collect::<Vec<_>>()
     };
     // The newest is frame 9: seen already, the next one, and one missed.
     assert_eq!(after(9), [Rect::new(60, 20, 1, 1)]);
@@ -214,11 +214,11 @@ proptest! {
         for &(x, y, width, height) in &rects {
             damage.add(Rect::new(x, y, width, height));
         }
-        prop_assert!(damage.rects().len() <= RECTS);
+        prop_assert!(damage.count() <= RECTS);
         for (x, y) in (0..70).flat_map(|x| (0..70).map(move |y| (x, y))) {
             let holds = |r: Rect| r.intersection(Rect::new(x, y, 1, 1)).is_some();
             let wanted = rects.iter().any(|&(x, y, width, height)| holds(Rect::new(x, y, width, height)));
-            prop_assert!(!wanted || damage.rects().iter().any(|&r| holds(r)), "{x} {y}");
+            prop_assert!(!wanted || damage.rects().any(holds), "{x} {y}");
         }
     }
 }
