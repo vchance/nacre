@@ -576,8 +576,8 @@ keeps to it.
 
 - **As the keyboard is done**: a program of its own, `usbmouse`, with one pipe session to `xhci` and one capability
   that may send reports to the console and read nothing (`user/src/bin/usbkbd.rs:1-14`). Started only for a port the
-  owner named, as `usb-keyboard=` is (`docs/hardware.md:89`): `usb-mouse=PORT`. A mouse has the power of the person's
-  hand, so it is not taken from any port (`docs/design-usb.md:405` says the same of a keyboard).
+  owner named, as `usb-keyboard=` is (`docs/hardware.md:89`): `usb-mouse=PORT`; or, since 2027-01-02, for one on another
+  port by the rule of `docs/design-usb.md` 5.2, without a question only where no other is in use.
 - **Boot protocol first**: three bytes, buttons and two movements, with no descriptor to read. The keyboard is done
   this way and has no descriptor parser (`docs/design-usb.md:884-886`). Effort: about half of `usbkbd` (536 lines)
   and of `usb/src/hid.rs` (241 lines). The wheel is not in the boot protocol.
@@ -798,7 +798,7 @@ the shell's file calls (1.3), supervision of the console (2.7, for the lock).
 | `desk` presses keys, drops a folder, answers yes | Not possible: events go console → shell and console → program. `desk` has no capability that carries one | — |
 | Faking the text console | The text key is acted on by the console, which stops copying `desk`'s picture first. A window badge cannot write to the text face (2.3) | A program or `desk` can paint something that looks like text while the line says `work` or `space`. On the text face the line says `text` |
 | **Reading keys** meant for others | 2.4: keys go to one ring; `usbkbd` can send keys and read nothing | A program **with the focus** gets every key typed into it, as it must. `term` sees the keys of its text windows |
-| A keyboard that is not one (a stick that types) | Only a port the owner named is a keyboard (`docs/design-usb.md:405`); the same for a mouse | The named port itself |
+| A keyboard that is not one (a stick that types) | On a port the owner did not name, one is used unasked only where no other is in use, and after a typed `yes` otherwise (`docs/design-usb.md` 5.2, "what this gives up") | The named port itself, and a computer with no other keyboard |
 | Injecting keys or pointer moves into another program | No program can write another's ring: it is written by the console alone | `term`, for the text programs it shows (2.1) |
 | **Clipboard**: reading what was copied, or planting text | 2.6: copy and paste happen only at the person's chords; the console holds the text | A program can answer a copy with other text than was selected. `term` passes no control byte and no Enter, so pasted text runs nothing by itself; the person still sees it before pressing Enter |
 | **Screenshots**: reading other windows | There is no call that answers pixels (2.5). A screenshot is a command of the shell, asked of `desk` by the shell's own capability with a deadline, saved where the person says | `desk` can read every picture. It holds no way to send one anywhere: no files, no network (2.1). A lying `desk` can hand the shell a false screenshot |
