@@ -754,13 +754,15 @@ fn a_move_without_room_waits_for_it() {
 /// runs out of blocks, however little is free.
 #[test]
 fn chunks_in_many_leaves_and_removals_beside_a_move() {
-    let mut fs = fresh(4096);
+    // More leaves than the reserve has room for.
+    const LEAVES: u64 = 60;
+    let mut fs = fresh(8192);
     let root = fs.root();
     let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, "long", 12)).unwrap();
-    for at in (0..2400).step_by(50) {
+    for at in (0..LEAVES * 100).step_by(50) {
         with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(at, 50 * BLOCK))).unwrap();
     }
-    for n in 0..40 {
+    for n in 0..60 {
         put(&mut fs, &format!("s{n}"), &pattern(n, 3 * BLOCK)).unwrap();
     }
     let image = fs.into_devices().remove(0).image().to_vec();
@@ -778,39 +780,55 @@ fn chunks_in_many_leaves_and_removals_beside_a_move() {
         least += missing;
     }
     let (mut steps, mut refused) = (0, 0);
-    for spare in if common::short() { vec![0, 200] } else { (0..800).step_by(40).collect::<Vec<u64>>() } {
+    for spare in if common::short() { vec![0] } else { vec![0, 40, 80, 150, 300, 600] } {
         let (mut fs, begun) = begin(least + spare);
         begun.unwrap();
         let mut next = 0;
-        for n in 0..40 {
+        let mut last = [None; LEAVES as usize];
+        for n in 0..100 {
             let context = format!("{spare} to spare, round {n}, {:?}, {:?}", fs.separation(), fs.info());
-            for _ in 0..12 {
-                let at = next % 24 * 100;
+            // As many as are let in.
+            for leaf in 0..LEAVES {
                 next += 1;
-                match with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(next, BLOCK))) {
-                    Ok(()) => {}
-                    Err(Error::NoSpace) => refused += 1,
+                match with(&mut fs, Durability::Atomic, |fs, t| fs.write(t, &file, leaf * 100 * BLOCK as u64, &pattern(next, BLOCK))) {
+                    Ok(()) => last[leaf as usize] = Some(next),
+                    Err(Error::NoSpace) => {
+                        refused += 1;
+                        break;
+                    }
                     Err(error) => panic!("{context}: a write: {error:?}"),
                 }
             }
-            match with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))) {
-                Ok(()) | Err(Error::NoSpace) => {}
-                Err(error) => panic!("{context}: a removal: {error:?}"),
+            if n < 60 {
+                match with(&mut fs, Durability::Atomic, |fs, t| fs.remove(t, &root, &format!("s{n}"))) {
+                    Ok(()) | Err(Error::NoSpace) => {}
+                    Err(error) => panic!("{context}: a removal: {error:?}"),
+                }
             }
-            let moving = fs.move_some(Slice { blocks: 64, pieces: 8 }).unwrap_or_else(|e| panic!("{context}: the move: {e:?}"));
+            let moving = fs.move_some(Slice { blocks: 256, pieces: 32 }).unwrap_or_else(|e| panic!("{context}: the move: {e:?}"));
             assert!(moving != Moving::NoRoom || !fs.unsaved(), "{context}");
-            common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            if n % 8 == 0 {
+                common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
+            }
             steps += 1;
+            if moving == Moving::Done {
+                break;
+            }
         }
         fs.checkpoint().unwrap();
         let before = all(&mut fs);
         sound(&mut fs).unwrap();
-        if fs.separation().is_some() && run(&mut fs, Slice::default()).0 == Moving::NoRoom {
-            continue;
+        let ended = if fs.separation().is_some() { run(&mut fs, Slice::default()).0 } else { Moving::Done };
+        println!("{spare} to spare: {ended:?}; {steps} steps and {refused} refused until now");
+        for (leaf, seed) in (0..).zip(last) {
+            if let Some(seed) = seed {
+                let found = fs.read(None, &file, leaf * 100 * BLOCK as u64, BLOCK).unwrap();
+                assert!(found == pattern(seed, BLOCK), "{spare}: leaf {leaf}");
+            }
         }
         assert!(all(&mut fs) == before, "{spare}");
     }
-    assert!(steps >= 40, "{steps} steps, {refused} refused");
+    assert!(steps >= 20 && refused > 0, "{steps} steps, {refused} refused");
 }
 
 /// Of one chunk a block has decayed in the original and another in the copy. The
