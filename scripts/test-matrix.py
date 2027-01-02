@@ -7605,7 +7605,8 @@ NO_FILES_SCRIPT = [
 # Root's places beside the shell with a disk, of its 64 (`check_places`): free
 # once the shell has files.
 # Two of them since 2026-12-31: the copy of the clock and the boot identifier's page that root keeps for the disk's file service.
-SHELL_FREE = 39
+# One more since 2027-01-02: the endpoint that the shell calls about the drive's partitions (docs/design-strands.md 7.1).
+SHELL_FREE = 38
 # The fewest free up to then, and those, with a network card and without:
 # `full` carries 18 images, and its fewest are at its console's start
 # (docs/design-one-kernel.md 4.1), with a USB controller or none.
@@ -9104,7 +9105,7 @@ def run_shell_files(machine, name, log, timeout):
 
 
 # What is typed at the shell of a volume of two partitions, boot by boot.
-STRAND_PARTS = ["  partition at 1.0 MiB   32.0 MiB   in use", "  partition at 33.0 MiB   80.0 MiB   in use"]
+STRAND_PARTS = ["  partition 2   32.0 MiB   in use", "  partition 3   80.0 MiB   in use"]
 STRAND_SCRIPTS = [
     [
         (["nacre shell; type help", "> "], "parts\r"),
@@ -20175,6 +20176,216 @@ def run_full_undo(machine, name, log, timeout):
     return "\n".join(texts), problems
 
 
+# `join` while everything runs (docs/design-strands.md 7.1, stage S5): a volume of 32 MiB and a partition of 80 MiB beside it.
+JOIN_BIG = 40 << 20
+# Writes and reads back twenty files round after round, with one held open from before, until it finds /in/stop; a round's number
+# is in /in/rounds.
+JOIN_LIVE = (b'local k=assert(io.open("/in/keep","r")) local n=0 '
+             b'while not io.open("/in/stop","r") do n=n+1 local p="/in/l"..(n%20) local s=("r"..n.." "):rep(2000) '
+             b'for _,w in ipairs{{p,s},{"/in/rounds","round "..n.."\\n"}} do '
+             b'local f=assert(io.open(w[1],"w")) assert(f:write(w[2])) assert(f:close()) '
+             b'local g=assert(io.open(w[1],"r")) assert(g:read("a")==w[2]) g:close() end end '
+             b'assert(k:read("a")=="held\\n")')
+JOIN_BEFORE = b'local f=assert(io.open("/two/a","w")) f:write("by-lua") f:close()'
+JOIN_ASKS = "then JOIN: "
+
+
+def full_join_machines():
+    return [
+        dict(full_nvme_machine("x86-full-shell-join", "full", "join",
+                               "a partition joins the volume at the shell while a program writes and reads: the program runs on with "
+                               "the file it had open, a file larger than the first partition is copied, a run from before is "
+                               "undone, and all of it is there after a restart"), runner=run_full_join, c=True, libs=False, timeout=900),
+        dict(full_nvme_machine("x86-full-shell-join-kill", "fullcrash", "join-kill",
+                               "the disk's driver and the file service ended in the middle of a joining: the volume has the partition "
+                               "or has it not, its files are whole, and after a restart it can join"),
+             runner=run_full_join_kill, also=("full",), timeout=900),
+    ]
+
+
+def make_join_disk(disk):
+    """A disk with a volume on its second partition and nothing on its third."""
+    image = disk + ".one"
+    if os.path.exists(image):
+        os.remove(image)
+    done = subprocess.run([NACRE_FS, "mkfs", image, str(POOL_SECTORS * 512 >> 20)], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise OSError(f"nacre-fs mkfs: {(done.stdout + done.stderr).strip()!r}")
+    with open(disk, "wb") as f:
+        f.truncate((STRAND_FIRST + STRAND_SECTORS + 2048) * 512)
+        f.seek(34 * 512)
+        f.write(fat_esp(b"boot-a"))
+        f.seek(POOL_FIRST * 512)
+        with open(image, "rb") as part:
+            f.write(part.read())
+    os.remove(image)
+    strand_table(disk)
+
+
+def pool_called(b):
+    """The pool's name, as `parts` begins with it."""
+    b.unnamed = False
+    try:
+        return re.search(r"((?:[A-Z0-9]+-)+[0-9A-F]{4})   [0-9.]+ MiB, ", b.answered("parts", " free")).group(1)
+    finally:
+        b.unnamed = True
+
+
+def join_asked(b, name, number=3):
+    """`join` up to its question; what it says before it."""
+    mark = len(b.output())
+    b.serial(f"join {name} {number}\r")
+    b.wait(lambda: JOIN_ASKS in b.output()[mark:], "the question of `join`")
+    return b.output()[mark:]
+
+
+def joins(b, name):
+    says(join_asked(b, name), "join", "Partition 3, 80.0 MiB, becomes part of", "What is in partition 3 now is LOST",
+         "if one is deleted by another system, all files are lost", "Type the size of partition 3, 80.0 MiB, then JOIN: ")
+    return b.ended(b.start("80.0 MiB JOIN"))
+
+
+def join_boot(machine, name, log, timeout, disk, step, kind, script, texts, more_files=None, options=b""):
+    """One boot on `disk`; the problems."""
+    virtio = ("disk", disk, "virtio-blk-pci,drive=disk,addr=0x11,disable-legacy=on,iommu_platform=on")
+    problems = []
+    try:
+        said = full_nvme_boot(machine, name, log, timeout, kind, [virtio], script, options=options, more_files=more_files)
+    except OSError as error:
+        problems.append(f"{step}: {error}")
+        said = log_text(log)
+    texts.append(f"===== {step} =====\n{said}")
+    if PANIC.search(said):
+        problems.append(f"{step}: saw '{PANIC.search(said).group(0)}'")
+    return problems
+
+
+def joined_check(disk, step):
+    """The host's check of both partitions together."""
+    checked = strand_host(disk, "check")
+    return [] if checked.returncode == 0 else [
+        f"{step}: nacre-fs check: " + (checked.stdout + checked.stderr).decode(errors="replace").strip().replace("\n", "; ")]
+
+
+def run_full_join(machine, name, log, timeout):
+    """Two boots of `full` on one virtio disk, each ended by killing QEMU."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    big = random.Random(20270102).randbytes(JOIN_BIG)
+    files = {"LUA": lua_elf(), "LIVE": JOIN_LIVE, "BEFORE": JOIN_BEFORE, "BIG.BIN": big}
+    texts = []
+
+    def rounds(b):
+        return int(re.search(r"round (\d+)", b.answered("show in/rounds", "round ")).group(1))
+
+    def first(b):
+        called = pool_called(b)
+        b.answered("parts", "  partition 2   32.0 MiB   in use", "Not used:", "  partition 3   80.0 MiB   in no volume")
+        for folder in ("in", "two"):
+            b.answered(f"folder {folder}", f"made the folder {folder}")
+        b.answered("write in/keep held", "wrote 5 bytes")
+        b.answered("write two/a alpha", "wrote 6 bytes")
+        for source, target in (("LUA", "lua"), ("LIVE", "live.lua"), ("BEFORE", "before.lua")):
+            long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
+        undone = run_number(long_line(b, "run --read /before.lua --write /two /lua /before.lua", r"\(run \d+;"))
+        b.serial("run --read /live.lua --write /in --space 2G /lua /live.lua\r")
+        b.wait(lambda: said_in("started lua", b.output()), "the program's start")
+        time.sleep(2)
+        b.serial("\x1d")
+        b.until(r"console taken back: \d+ is still running$")
+        # What is refused, and an answer that is not the size and the word.
+        b.answered(f"join {called} 2", "that partition is the pool's already: partition 2")
+        b.answered(f"join {called} 7", "no partition that may join has that number")
+        b.answered("join OTHER-0000 3", "is not the pool")
+        for wrong in ("yes", "JOIN", "32.0 MiB JOIN"):
+            join_asked(b, called)
+            says(b.ended(b.start(wrong)), "a refused join", "nothing was changed")
+        before = rounds(b)
+        says(joins(b, called), "join", "partition 3 is part of")
+        b.until(r"files: a partition was to join the volume: Done, after \d+ us$")
+        b.answered("parts", "  partition 2   32.0 MiB   in use", "  partition 3   80.0 MiB   in use")
+        after = rounds(b)
+        b.wait(lambda: rounds(b) > after + 2, "the program's next rounds")
+        print(f"{name}: the program was at round {before} before, {after} after", flush=True)
+        long_line(b, "copy VOLUME-0000:BIG.BIN big", f"copied {JOIN_BIG} bytes")
+        b.answered("write in/stop now", "wrote 4 bytes")
+        for _ in range(60):
+            b.answered("show in/keep", "held")
+            if "lua exited with code" in b.output():
+                break
+            time.sleep(1)
+        if "lua exited with code 0" not in b.output():
+            raise OSError(f"the program that wrote all through it did not end well: {b.output()[-900:]!r}")
+        undo_asked(b, undone)
+        says(b.ended(b.start("yes")), "undo", "put back 1")
+        b.answered("show two/a", "\nalpha")
+
+    def second(b):
+        b.answered("parts", "  partition 2   32.0 MiB   in use", "  partition 3   80.0 MiB   in use")
+        b.answered("show two/a", "\nalpha")
+        b.answered("show in/keep", "\nheld")
+        b.answered("show in/rounds", "round ")
+        b.answered("write last both", "wrote 5 bytes")
+
+    make_join_disk(disk)
+    problems = join_boot(machine, name, log, timeout, disk, "joined", "full", first, texts, more_files=files) or joined_check(disk, "joined")
+    if not problems:
+        problems = join_boot(machine, name, log, timeout, disk, "after a restart", "full", second, texts) + joined_check(disk, "after a restart")
+        for path, data in (("big", big), ("last", b"both\n")):
+            if strand_host(disk, "cat", path).stdout != data:
+                problems.append(f"on the host {path} is not what was written")
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
+def run_full_join_kill(machine, name, log, timeout):
+    """For each end its own disk: the boot with the end in it, and one after it in which the partition joins if it has not."""
+    os.makedirs(OUT, exist_ok=True)
+    disk = os.path.join(OUT, name + "-disk.img")
+    texts, problems = [], []
+    for ends, line, has in (("driver", r"root: ended the storage driver in a join, as the test asks$", False),
+                            ("before", r"files: ending in a join, as the test asks$", False),
+                            ("after", r"files: ending in a join, as the test asks$", True)):
+        here = "  partition 3   80.0 MiB   in use"
+
+        def whole(b, has):
+            b.answered("show keep", "\nheld")
+            said = b.answered("parts", "  partition 2   32.0 MiB   in use", *([here] if has else []))
+            if not has and here in said:
+                raise OSError(f"the partition is a part, and it did not join: {said!r}")
+
+        def first(b):
+            called = pool_called(b)
+            b.answered("write keep held", "wrote 5 bytes")
+            said = joins(b, called)
+            b.until(line)
+            if not any(said_in(words, said) for words in ("it is NOT KNOWN whether partition 3 is part of", "not joined: ")):
+                raise OSError(f"what was cut is said to be done: {said!r}")
+            time.sleep(5)
+            whole(b, has)
+            b.answered("write later too", "wrote 4 bytes")
+
+        def second(b):
+            whole(b, has)
+            b.answered("show later", "\ntoo")
+            if not has:
+                says(joins(b, pool_called(b)), "join", "partition 3 is part of")
+                whole(b, True)
+
+        make_join_disk(disk)
+        step = f"ended: {ends}"
+        problems = join_boot(machine, name, log, timeout, disk, step, "fullcrash", first, texts, options=f"join-ends={ends}\n".encode())
+        problems += joined_check(disk, step) if has else [f"{step}: {p}" for p in host_check(disk)]
+        if not problems:
+            problems = join_boot(machine, name, log, timeout, disk, f"{step}, after a restart", "full", second, texts) + joined_check(disk, step)
+        if problems:
+            break
+    if not problems:
+        os.remove(disk)
+    return "\n".join(texts), problems
+
+
 # A pool with room for thousands of files and the history of them.
 UNDO_POOL = 256 * 1024 * 1024 // 512
 
@@ -21834,6 +22045,7 @@ def full_machines():
         full_versions_machine(),
         full_undo_machine(),
         *full_undo_machines(),
+        *full_join_machines(),
         full_volumes_machine(),
         full_volumes_paths_machine(),
         full_volumes_alias_machine(),
