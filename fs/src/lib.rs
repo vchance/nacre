@@ -63,8 +63,12 @@ pub enum Error {
     NotFormatted,
     /// The pool has a format version this code does not know.
     Version(u32),
-    /// The pool uses features this code does not know and must not ignore.
-    Feature(u64),
+    /// The pool has, or had, more parts than this one partition, and this code
+    /// serves pools of one part.
+    Parts,
+    /// The pool's rings do not say which root counts. It can be read, and is
+    /// not written.
+    Unsure(rings::Why),
     /// The trees of the pool's newest root (`newest`) do not read and an older
     /// root (`readable`) does. An open for writing refuses to choose: going
     /// on from the older root gives up every checkpoint after it. Open

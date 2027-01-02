@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use nacre_files::open::{Holds, Opened, Refusal, holds, may_format, open_pool, partition_info};
 use nacre_fs::device::{BLOCK, BlockDevice, DeviceError, DeviceInfo, MemDevice};
-use nacre_fs::format::{Geometry, Label};
+use nacre_fs::format::{Geometry, Label, RootRecord};
 use nacre_fs::{Durability, Error, FormatOptions, Fs, OpenOptions};
 
 /// A partition whose bytes the test still holds after the pool has it.
@@ -152,10 +152,10 @@ fn a_format_cut_before_its_first_checkpoint_is_redone() {
 #[test]
 fn a_damaged_or_wrong_label_is_refused() {
     // A damaged label: the hash no longer matches.
-    let mut image = blank_with(0, &formatted().image()[..256]);
+    let mut image = blank_with(0, &formatted().image()[..BLOCK]);
     image[40] ^= 1;
     refused(image, Refusal::Foreign);
-    // A label with other bytes after it in its block.
+    // A label with other bytes in the rest of its block.
     let mut image = blank_with(0, &formatted().image()[..BLOCK]);
     image[1000] = 1;
     refused(image, Refusal::Foreign);
@@ -185,6 +185,14 @@ fn how_much_of_a_volume_a_partition_holds() {
     let ring = |n| geometry.slot(n, 0)..geometry.slot(n, 0) + 64;
     let whole = formatted().image();
     let larger = [whole.clone(), vec![0; 40 * BLOCK]].concat();
+    // Written by a version not known here: its label, and only a root of it.
+    let label = Label::decode(&whole[..BLOCK]).unwrap();
+    let mut labelled = whole.clone();
+    labelled[..BLOCK].copy_from_slice(&Label { version: 9, ..label }.encode());
+    let slot = geometry.slot(0, 1) as usize * BLOCK;
+    let root = RootRecord::decode(&whole[slot..][..BLOCK], true).unwrap().unwrap();
+    let mut rooted = whole.clone();
+    rooted[slot + BLOCK..][..BLOCK].copy_from_slice(&RootRecord { version: 9, sequence: 2, ..root }.encode());
     for (what, image, held) in [
         ("zeros", vec![0; BLOCKS as usize * BLOCK], Holds::Nothing),
         ("a FAT volume", fat(), Holds::Nothing),
@@ -197,15 +205,19 @@ fn how_much_of_a_volume_a_partition_holds() {
         ("the other ring lost", without(&whole, ring(1)), Holds::Volume),
         ("a label and a ring lost", without(&whole, ring(0).chain([front])), Holds::Volume),
         ("in a partition that grew", larger, Holds::Volume),
-        ("both labels lost", without(&whole, [front, back]), Holds::Traces),
+        ("a label of another version", labelled, Holds::Unknown),
+        ("a root of another version", rooted, Holds::Unknown),
+        ("both labels lost",without(&whole, [front, back]), Holds::Traces),
         ("a format that was cut", without(&whole, ring(0).chain(ring(1))), Holds::Traces),
     ] {
         let mut disk = Disk::from_image(image.clone());
         assert_eq!(holds(&mut disk), held, "{what}");
         assert!(disk.image() == image, "{what}: it was written");
     }
-    // Any of them is taken before an empty one, and a whole volume first.
-    assert!(Holds::Volume > Holds::Traces && Holds::Traces > Holds::Unread && Holds::Unread > Holds::Nothing);
+    // Any of them is taken before an empty one, and a whole volume that this
+    // Nacre can open first.
+    assert!(Holds::Volume > Holds::Unknown && Holds::Unknown > Holds::Traces);
+    assert!(Holds::Traces > Holds::Unread && Holds::Unread > Holds::Nothing);
 }
 
 #[test]

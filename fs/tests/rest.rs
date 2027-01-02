@@ -165,42 +165,10 @@ fn a_large_commit_given_up_does_not_fail_a_full_pool() {
     assert!(dropped > 0, "nothing was given up");
 }
 
-/// A pool as an older writer filled it, from its blocks that are not zero.
-fn kept(text: &str, blocks: usize) -> Fs<MemDevice> {
-    let mut image = vec![0; blocks * BLOCK];
-    for line in text.lines().filter(|line| !line.starts_with('#')) {
-        let (at, hex) = line.split_once(' ').unwrap();
-        let block = &mut image[at.parse::<usize>().unwrap() * BLOCK..][..BLOCK];
-        if hex == "P" {
-            block.copy_from_slice(&pattern(1, BLOCK));
-            continue;
-        }
-        for (i, byte) in block.iter_mut().take(hex.len() / 2).enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
-        }
-    }
-    Fs::open(MemDevice::from_image(image), OpenOptions::default()).unwrap()
-}
-
 fn names(fs: &mut Fs<MemDevice>) -> Vec<String> {
     let root = fs.root();
     let mut txn = fs.begin();
     fs.list(Some(&mut txn), &root, None, 4000).unwrap().into_iter().map(|e| e.name).collect()
-}
-
-/// Small pools filled before removals needed less room: one node place short
-/// of what was asked, so that nothing could be removed.
-#[test]
-fn a_small_pool_an_older_writer_filled_empties() {
-    for (blocks, text) in [(280, include_str!("data/full-v1-280.txt")), (300, include_str!("data/full-v1-300.txt"))] {
-        let mut fs = kept(text, blocks);
-        sound(&mut fs).unwrap_or_else(|e| panic!("{blocks}: {e}"));
-        let names = names(&mut fs);
-        assert!(names.len() > 50, "{blocks}: {}", names.len());
-        let refused = names.iter().filter(|name| remove(&mut fs, name, Durability::Durable).is_err()).count();
-        assert_eq!(refused, 0, "{blocks} blocks, {} files: {:?}", names.len(), fs.info());
-        sound(&mut fs).unwrap();
-    }
 }
 
 // Power cuts, for each of the above, torn writes among them.
@@ -359,23 +327,20 @@ fn removals(names: &[String], pinned: bool) -> Vec<Op> {
 
 #[test]
 fn power_cuts_while_a_small_full_pool_empties() {
-    for (blocks, text) in [(280, include_str!("data/full-v1-280.txt")), (300, include_str!("data/full-v1-300.txt"))] {
-        let mut old = kept(text, blocks);
-        let mut new = Fs::format(MemDevice::new(blocks as u64), options()).unwrap();
+    for blocks in [280, 300] {
+        let mut fs = Fs::format(MemDevice::new(blocks), options()).unwrap();
         let mut n = 0;
-        while put(&mut new, &format!("s{n}"), BLOCK, Some(12)).is_ok() {
+        while put(&mut fs, &format!("s{n}"), BLOCK, Some(12)).is_ok() {
             n += 1;
         }
-        while put(&mut new, &format!("e{n}"), 0, None).is_ok() {
+        while put(&mut fs, &format!("e{n}"), 0, None).is_ok() {
             n += 1;
         }
-        new.checkpoint().unwrap();
-        for (writer, fs) in [("an older", &mut old), ("this", &mut new)] {
-            let names: Vec<String> = names(fs).into_iter().take(40).collect();
-            let image = fs.device().image().to_vec();
-            for pinned in [false, true] {
-                cut(&format!("{blocks} blocks, filled by {writer} writer, pinned {pinned}"), &image, &removals(&names, pinned), pinned);
-            }
+        fs.checkpoint().unwrap();
+        let names: Vec<String> = names(&mut fs).into_iter().take(40).collect();
+        let image = fs.device().image().to_vec();
+        for pinned in [false, true] {
+            cut(&format!("{blocks} blocks, pinned {pinned}"), &image, &removals(&names, pinned), pinned);
         }
     }
 }

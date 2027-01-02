@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use common::world::{End, Step, World};
 use common::{fresh, pattern, same, sound};
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{DATA_FIRST, Geometry, SLOTS};
+use nacre_fs::format::{DATA_FIRST, Geometry, RootRecord, SLOTS, UNIT};
 use nacre_fs::model::{Model, Op, observe, tree_of};
 use nacre_fs::*;
 
@@ -219,6 +219,10 @@ fn write_to(image: Vec<u8>) {
             assert!(device.image() == before, "a refused open wrote to its device");
             OpenOptions { allow_rollback: true, ..OpenOptions::default() }
         }
+        Err(Error::Unsure(_)) => {
+            assert!(device.image() == before, "a refused open wrote to its device");
+            OpenOptions { allow_rollback: true, ..OpenOptions::default() }
+        }
         Err(_) => return,
     };
     let Ok(mut fs) = Fs::open(device, options) else {
@@ -240,7 +244,7 @@ fn write_to(image: Vec<u8>) {
 }
 
 fn offset_of(address: u64) -> usize {
-    (DATA_FIRST + address) as usize * BLOCK
+    (DATA_FIRST + address - UNIT) as usize * BLOCK
 }
 
 /// The damages tried on a run of `bytes` hashed bytes at `at`.
@@ -489,10 +493,13 @@ fn a_writable_open_refuses_an_older_root() {
         same(&mut fs, &model).unwrap();
         sound(&mut fs).unwrap();
         drop(fs);
+        // Their slots are zero, or hold the spare copy of the older one.
         for sequence in readable + 1..=newest {
             for ring in 0..2 {
                 let at = slot(ring, sequence);
-                assert!(device.image()[at..at + BLOCK].iter().all(|&b| b == 0));
+                let block = &device.image()[at..at + BLOCK];
+                let left = RootRecord::decode(block, true).unwrap().map(|record| record.sequence);
+                assert!(left == Some(readable) || block.iter().all(|&b| b == 0), "{left:?}");
             }
         }
         // Even before anything else is written, it now opens as any pool.

@@ -228,6 +228,7 @@ fn said(what: Holds) -> &'static str {
         Holds::Nothing => "holds no volume",
         Holds::Unread => "shows no volume, as far as it was read",
         Holds::Traces => "holds traces of a volume",
+        Holds::Unknown => "holds a volume of a version not known here",
         Holds::Volume => "holds a volume",
     }
 }

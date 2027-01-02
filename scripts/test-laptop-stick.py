@@ -531,7 +531,7 @@ def nvme_report(work, image, args):
     window = before[2048 * 512:recovery * 512]
     pool_bytes = len(window) // 4096 * 4096
     head, tail = window[:65536], window[pool_bytes - 65536:pool_bytes]
-    state = lambda b: "zero" if not any(b) else "present" if b[:8] == b"NacreFS\0" else "other"
+    state = lambda b: "zero" if not any(b) else "present" if b[:8] == b"PearlLB\0" else "other"
     start, end = state(window[:4096]), state(window[pool_bytes - 4096:pool_bytes])
     verdict = ("formatted pool" if start == end == "present" else
                "window is zero" if not any(head) and not any(tail) else "window holds unknown data")

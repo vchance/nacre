@@ -225,7 +225,7 @@ fn the_compact_maps_do_what_the_plain_ones_did() {
     for round in 0..300 {
         // Some drives are longer than a slice can count in one step.
         let total = [200, 5000, 1 << 36][round % 3];
-        let (mut new, mut old) = (Space::new(total), Plain { total, ..Plain::default() });
+        let (mut new, mut old) = (Space::new(0..total), Plain { total, ..Plain::default() });
         let mut held: Vec<(u64, u64)> = Vec::new();
         let mut sequence = 1;
         // Start from tables as a disk would give them.
@@ -292,7 +292,7 @@ fn the_compact_maps_do_what_the_plain_ones_did() {
 #[test]
 fn many_due_at_once() {
     let total = 1 << 20;
-    let (mut new, mut old) = (Space::new(total), Plain { total, ..Plain::default() });
+    let (mut new, mut old) = (Space::new(0..total), Plain { total, ..Plain::default() });
     for (sequence, from) in [(1, 0), (1, 200_000), (2, 400_000), (3, 100_001), (4, total - 20_000)] {
         for n in (0..10_000).rev() {
             assert_eq!(new.load_waiting(sequence, from + n * 2, 1), old.load_waiting(sequence, from + n * 2, 1));
@@ -329,7 +329,7 @@ fn refusals_leave_both_as_they_were() {
             assert_eq!(new.is_available(block), old.is_available(block), "{block}");
         }
     };
-    let (mut new, mut old) = (Space::new(100), Plain { total: 100, ..Plain::default() });
+    let (mut new, mut old) = (Space::new(0..100), Plain { total: 100, ..Plain::default() });
     macro_rules! both {
         ($call:ident($($a:expr),*)) => {{
             let (a, b) = (new.$call($($a),*), old.$call($($a),*));

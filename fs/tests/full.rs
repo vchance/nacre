@@ -7,7 +7,7 @@ mod common;
 
 use common::{options, pattern, sound};
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{DATA_FIRST, RootRecord, SLOTS};
+use nacre_fs::format::{DATA_FIRST, RootRecord, SLOTS, UNIT};
 use nacre_fs::*;
 
 fn put(fs: &mut Fs<MemDevice>, name: &str, bytes: usize) -> Result<(), Error> {
@@ -56,42 +56,38 @@ fn a_full_pool_opened_again_at_every_fill_level() {
             fs = again(&fs);
             let before = fs.info().sequence;
             fs.checkpoint().unwrap_or_else(|e| panic!("{context}: {e:?}"));
-            assert!(fs.info().sequence > before && !fs.durable_pending(), "{context}");
+            assert!(fs.info().sequence == before && !fs.durable_pending(), "{context}");
             sound(&mut fs).unwrap_or_else(|e| panic!("{context}: {e}"));
         }
     }
     assert!(levels > 20, "{levels}");
 }
 
-/// A data area with no room for a tree at all: the opening's root is a copy of
-/// the one read. It is written all the same, and it is not a checkpoint of
-/// trees ([`Fs::checkpointed`]).
+/// Taking a pool over writes root slots and no block of the data area, so that
+/// a pool without a free block can be taken over and said to be durable. It is
+/// not a checkpoint ([`Fs::checkpointed`]), and is done once.
 #[test]
-fn a_pool_with_no_room_for_a_tree_writes_a_copy_of_its_root() {
-    // Pins take no account of space: as many as leave the pool tree nowhere
-    // to be written again.
-    let mut fs = (131..).find_map(|blocks| Fs::format(MemDevice::new(blocks), options()).ok()).unwrap();
-    let head = fs.head();
-    let mut found = None;
-    for n in 0..2000 {
-        if fs.pin(&format!("{n:0200}"), head).and_then(|()| fs.checkpoint()).is_err() {
-            break;
-        }
-        let mut reopened = again(&fs);
-        if reopened.checkpoint().is_ok() && reopened.checkpointed() == 0 {
-            found = Some((n, again(&fs)));
-            break;
-        }
+fn a_pool_is_taken_over_without_a_block_of_the_data_area() {
+    let mut fs = Fs::format(MemDevice::new(384), options()).unwrap();
+    let mut n = 0;
+    while put(&mut fs, &format!("s{n}"), BLOCK).is_ok() {
+        n += 1;
     }
-    let (n, mut fs) = found.expect("a pool with no room for a tree");
-    println!("after {n} pins");
+    let image = fs.device().image().to_vec();
+    let mut fs = again(&fs);
+    assert!(fs.durable_pending() && fs.device().image() == &image[..]);
     let before = fs.info();
     fs.checkpoint().unwrap();
-    let after = fs.info();
-    assert_eq!(fs.checkpointed(), 0);
-    assert_eq!((after.sequence, after.free_blocks), (before.sequence + 1, before.free_blocks));
     assert!(!fs.durable_pending());
+    // What was due was counted as free before, and is.
+    assert_eq!((fs.info(), fs.checkpointed()), (before, 0));
+    let data = DATA_FIRST as usize * BLOCK..(384 - DATA_FIRST as usize) * BLOCK;
+    let after = fs.device().image().to_vec();
+    assert!(after[data.clone()] == image[data] && after != image);
+    assert_eq!(fs.written().total(), 18 * BLOCK as u64);
     sound(&mut fs).unwrap();
+    fs.checkpoint().unwrap();
+    assert!(fs.device().image() == &after[..]);
 }
 
 /// The root in the newest slot with a damaged tree: what a pool that was only
@@ -107,7 +103,7 @@ fn quiet_openings_leave_an_older_tree_to_step_back_to() {
         let slot = 1 + (newest % SLOTS) as usize;
         let root = RootRecord::decode(&image[slot * BLOCK..][..BLOCK], true).unwrap().unwrap();
         assert_eq!(root.sequence, newest);
-        image[(DATA_FIRST + root.tree.address) as usize * BLOCK + 9] ^= 1;
+        image[(DATA_FIRST + root.tree.address - UNIT) as usize * BLOCK + 9] ^= 1;
         let context = format!("{quiet} quiet openings");
         let refused = Fs::open(MemDevice::from_image(image.clone()), OpenOptions::default());
         assert!(matches!(refused, Err(Error::OlderRoot { readable, .. }) if readable + 1 == newest), "{context}: {:?}", refused.err());

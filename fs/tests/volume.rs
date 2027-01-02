@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use common::{fresh, options, pattern, sound, stamp, with};
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{self, Geometry, Label, RootRecord, SLOTS};
+use nacre_fs::format::{self, Geometry, Items, Label, NodeImage, PartEntry, PartTable, RootRecord, SLOTS, VolumeRecord};
+use nacre_fs::rings::Why;
 use nacre_fs::*;
 
 fn file<D: BlockDevice>(fs: &mut Fs<D>, name: &str, bytes: &[u8]) -> Result<Handle, Error> {
@@ -257,16 +258,21 @@ fn retention_needs_a_confirmed_clock_and_takes_a_share() {
 fn a_file_without_history_keeps_only_what_it_holds_now() {
     let mut fs = fresh(1024);
     let root = fs.root();
-    let features = |fs: &Fs<MemDevice>| {
+    // The volume record, from the pool tree's root, which is a leaf while the
+    // pool is this small.
+    let flags = |fs: &Fs<MemDevice>| {
         let image = fs.device().image();
         let geo = Geometry::new(1024).unwrap();
-        (0..SLOTS)
+        let root = (0..SLOTS)
             .filter_map(|slot| RootRecord::decode(&image[geo.slot(0, slot) as usize * BLOCK..][..BLOCK], true).ok().flatten())
             .max_by_key(|r| r.sequence)
-            .unwrap()
-            .features
+            .unwrap();
+        let node = NodeImage::decode(&image[geo.device_block(root.tree.address) as usize * BLOCK..][..format::NODE]).unwrap();
+        let Items::Leaf(items) = node.items else { panic!("not a leaf") };
+        let (_, record) = items.iter().find(|(key, _)| key[0] == format::table::VOLUME).unwrap();
+        VolumeRecord::decode(record).unwrap().flags
     };
-    assert_eq!(features(&fs), [0, 0, 0]);
+    assert_eq!(flags(&fs), 0);
     let (log, kept) = with(&mut fs, Durability::Durable, |fs, t| {
         let log = fs.create_file_flagged(t, &root, "log", 12, FileFlags::NO_HISTORY)?;
         let kept = fs.create_file_with(t, &root, "kept", 12)?;
@@ -279,7 +285,7 @@ fn a_file_without_history_keeps_only_what_it_holds_now() {
     .unwrap();
     let first = fs.head();
     // The pool says it has marked files from the checkpoint that holds one.
-    assert_eq!(features(&fs), [0, 0, format::FEATURE_FILE_FLAGS]);
+    assert_eq!(flags(&fs), format::VOLUME_MARKED);
     assert_eq!(fs.stat(None, &log).unwrap().flags, FileFlags::NO_HISTORY);
     assert_eq!(fs.stat(None, &kept).unwrap().flags, FileFlags::NONE);
     assert_eq!(fs.read(None, &log, 0, 100).unwrap(), b"first line");
@@ -607,48 +613,50 @@ fn with_root(image: &[u8], change: impl Fn(&mut RootRecord)) -> Vec<u8> {
 }
 
 #[test]
-fn versions_and_feature_flags() {
+fn versions_and_pools_of_more_parts() {
     let mut fs = fresh(512);
     file(&mut fs, "f", b"one").unwrap();
     file(&mut fs, "f", b"two").unwrap();
     let image = fs.into_device().into_image();
     let open = |image: Vec<u8>, read_only: bool| Fs::open(MemDevice::from_image(image), OpenOptions { read_only, ..OpenOptions::default() });
-
-    // An unknown feature that may be ignored: opens, and the flag survives
-    // the next checkpoint.
-    let mut fs = open(with_root(&image, |r| r.features[0] = 1 << 40), false).unwrap();
-    assert!(!fs.info().read_only);
-    file(&mut fs, "f", b"three").unwrap();
-    let after = fs.into_device().into_image();
-    let kept = with_root(&after, |_| {});
-    assert!(kept == after);
     let geo = Geometry::new(512).unwrap();
-    let newest = (0..SLOTS)
-        .filter_map(|slot| {
-            let at = geo.slot(0, slot) as usize * BLOCK;
-            RootRecord::decode(&after[at..at + BLOCK], true).ok().flatten()
-        })
-        .max_by_key(|r| r.sequence)
-        .unwrap();
-    assert_eq!(newest.features[0], 1 << 40);
 
-    // One that allows reading only: the pool is read-only whatever was asked.
-    let mut fs = open(with_root(&image, |r| r.features[1] = 2), false).unwrap();
-    assert!(fs.info().read_only);
+    for read_only in [false, true] {
+        // A root of another version: refused, read-only too, and the older
+        // root is NOT used instead.
+        for version in [1, 2, 4, 9] {
+            assert_eq!(open(with_root(&image, |r| r.version = version), read_only).err(), Some(Error::Version(version)));
+        }
+        // A second part, here or left out of the pool; and blocks that were
+        // moved, which a pool has that gave up a part.
+        let second = |state| PartEntry { id: [3; 16], first: 2 * format::UNIT, blocks: 1000, held: 0, state };
+        for state in [format::PartState::InUse, format::PartState::Leaving, format::PartState::Out] {
+            let joined = with_root(&image, |r| {
+                r.parts = PartTable::of(&[r.parts[0], second(state)]).unwrap();
+                r.next_first = 3 * format::UNIT;
+            });
+            assert_eq!(open(joined, read_only).err(), Some(Error::Parts), "{state:?}");
+        }
+        assert_eq!(open(with_root(&image, |r| r.moved = 1), read_only).err(), Some(Error::Parts));
+        assert_eq!(open(with_root(&image, |r| r.moved_entries = 1), read_only).err(), Some(Error::Parts));
+    }
+
+    // The rings do not say which root counts: two different records of one
+    // number. It can be read, and not even a roll-back chooses.
+    let mut two = image.clone();
+    let other = with_root(&image, |r| r.epoch += 1);
+    let at = geo.slot(0, 0) as usize * BLOCK..(geo.slot(0, 0) + SLOTS) as usize * BLOCK;
+    two[at.clone()].copy_from_slice(&other[at]);
+    let unsure = Error::Unsure(Why::TwoNewest);
+    assert_eq!(open(two.clone(), false).err(), Some(unsure));
+    let back = OpenOptions { allow_rollback: true, ..OpenOptions::default() };
+    assert_eq!(Fs::open(MemDevice::from_image(two.clone()), back).err(), Some(unsure));
+    let mut fs = open(two, true).unwrap();
+    assert_eq!(fs.info().unsure, Some(Why::TwoNewest));
     let root = fs.root();
     let f = fs.lookup(None, &root, "f").unwrap();
     assert_eq!(fs.read(None, &f, 0, 9).unwrap(), b"two");
     assert_eq!(fs.checkpoint(), Err(Error::ReadOnly));
-
-    // One that must be understood: refused, read-only too, and the older
-    // root that lacks the flag is NOT used instead.
-    for read_only in [false, true] {
-        assert_eq!(open(with_root(&image, |r| r.features[2] = 1 << 7), read_only).err(), Some(Error::Feature(1 << 7)));
-        // Version 2, whose code is gone, and one to come.
-        for version in [2, 9] {
-            assert_eq!(open(with_root(&image, |r| r.version = version), read_only).err(), Some(Error::Version(version)));
-        }
-    }
 
     // The label's version.
     let mut labelled = image.clone();
@@ -845,9 +853,9 @@ fn golden_image() {
     assert!(image == make(), "format and commit are not deterministic");
     let hash = nacre_fs::blake3::hash(&image);
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/golden-v1.txt");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/golden-v3.txt");
     // The image as its blocks that are not zero, in hexadecimal.
-    let mut text = format!("# nacre-fs format version 1: a 256-block pool; blocks not listed are zero.\n# BLAKE3 of the whole image: {hex}\n");
+    let mut text = format!("# nacre-fs format version 3: a 256-block pool; blocks not listed are zero.\n# BLAKE3 of the whole image: {hex}\n");
     for (number, block) in image.chunks(BLOCK).enumerate() {
         if block.iter().any(|&b| b != 0) {
             let used = block.len() - block.iter().rev().take_while(|&&b| b == 0).count();
@@ -857,8 +865,10 @@ fn golden_image() {
     }
     if std::env::var_os("NACRE_FS_BLESS").is_some() {
         std::fs::write(path, &text).unwrap();
+        // For a machine that can only print.
+        println!("{text}");
     }
-    let golden = std::fs::read_to_string(path).expect("tests/data/golden-v1.txt (NACRE_FS_BLESS=1 writes it)");
+    let golden = std::fs::read_to_string(path).expect("tests/data/golden-v3.txt (NACRE_FS_BLESS=1 writes it)");
     assert!(golden == text, "the bytes of a new pool changed: this is a format change (docs/filesystem-format.md)");
 
     // And the checked-in bytes, not the ones just made, open and read.

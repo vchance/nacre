@@ -99,7 +99,7 @@ fn a_note_changes_nothing_but_the_note_of_a_record() {
     let (bare, bare_label) = made(TimeKind::Unknown);
     assert_eq!(noted_label, bare_label);
     assert_eq!((noted.sequence, noted.stamp, noted.note.as_str(), bare.note.as_str()), (bare.sequence, bare.stamp, "time=hw", ""));
-    // The decoder of a record as every build has had it: the note's length at 240 and its bytes after.
+    // The note's length is at 248 and its bytes after.
     let record = nacre_fs::format::CommitRecord {
         tree: nacre_fs::format::Pointer { address: 7, length: 4096, hash: [2; 32], birth: 1, kind: 1, level: 0 },
         sequence: 2,
@@ -111,7 +111,7 @@ fn a_note_changes_nothing_but_the_note_of_a_record() {
     };
     let with = record.encode();
     let without = nacre_fs::format::CommitRecord { note: String::new(), ..record }.encode();
-    assert_eq!((with.len(), without.len()), (249, 242));
-    assert_eq!(with[..240], without[..240]);
-    assert_eq!(&with[240..], b"\x07\0time=hw");
+    assert_eq!((with.len(), without.len()), (257, 250));
+    assert_eq!(with[..248], without[..248]);
+    assert_eq!(&with[248..], b"\x07\0time=hw");
 }

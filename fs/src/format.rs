@@ -1,8 +1,6 @@
 //! The on-disk format: `docs/filesystem-format.md` as code.
 //!
-//! It is version 1, whose text is that document at `2002ee88`; version 3, which
-//! the document describes now, takes its place next. Every decoder takes bytes
-//! that may be anything. None panics, none
+//! Every decoder takes bytes that may be anything. None panics, none
 //! reads outside its input, and each refuses what the format note's section
 //! 13 says a reader must refuse.
 
@@ -14,9 +12,10 @@ use alloc::vec::Vec;
 use crate::Error;
 use crate::blake3;
 pub use crate::device::{BLOCK, SECTOR};
+use crate::rings::{self, PartId};
 
 /// The format version this code reads and writes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 /// Bytes in a tree node.
 pub const NODE: usize = 16384;
 /// Blocks in a tree node.
@@ -43,8 +42,17 @@ pub const CHUNK_SHIFT_MIN: u8 = 12;
 pub const CHUNK_SHIFT_MAX: u8 = 20;
 /// See `CHUNK_SHIFT_MIN`.
 pub const CHUNK_SHIFT_DEFAULT: u8 = 17;
-/// The smallest device, in blocks.
+/// The smallest part, in blocks.
 pub const MIN_BLOCKS: u64 = 256;
+/// First addresses of parts are multiples of this: 64 MiB, in blocks.
+pub const UNIT: u64 = 16384;
+/// Every first address stays below this.
+pub const ADDRESS_END: u64 = 1 << 62;
+/// The most parts a pool has, those that leave it among them. The record has
+/// room for [`PARTS_ROOM`].
+pub const PARTS_MOST: usize = 4;
+/// Entries of the table of parts.
+pub const PARTS_ROOM: usize = 16;
 /// Blocks before the data area: a label and ring A.
 pub const DATA_FIRST: u64 = 1 + SLOTS;
 /// Blocks that are not the data area.
@@ -54,16 +62,10 @@ pub const FILE_MAX: u64 = 1 << 62;
 
 /// `EXPERIMENTAL`, in the flags of the label and of the root record.
 pub const FLAG_EXPERIMENTAL: u32 = 1;
-/// The feature bits this code knows, in each class. None in version 1.
-pub const KNOWN_COMPAT: u64 = 0;
-/// See `KNOWN_COMPAT`.
-pub const KNOWN_RO_COMPAT: u64 = 0;
-/// See `KNOWN_COMPAT`.
-pub const KNOWN_INCOMPAT: u64 = FEATURE_FILE_FLAGS;
-/// The `incompat` feature "file flags": some object record carries
-/// `OBJECT_NO_HISTORY` or `OBJECT_NEVER_PURGE` (format note, section 6.1).
-/// Set in the root record from the first checkpoint that holds such a file.
-pub const FEATURE_FILE_FLAGS: u64 = 1;
+/// In the flags of the volume record: some object record carries
+/// `OBJECT_NO_HISTORY` or `OBJECT_NEVER_PURGE` (format note, 5.1 and 6.1). Set
+/// from the first checkpoint that holds such a file, and never taken away.
+pub const VOLUME_MARKED: u32 = 1;
 
 /// The hash algorithm id of BLAKE3-256.
 pub const HASH_BLAKE3: u8 = 1;
@@ -78,15 +80,18 @@ pub const TREE_VOLUME: u8 = 2;
 
 /// The first eight bytes of a label block. The NVMe zeroing stick refuses a
 /// window that starts with them at either end (`docs/design-nvme.md` section 15).
-pub const LABEL_MAGIC: [u8; 8] = *b"NacreFS\0";
-const ROOT_MAGIC: [u8; 8] = *b"NacreRT\0";
+pub const LABEL_MAGIC: [u8; 8] = *b"PearlLB\0";
+const ROOT_MAGIC: [u8; 8] = *b"PearlRT\0";
 const NODE_MAGIC: [u8; 4] = *b"NCRN";
-/// Bytes of a label.
-pub const LABEL_LEN: usize = 256;
-/// Bytes of a root record.
-pub const ROOT_LEN: usize = 512;
+/// Where the hash of a label or a root record is: over all before it, to the
+/// end of the block.
+pub const SEAL: usize = BLOCK - 32;
+/// Where a root record's table of parts is.
+pub const ROOT_PARTS: usize = 1024;
+/// Bytes of an entry of it.
+pub const PART_LEN: usize = 64;
 /// Bytes of a pointer.
-pub const POINTER_LEN: usize = 88;
+pub const POINTER_LEN: usize = 96;
 /// Bytes of a node's header.
 pub const NODE_HEADER: usize = 32;
 /// Wall-clock seconds that mean "unknown".
@@ -174,7 +179,7 @@ impl Pointer {
         (u64::from(self.length)).div_ceil(BLOCK as u64)
     }
 
-    /// The 88 bytes.
+    /// The 96 bytes.
     pub fn encode(&self) -> [u8; POINTER_LEN] {
         let mut out = [0; POINTER_LEN];
         out[0..8].copy_from_slice(&self.address.to_le_bytes());
@@ -182,13 +187,13 @@ impl Pointer {
         out[12..16].copy_from_slice(&self.length.to_le_bytes());
         out[16..48].copy_from_slice(&self.hash);
         out[48..56].copy_from_slice(&self.birth.to_le_bytes());
-        out[80] = HASH_BLAKE3;
-        out[82] = self.kind;
-        out[83] = self.level;
+        out[88] = HASH_BLAKE3;
+        out[90] = self.kind;
+        out[91] = self.level;
         out
     }
 
-    /// Reads a pointer, refusing what version 1 does not write.
+    /// Reads a pointer, refusing what this version does not write.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(bytes, "pointer");
         let address = r.u64()?;
@@ -196,7 +201,8 @@ impl Pointer {
         let logical = r.u32()?;
         let hash = r.array()?;
         let birth = r.u64()?;
-        r.zeros(24)?;
+        // The nonce, and the address of a second copy.
+        r.zeros(32)?;
         let algorithm = r.u8()?;
         let compression = r.u8()?;
         let kind = r.u8()?;
@@ -226,25 +232,39 @@ impl Pointer {
     }
 }
 
-/// Where things are on a device of a given size (format note, section 2).
+/// Where things are on a part of a given size, and which addresses it has
+/// (format note, section 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
-    /// Device blocks the pool uses.
+    /// The part's blocks that the pool uses.
     pub blocks: u64,
+    /// Its first address.
+    pub first: u64,
 }
 
 impl Geometry {
-    /// The geometry of a device of `blocks` blocks, if it is large enough.
+    /// The geometry of a pool's first part, of `blocks` blocks, if that is
+    /// enough.
     pub fn new(blocks: u64) -> Option<Self> {
-        (blocks >= MIN_BLOCKS && blocks < u64::MAX / BLOCK as u64).then_some(Self { blocks })
+        (MIN_BLOCKS..ADDRESS_END / BLOCK as u64).contains(&blocks).then_some(Self { blocks, first: UNIT })
     }
     /// Blocks in the data area.
     pub fn data_blocks(&self) -> u64 {
         self.blocks - OVERHEAD
     }
-    /// The device block of a virtual address.
+    /// The part's addresses.
+    pub fn addresses(&self) -> core::ops::Range<u64> {
+        self.first..self.first + self.data_blocks()
+    }
+    /// The part's block that is the own place of `address`, which must be one
+    /// of the part's.
     pub fn device_block(&self, address: u64) -> u64 {
-        DATA_FIRST + address
+        DATA_FIRST + (address - self.first)
+    }
+    /// The first address a part that joins after this one gets: with one at
+    /// least between them that is nobody's.
+    pub fn next_first(&self) -> u64 {
+        (self.addresses().end + 1).next_multiple_of(UNIT)
     }
     /// The device block of a slot of ring 0 (A) or 1 (B).
     pub fn slot(&self, ring: usize, slot: u64) -> u64 {
@@ -256,16 +276,35 @@ impl Geometry {
     }
 }
 
+/// Hashes a block that is hashed whole.
+fn seal(block: &mut [u8]) {
+    let hash = blake3::hash(&block[..SEAL]);
+    block[SEAL..].copy_from_slice(&hash);
+}
+
+fn sealed(block: &[u8]) -> bool {
+    blake3::hash(&block[..SEAL])[..] == block[SEAL..]
+}
+
+/// The identifier of a new pool's first part. Those of parts that join are
+/// their caller's to draw.
+pub fn first_part(pool: &[u8; 16]) -> PartId {
+    let hash = blake3::hash(&[&b"the first part of pool "[..], pool].concat());
+    let mut out = [0; 16];
+    out.copy_from_slice(&hash[..16]);
+    out
+}
+
 /// The label (format note, 2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Label {
     /// Format version.
     pub version: u32,
-    /// Feature flags: ignorable, read-only if unknown, refuse if unknown.
-    pub features: [u64; 3],
     /// The pool's identifier.
     pub pool: [u8; 16],
-    /// Device blocks.
+    /// This part's identifier.
+    pub part: PartId,
+    /// The part's blocks.
     pub blocks: u64,
     /// Flags (`FLAG_EXPERIMENTAL`).
     pub flags: u32,
@@ -277,23 +316,15 @@ impl Label {
         let mut out = vec![0; BLOCK];
         out[0..8].copy_from_slice(&LABEL_MAGIC);
         out[8..12].copy_from_slice(&self.version.to_le_bytes());
-        out[12..16].copy_from_slice(&(LABEL_LEN as u32).to_le_bytes());
-        for (i, f) in self.features.iter().enumerate() {
-            out[16 + 8 * i..24 + 8 * i].copy_from_slice(&f.to_le_bytes());
-        }
-        out[40..56].copy_from_slice(&self.pool);
-        out[56..64].copy_from_slice(&self.blocks.to_le_bytes());
-        out[64..68].copy_from_slice(&(BLOCK as u32).to_le_bytes());
-        out[68..72].copy_from_slice(&(NODE as u32).to_le_bytes());
-        out[72..76].copy_from_slice(&(SLOTS as u32).to_le_bytes());
-        out[76..80].copy_from_slice(&u32::from(HASH_BLAKE3).to_le_bytes());
-        out[80..88].copy_from_slice(&1u64.to_le_bytes());
-        out[88..96].copy_from_slice(&self.blocks.wrapping_sub(DATA_FIRST).to_le_bytes());
-        out[96..104].copy_from_slice(&DATA_FIRST.to_le_bytes());
-        out[104..112].copy_from_slice(&self.blocks.wrapping_sub(OVERHEAD).to_le_bytes());
-        out[112..116].copy_from_slice(&self.flags.to_le_bytes());
-        let hash = blake3::hash(&out[..224]);
-        out[224..256].copy_from_slice(&hash);
+        out[12..16].copy_from_slice(&self.flags.to_le_bytes());
+        out[16..32].copy_from_slice(&self.pool);
+        out[32..48].copy_from_slice(&self.part);
+        out[48..56].copy_from_slice(&self.blocks.to_le_bytes());
+        out[56..60].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        out[60..64].copy_from_slice(&(NODE as u32).to_le_bytes());
+        out[64..68].copy_from_slice(&(SLOTS as u32).to_le_bytes());
+        out[68..72].copy_from_slice(&u32::from(HASH_BLAKE3).to_le_bytes());
+        seal(&mut out);
         out
     }
 
@@ -301,36 +332,33 @@ impl Label {
     /// magic or the hash is wrong; `Version` for a version this code does not
     /// know.
     pub fn decode(block: &[u8]) -> Result<Self, Error> {
-        let Some(bytes) = block.get(..LABEL_LEN) else {
+        let Some(bytes) = block.get(..BLOCK) else {
             return Err(Error::NotFormatted);
         };
-        if bytes[0..8] != LABEL_MAGIC || blake3::hash(&bytes[..224])[..] != bytes[224..256] {
+        if bytes[0..8] != LABEL_MAGIC || !sealed(bytes) {
             return Err(Error::NotFormatted);
         }
-        let mut r = Reader::new(&bytes[8..224], "label");
+        let mut r = Reader::new(&bytes[8..SEAL], "label");
         let version = r.u32()?;
         if version != VERSION {
             return Err(Error::Version(version));
         }
-        let length = r.u32()?;
-        let features = [r.u64()?, r.u64()?, r.u64()?];
+        let flags = r.u32()?;
         let pool = r.array()?;
+        let part = r.array()?;
         let blocks = r.u64()?;
         let sizes = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
-        let places = [r.u64()?, r.u64()?, r.u64()?, r.u64()?];
-        let flags = r.u32()?;
-        r.zeros(108)?;
+        r.zeros(SEAL - 72)?;
         let label = Self {
             version,
-            features,
             pool,
+            part,
             blocks,
             flags,
         };
         let right = Geometry::new(blocks).is_some()
-            && length == LABEL_LEN as u32
+            && part != [0; 16]
             && sizes == [BLOCK as u32, NODE as u32, SLOTS as u32, u32::from(HASH_BLAKE3)]
-            && places == [1, blocks.wrapping_sub(DATA_FIRST), DATA_FIRST, blocks.wrapping_sub(OVERHEAD)]
             && flags & !FLAG_EXPERIMENTAL == 0;
         if !right {
             return corrupt("label");
@@ -459,6 +487,118 @@ fn wall_decode(raw: u64) -> Option<i64> {
     Some(raw as i64).filter(|&w| w != NO_WALL)
 }
 
+/// What a pool does with one of its parts (format note, 2.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartState {
+    /// It gets new blocks.
+    #[default]
+    InUse = 1,
+    /// Nothing new is written to it, and what it holds is moved.
+    Leaving = 2,
+    /// It holds nothing any more.
+    Emptied = 3,
+    /// It gets no root record, and is not needed.
+    Out = 4,
+}
+
+/// An entry of the table of parts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartEntry {
+    /// The part's identifier, as in its label.
+    pub id: PartId,
+    /// Its first address.
+    pub first: u64,
+    /// Blocks of its data area.
+    pub blocks: u64,
+    /// Addresses of it that are in the moved table.
+    pub held: u64,
+    /// What is done with it.
+    pub state: PartState,
+}
+
+/// The table of parts: one to [`PARTS_MOST`], in the order of their first
+/// addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartTable {
+    entries: [PartEntry; PARTS_MOST],
+    count: usize,
+}
+
+impl core::ops::Deref for PartTable {
+    type Target = [PartEntry];
+    fn deref(&self) -> &[PartEntry] {
+        &self.entries[..self.count]
+    }
+}
+
+impl PartTable {
+    /// The table with these entries, whatever they say; `None` if they are too
+    /// many.
+    pub fn of(parts: &[PartEntry]) -> Option<Self> {
+        let mut entries = [PartEntry::default(); PARTS_MOST];
+        entries.get_mut(..parts.len())?.copy_from_slice(parts);
+        Some(Self { entries, count: parts.len() })
+    }
+
+    /// The table of a pool of one part.
+    pub fn one(id: PartId, geometry: &Geometry) -> Self {
+        let only = PartEntry { id, first: geometry.first, blocks: geometry.data_blocks(), held: 0, state: PartState::InUse };
+        let mut entries = [PartEntry::default(); PARTS_MOST];
+        entries[0] = only;
+        Self { entries, count: 1 }
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        for (part, out) in self.iter().zip(out.chunks_exact_mut(PART_LEN)) {
+            out[0..16].copy_from_slice(&part.id);
+            out[16..24].copy_from_slice(&part.first.to_le_bytes());
+            out[24..32].copy_from_slice(&part.blocks.to_le_bytes());
+            out[32..40].copy_from_slice(&part.held.to_le_bytes());
+            out[40] = part.state as u8;
+        }
+    }
+
+    /// Reads the table of a pool that gives out `next` as its next first
+    /// address, refusing what the format note's section 13 says.
+    fn decode(bytes: &[u8], next: u64) -> Result<Self, Error> {
+        let mut table = Self { entries: [PartEntry::default(); PARTS_MOST], count: 0 };
+        // The first address the next entry may have.
+        let mut from = UNIT;
+        for entry in bytes.chunks_exact(PART_LEN).take_while(|entry| entry.iter().any(|&b| b != 0)) {
+            let mut r = Reader::new(entry, "table of parts");
+            let (id, first, blocks, held): (PartId, u64, u64, u64) = (r.array()?, r.u64()?, r.u64()?, r.u64()?);
+            let state = match r.u8()? {
+                1 => PartState::InUse,
+                2 => PartState::Leaving,
+                3 => PartState::Emptied,
+                4 => PartState::Out,
+                _ => return corrupt("table of parts"),
+            };
+            r.zeros(23)?;
+            let end = first.checked_add(blocks).filter(|&end| end < ADDRESS_END);
+            let right = table.count < PARTS_MOST
+                && id != [0; 16]
+                && table.iter().all(|other| other.id != id)
+                && first >= from
+                && first % UNIT == 0
+                && blocks >= MIN_BLOCKS - OVERHEAD
+                && held <= blocks;
+            let (true, Some(end)) = (right, end) else {
+                return corrupt("table of parts");
+            };
+            from = end + 1;
+            table.entries[table.count] = PartEntry { id, first, blocks, held, state };
+            table.count += 1;
+        }
+        let used = table.iter().filter(|part| part.state == PartState::InUse).count();
+        let rest = &bytes[table.count * PART_LEN..];
+        if used == 0 || table.count > used + 1 || next < from || next % UNIT != 0 || next >= ADDRESS_END || rest.iter().any(|&b| b != 0) {
+            return corrupt("table of parts");
+        }
+        Ok(table)
+    }
+}
+
 /// The root record (format note, 2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootRecord {
@@ -466,8 +606,6 @@ pub struct RootRecord {
     pub version: u32,
     /// Flags (`FLAG_EXPERIMENTAL`).
     pub flags: u32,
-    /// Feature flags.
-    pub features: [u64; 3],
     /// The pool's identifier.
     pub pool: [u8; 16],
     /// The checkpoint's sequence number.
@@ -480,8 +618,25 @@ pub struct RootRecord {
     pub free: u64,
     /// Blocks waiting for reuse after this checkpoint.
     pub waiting: u64,
+    /// Blocks that lie elsewhere than at their own addresses.
+    pub moved: u64,
+    /// Entries of the moved table.
+    pub moved_entries: u64,
+    /// The first address of the next part to join.
+    pub next_first: u64,
     /// When it was written.
     pub stamp: Stamp,
+    /// The pool's parts.
+    pub parts: PartTable,
+}
+
+impl rings::Record for RootRecord {
+    fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    fn named(&self) -> Vec<PartId> {
+        self.parts.iter().filter(|part| part.state != PartState::Out).map(|part| part.id).collect()
+    }
 }
 
 impl RootRecord {
@@ -491,20 +646,20 @@ impl RootRecord {
         out[0..8].copy_from_slice(&ROOT_MAGIC);
         out[8..12].copy_from_slice(&self.version.to_le_bytes());
         out[12..16].copy_from_slice(&self.flags.to_le_bytes());
-        for (i, f) in self.features.iter().enumerate() {
-            out[16 + 8 * i..24 + 8 * i].copy_from_slice(&f.to_le_bytes());
-        }
-        out[40..56].copy_from_slice(&self.pool);
-        out[56..64].copy_from_slice(&self.sequence.to_le_bytes());
-        out[64..72].copy_from_slice(&self.epoch.to_le_bytes());
-        out[72..160].copy_from_slice(&self.tree.encode());
-        out[160..168].copy_from_slice(&self.free.to_le_bytes());
-        out[168..176].copy_from_slice(&self.waiting.to_le_bytes());
-        out[176..192].copy_from_slice(&self.stamp.boot);
-        out[192..200].copy_from_slice(&self.stamp.monotonic.to_le_bytes());
-        out[200..208].copy_from_slice(&wall_encode(self.stamp.wall));
-        let hash = blake3::hash(&out[..480]);
-        out[480..512].copy_from_slice(&hash);
+        out[16..32].copy_from_slice(&self.pool);
+        out[32..40].copy_from_slice(&self.sequence.to_le_bytes());
+        out[40..48].copy_from_slice(&self.epoch.to_le_bytes());
+        out[48..144].copy_from_slice(&self.tree.encode());
+        out[144..152].copy_from_slice(&self.free.to_le_bytes());
+        out[152..160].copy_from_slice(&self.waiting.to_le_bytes());
+        out[160..168].copy_from_slice(&self.moved.to_le_bytes());
+        out[168..176].copy_from_slice(&self.moved_entries.to_le_bytes());
+        out[176..184].copy_from_slice(&self.next_first.to_le_bytes());
+        out[192..208].copy_from_slice(&self.stamp.boot);
+        out[208..216].copy_from_slice(&self.stamp.monotonic.to_le_bytes());
+        out[216..224].copy_from_slice(&wall_encode(self.stamp.wall));
+        self.parts.encode(&mut out[ROOT_PARTS..ROOT_PARTS + PARTS_ROOM * PART_LEN]);
+        seal(&mut out);
         out
     }
 
@@ -512,47 +667,55 @@ impl RootRecord {
     /// holds no record (wrong magic or hash: empty, torn or stale); an error
     /// when it holds one this code must not use.
     pub fn decode(block: &[u8], check_hash: bool) -> Result<Option<Self>, Error> {
-        let Some(bytes) = block.get(..ROOT_LEN) else {
+        let Some(bytes) = block.get(..BLOCK) else {
             return Ok(None);
         };
         if bytes[0..8] != ROOT_MAGIC {
             return Ok(None);
         }
-        if check_hash && blake3::hash(&bytes[..480])[..] != bytes[480..512] {
+        if check_hash && !sealed(bytes) {
             return Ok(None);
         }
-        let mut r = Reader::new(&bytes[8..480], "root record");
+        let mut r = Reader::new(&bytes[8..SEAL], "root record");
         let version = r.u32()?;
         if version != VERSION {
             return Err(Error::Version(version));
         }
         let flags = r.u32()?;
-        let features = [r.u64()?, r.u64()?, r.u64()?];
         let pool = r.array()?;
         let sequence = r.u64()?;
         let epoch = r.u64()?;
         let tree = Pointer::decode(r.take(POINTER_LEN)?)?;
         let free = r.u64()?;
         let waiting = r.u64()?;
+        let moved = r.u64()?;
+        let moved_entries = r.u64()?;
+        let next_first = r.u64()?;
+        r.zeros(8)?;
         let boot = r.array()?;
         let monotonic = r.u64()?;
         let wall = wall_decode(r.u64()?);
-        r.zeros(240)?;
-        r.zeros(32)?;
+        r.zeros(ROOT_PARTS - 224)?;
+        let parts = PartTable::decode(r.take(PARTS_ROOM * PART_LEN)?, next_first)?;
+        // To the hash, the MAC among it.
+        r.zeros(SEAL - ROOT_PARTS - PARTS_ROOM * PART_LEN)?;
         if flags & !FLAG_EXPERIMENTAL != 0 || sequence == 0 || tree.kind != KIND_NODE {
             return corrupt("root record");
         }
         Ok(Some(Self {
             version,
             flags,
-            features,
             pool,
             sequence,
             epoch,
             tree,
             free,
             waiting,
+            moved,
+            moved_entries,
+            next_first,
             stamp: Stamp { boot, monotonic, wall },
+            parts,
         }))
     }
 }
@@ -595,6 +758,8 @@ impl Retention {
 /// The volume record (format note, 5.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VolumeRecord {
+    /// Flags ([`VOLUME_MARKED`]).
+    pub flags: u32,
     /// The root directory's object id.
     pub root: u64,
     /// The next object id to hand out.
@@ -614,7 +779,8 @@ pub struct VolumeRecord {
 impl VolumeRecord {
     /// The record's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![0; 128];
+        let mut out = vec![0; 144];
+        out[0..4].copy_from_slice(&self.flags.to_le_bytes());
         out[8..16].copy_from_slice(&self.root.to_le_bytes());
         out[16..24].copy_from_slice(&self.next_object.to_le_bytes());
         out[24..32].copy_from_slice(&self.head.to_le_bytes());
@@ -631,7 +797,8 @@ impl VolumeRecord {
     /// Reads a record.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(bytes, "volume record");
-        r.zeros(8)?;
+        let flags = r.u32()?;
+        r.zeros(4)?;
         let root = r.u64()?;
         let next_object = r.u64()?;
         let head = r.u64()?;
@@ -644,15 +811,16 @@ impl VolumeRecord {
                 interval: r.u64()?,
             };
         }
-        r.zeros(16)?;
+        r.zeros(32)?;
         let name = r.rest();
         let Ok(name) = core::str::from_utf8(name) else {
             return corrupt("volume record");
         };
-        if name.len() > NAME_MAX || root != 1 || next_object <= root {
+        if name.len() > NAME_MAX || root != 1 || next_object <= root || flags & !VOLUME_MARKED != 0 {
             return corrupt("volume record");
         }
         Ok(Self {
+            flags,
             root,
             next_object,
             head,
@@ -686,16 +854,16 @@ pub struct CommitRecord {
 impl CommitRecord {
     /// The record's bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = vec![0; 242];
-        out[0..88].copy_from_slice(&self.tree.encode());
-        out[88..96].copy_from_slice(&self.sequence.to_le_bytes());
-        out[96..104].copy_from_slice(&self.parent.to_le_bytes());
-        out[104..136].copy_from_slice(&self.parent_id);
-        out[168..184].copy_from_slice(&self.stamp.boot);
-        out[184..192].copy_from_slice(&self.stamp.monotonic.to_le_bytes());
-        out[192..200].copy_from_slice(&wall_encode(self.stamp.wall));
-        out[200..208].copy_from_slice(&self.next_object.to_le_bytes());
-        out[240..242].copy_from_slice(&(self.note.len() as u16).to_le_bytes());
+        let mut out = vec![0; 250];
+        out[0..96].copy_from_slice(&self.tree.encode());
+        out[96..104].copy_from_slice(&self.sequence.to_le_bytes());
+        out[104..112].copy_from_slice(&self.parent.to_le_bytes());
+        out[112..144].copy_from_slice(&self.parent_id);
+        out[176..192].copy_from_slice(&self.stamp.boot);
+        out[192..200].copy_from_slice(&self.stamp.monotonic.to_le_bytes());
+        out[200..208].copy_from_slice(&wall_encode(self.stamp.wall));
+        out[208..216].copy_from_slice(&self.next_object.to_le_bytes());
+        out[248..250].copy_from_slice(&(self.note.len() as u16).to_le_bytes());
         out.extend_from_slice(self.note.as_bytes());
         out
     }
@@ -788,6 +956,9 @@ pub struct ObjectRecord {
     pub changed: u64,
     /// A directory's parent.
     pub parent: u64,
+    /// The bytes that a file's chunks store, together: as many as `size` where
+    /// the file has no holes.
+    pub stored: u64,
 }
 
 impl ObjectRecord {
@@ -802,6 +973,7 @@ impl ObjectRecord {
         out[16..24].copy_from_slice(&self.created.to_le_bytes());
         out[24..32].copy_from_slice(&self.changed.to_le_bytes());
         out[32..40].copy_from_slice(&self.parent.to_le_bytes());
+        out[48..56].copy_from_slice(&self.stored.to_le_bytes());
         out
     }
 
@@ -817,18 +989,20 @@ impl ObjectRecord {
         let changed = r.u64()?;
         let parent = r.u64()?;
         r.zeros(8)?;
-        r.zeros(16)?;
+        let stored = r.u64()?;
+        r.zeros(8)?;
         r.end()?;
         let right = match kind {
             Kind::File => {
                 (CHUNK_SHIFT_MIN..=CHUNK_SHIFT_MAX).contains(&chunk_shift)
                     && parent == 0
+                    && stored <= if flags & OBJECT_INLINE == 0 { size } else { 0 }
                     && size <= FILE_MAX
                     && flags & !OBJECT_FLAGS == 0
                     && (flags & OBJECT_INLINE == 0 || size <= INLINE_MAX as u64)
                     && flags & (OBJECT_INLINE | OBJECT_NO_HISTORY) != (OBJECT_INLINE | OBJECT_NO_HISTORY)
             }
-            Kind::Dir => chunk_shift == 0 && size == 0 && flags == 0 && links == 1,
+            Kind::Dir => chunk_shift == 0 && size == 0 && flags == 0 && links == 1 && stored == 0,
         };
         if !right {
             return corrupt("object record");
@@ -842,6 +1016,7 @@ impl ObjectRecord {
             created,
             changed,
             parent,
+            stored,
         })
     }
 
@@ -904,6 +1079,8 @@ pub mod table {
     pub const FREE: u8 = 5;
     /// Blocks waiting for reuse.
     pub const WAITING: u8 = 6;
+    /// Blocks that lie elsewhere than at their own addresses.
+    pub const MOVED: u8 = 7;
 }
 
 /// Kinds of item in a volume tree.

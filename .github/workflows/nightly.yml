@@ -107,6 +107,22 @@ jobs:
       - name: Miri, nacre-core under Tree Borrows, this shard
         run: scripts/miri.sh --local tb ${{ matrix.shard }}/20
 
+  # Every two openings of a volume in a row, each cut at each of its writes and
+  # flushes (docs/filesystem-format.md 7.5). A pull request and a push take some.
+  pearl-openings:
+    name: Pearl, every two openings cut anywhere
+    needs: placement
+    runs-on: ${{ fromJSON(vars[format('RUNS_ON_SMALL__{0}', github.triggering_actor)] || '["unplaced"]') }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: ". -> target"
+          key: pearl-openings
+      - run: NACRE_FS_CRASH=full cargo test --locked --release -p nacre-fs --test crash -- --nocapture two_openings_in_a_row_cut_anywhere
+
   # TCP over the seeded lossy link (docs/design-network.md 8.2, stage N5): our
   # TCP against itself for 100 000 seeds, and against smoltcp (a host-only
   # dev-dependency, the oracle) for 20 000. `cargo test -p nacre-net` runs a

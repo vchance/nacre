@@ -92,7 +92,7 @@ fn make_fill_check_and_export() {
         let run = fs.live_runs().unwrap().into_iter().rfind(|r| r.what == "chunk" && r.commit == 2 && r.blocks > 1).unwrap();
         drop(fs);
         let mut bytes = std::fs::read(image).unwrap();
-        bytes[(nacre_fs::format::DATA_FIRST + run.address) as usize * 4096 + 9] ^= 1;
+        bytes[(nacre_fs::format::DATA_FIRST + run.address - nacre_fs::format::UNIT) as usize * 4096 + 9] ^= 1;
         std::fs::write(image, bytes).unwrap();
     }
     let (ok, out) = tool(&["scrub", image]);
@@ -117,7 +117,7 @@ fn make_fill_check_and_export() {
     let (ok, out) = tool(&["rollback", image]);
     assert!(ok && out.contains("nothing to do"), "{out}");
     let mut bytes = std::fs::read(image).unwrap();
-    bytes[(nacre_fs::format::DATA_FIRST + tree) as usize * 4096 + 50] ^= 1;
+    bytes[(nacre_fs::format::DATA_FIRST + tree - nacre_fs::format::UNIT) as usize * 4096 + 50] ^= 1;
     std::fs::write(image, &bytes).unwrap();
     let writable = || Fs::open(FileDevice::open(Path::new(image), false).unwrap(), OpenOptions::default()).map(|fs| fs.info().sequence);
     assert_eq!(writable(), Err(Error::OlderRoot { newest: root, readable: root - 1 }));

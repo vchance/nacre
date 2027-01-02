@@ -33,14 +33,14 @@ fn stamp() -> impl Strategy<Value = Stamp> {
 fn pointer_bytes() {
     let p = pointer(0x0102_0304_0506_0708, 0x1234, 0x1112_1314_1516_1718, KIND_CHUNK, 0, 0xab);
     let bytes = p.encode();
-    assert_eq!(bytes.len(), 88);
+    assert_eq!(bytes.len(), 96);
     assert_eq!(bytes[0..8], [8, 7, 6, 5, 4, 3, 2, 1]);
     assert_eq!(bytes[8..12], [0x34, 0x12, 0, 0]);
     assert_eq!(bytes[12..16], [0x34, 0x12, 0, 0]);
     assert_eq!(bytes[16..48], [0xab; 32]);
     assert_eq!(bytes[48..56], [0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11]);
-    assert_eq!(bytes[56..80], [0; 24]);
-    assert_eq!(bytes[80..88], [1, 0, 2, 0, 0, 0, 0, 0]);
+    assert_eq!(bytes[56..88], [0; 32]);
+    assert_eq!(bytes[88..96], [1, 0, 2, 0, 0, 0, 0, 0]);
     assert_eq!(Pointer::decode(&bytes), Ok(p));
     assert_eq!(p.blocks(), 2);
 }
@@ -48,23 +48,24 @@ fn pointer_bytes() {
 #[test]
 fn pointer_refusals() {
     let good = pointer(5, NODE as u32, 9, KIND_NODE, 3, 1).encode();
-    let refuse = |change: &dyn Fn(&mut [u8; 88])| {
+    let refuse = |change: &dyn Fn(&mut [u8; 96])| {
         let mut bytes = good;
         change(&mut bytes);
         assert!(matches!(Pointer::decode(&bytes), Err(Error::Corrupt(_))));
     };
-    refuse(&|b| b[80] = 2); // another hash
-    refuse(&|b| b[81] = 1); // compressed
-    refuse(&|b| b[82] = 3); // unknown kind
-    refuse(&|b| b[82] = 0);
-    refuse(&|b| b[83] = LEVEL_MAX + 1);
-    refuse(&|b| b[84] = 1); // encrypted
-    refuse(&|b| b[85] = 1); // reserved
-    refuse(&|b| b[60] = 1); // a nonce
+    refuse(&|b| b[88] = 2); // another hash
+    refuse(&|b| b[89] = 1); // compressed
+    refuse(&|b| b[90] = 3); // unknown kind
+    refuse(&|b| b[90] = 0);
+    refuse(&|b| b[91] = LEVEL_MAX + 1);
+    refuse(&|b| b[92] = 1); // encrypted
+    refuse(&|b| b[93] = 1); // reserved
+    refuse(&|b| b[56] = 1); // what follows the birth, to its last byte
+    refuse(&|b| b[87] = 1);
     refuse(&|b| b[8] = 1); // a node of the wrong length
     refuse(&|b| b[12] = 1); // logical length differs
     refuse(&|b| b[0..8].copy_from_slice(&u64::MAX.to_le_bytes())); // wraps
-    assert!(Pointer::decode(&good[..87]).is_err());
+    assert!(Pointer::decode(&good[..95]).is_err());
     // A chunk of no bytes, or of more than 1 MiB.
     assert!(Pointer::decode(&pointer(0, 0, 1, KIND_CHUNK, 0, 0).encode()).is_err());
     assert!(Pointer::decode(&pointer(0, (1 << 20) + 1, 1, KIND_CHUNK, 0, 0).encode()).is_err());
@@ -76,32 +77,28 @@ fn pointer_refusals() {
 fn label_bytes_and_refusals() {
     let label = Label {
         version: VERSION,
-        features: [0; 3],
         pool: [7; 16],
+        part: [8; 16],
         blocks: 1000,
         flags: FLAG_EXPERIMENTAL,
     };
     let block = label.encode();
     assert_eq!(block.len(), BLOCK);
-    assert_eq!(&block[0..8], b"NacreFS\0");
-    assert_eq!(block[8..16], [1, 0, 0, 0, 0, 1, 0, 0]);
-    assert_eq!(block[40..56], [7; 16]);
-    assert_eq!(u64::from_le_bytes(block[56..64].try_into().unwrap()), 1000);
-    assert_eq!(u32::from_le_bytes(block[64..68].try_into().unwrap()), 4096);
-    assert_eq!(u32::from_le_bytes(block[68..72].try_into().unwrap()), 16384);
-    assert_eq!(u32::from_le_bytes(block[72..76].try_into().unwrap()), 64);
-    assert_eq!(u32::from_le_bytes(block[76..80].try_into().unwrap()), 1);
-    assert_eq!(u64::from_le_bytes(block[80..88].try_into().unwrap()), 1);
-    assert_eq!(u64::from_le_bytes(block[88..96].try_into().unwrap()), 935);
-    assert_eq!(u64::from_le_bytes(block[96..104].try_into().unwrap()), 65);
-    assert_eq!(u64::from_le_bytes(block[104..112].try_into().unwrap()), 870);
-    assert_eq!(block[112], 1);
-    assert_eq!(block[224..256], blake3::hash(&block[..224]));
-    assert!(block[256..].iter().all(|&b| b == 0));
+    assert_eq!(&block[0..8], b"PearlLB\0");
+    assert_eq!(block[8..16], [3, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(block[16..32], [7; 16]);
+    assert_eq!(block[32..48], [8; 16]);
+    assert_eq!(u64::from_le_bytes(block[48..56].try_into().unwrap()), 1000);
+    assert_eq!(u32::from_le_bytes(block[56..60].try_into().unwrap()), 4096);
+    assert_eq!(u32::from_le_bytes(block[60..64].try_into().unwrap()), 16384);
+    assert_eq!(u32::from_le_bytes(block[64..68].try_into().unwrap()), 64);
+    assert_eq!(u32::from_le_bytes(block[68..72].try_into().unwrap()), 1);
+    assert!(block[72..4064].iter().all(|&b| b == 0));
+    assert_eq!(block[4064..], blake3::hash(&block[..4064]));
     assert_eq!(Label::decode(&block), Ok(label));
 
-    // Any flipped bit of the 256 bytes is seen.
-    for bit in 0..256 * 8 {
+    // Any flipped bit of the block is seen.
+    for bit in 0..BLOCK * 8 {
         let mut bad = block.clone();
         bad[bit / 8] ^= 1 << (bit % 8);
         assert_eq!(Label::decode(&bad), Err(Error::NotFormatted), "bit {bit}");
@@ -110,18 +107,17 @@ fn label_bytes_and_refusals() {
     let reseal = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut bad = block.clone();
         change(&mut bad);
-        let hash = blake3::hash(&bad[..224]);
-        bad[224..256].copy_from_slice(&hash);
+        let hash = blake3::hash(&bad[..4064]);
+        bad[4064..].copy_from_slice(&hash);
         Label::decode(&bad)
     };
     assert_eq!(reseal(&|b| b[8] = 2), Err(Error::Version(2)));
-    assert!(matches!(reseal(&|b| b[13] = 0), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[56] = 0), Err(Error::Corrupt(_)))); // blocks no longer match the places
-    assert!(matches!(reseal(&|b| b[64] = 1), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[96] = 66), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[112] = 3), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[120] = 1), Err(Error::Corrupt(_)))); // reserved
-    assert_eq!(Label::decode(&block[..100]), Err(Error::NotFormatted));
+    assert_eq!(reseal(&|b| b[8] = 4), Err(Error::Version(4)));
+    for (at, byte) in [(12, 3), (55, 0xff), (57, 1), (61, 1), (64, 1), (68, 2), (72, 1), (4063, 1)] {
+        assert!(matches!(reseal(&|b| b[at] = byte), Err(Error::Corrupt(_))), "{at}");
+    }
+    assert!(matches!(reseal(&|b| b[32..48].fill(0)), Err(Error::Corrupt(_)))); // a part without an identifier
+    assert_eq!(Label::decode(&block[..BLOCK - 1]), Err(Error::NotFormatted));
     // Too small a device.
     assert!(
         Label::decode(
@@ -135,44 +131,67 @@ fn label_bytes_and_refusals() {
     );
 }
 
-#[test]
-fn root_record_bytes_and_refusals() {
-    let record = RootRecord {
+/// Two parts of 1,000 blocks of data, and the first address after them.
+fn two_parts() -> ([PartEntry; 2], u64) {
+    let part = |id, first, state| PartEntry { id: [id; 16], first, blocks: 1000, held: 0, state };
+    ([part(1, UNIT, PartState::InUse), PartEntry { held: 7, ..part(2, 2 * UNIT, PartState::Leaving) }], 3 * UNIT)
+}
+
+fn root_record() -> RootRecord {
+    let (parts, next_first) = two_parts();
+    RootRecord {
         version: VERSION,
         flags: FLAG_EXPERIMENTAL,
-        features: [0; 3],
         pool: [9; 16],
         sequence: 0x0a0b,
         epoch: 3,
         tree: pointer(77, NODE as u32, 0x0a0b, KIND_NODE, 2, 0x55),
         free: 123,
         waiting: 45,
+        moved: 7,
+        moved_entries: 5,
+        next_first,
         stamp: Stamp {
             boot: [4; 16],
             monotonic: 99,
             wall: Some(-5),
         },
-    };
+        parts: PartTable::of(&parts).unwrap(),
+    }
+}
+
+#[test]
+fn root_record_bytes_and_refusals() {
+    let record = root_record();
     let block = record.encode();
     assert_eq!(block.len(), BLOCK);
-    assert_eq!(&block[0..8], b"NacreRT\0");
-    assert_eq!(block[8..16], [1, 0, 0, 0, 1, 0, 0, 0]);
-    assert_eq!(block[40..56], [9; 16]);
-    assert_eq!(block[56..58], [0x0b, 0x0a]);
-    assert_eq!(block[64], 3);
-    assert_eq!(block[72..160], record.tree.encode());
-    assert_eq!(block[160], 123);
-    assert_eq!(block[168], 45);
-    assert_eq!(block[176..192], [4; 16]);
-    assert_eq!(block[192], 99);
-    assert_eq!(block[200..208], (-5i64).to_le_bytes());
-    assert!(block[208..480].iter().all(|&b| b == 0));
-    assert_eq!(block[480..512], blake3::hash(&block[..480]));
-    assert!(block[512..].iter().all(|&b| b == 0));
+    assert_eq!(&block[0..8], b"PearlRT\0");
+    assert_eq!(block[8..16], [3, 0, 0, 0, 1, 0, 0, 0]);
+    assert_eq!(block[16..32], [9; 16]);
+    assert_eq!(block[32..34], [0x0b, 0x0a]);
+    assert_eq!(block[40], 3);
+    assert_eq!(block[48..144], record.tree.encode());
+    for (at, number) in [(144, 123), (152, 45), (160, 7), (168, 5), (176, 3 * UNIT), (184, 0), (208, 99)] {
+        assert_eq!(block[at..at + 8], number.to_le_bytes(), "{at}");
+    }
+    assert_eq!(block[192..208], [4; 16]);
+    assert_eq!(block[216..224], (-5i64).to_le_bytes());
+    assert!(block[224..1024].iter().all(|&b| b == 0));
+    for (at, id, first, held, state) in [(1024, 1, UNIT, 0u64, 1), (1088, 2, 2 * UNIT, 7, 2)] {
+        assert_eq!(block[at..at + 16], [id; 16]);
+        assert_eq!(block[at + 16..at + 24], first.to_le_bytes());
+        assert_eq!(block[at + 24..at + 32], 1000u64.to_le_bytes());
+        assert_eq!(block[at + 32..at + 40], held.to_le_bytes());
+        assert_eq!(block[at + 40], state);
+        assert_eq!(block[at + 41..at + 64], [0; 23]);
+    }
+    assert!(block[1152..4064].iter().all(|&b| b == 0));
+    assert_eq!(block[4064..], blake3::hash(&block[..4064]));
     assert_eq!(RootRecord::decode(&block, true), Ok(Some(record)));
+    assert_eq!(RootRecord::decode(&block[..BLOCK - 1], true), Ok(None));
 
     // A torn or stale slot is no record, never an error and never a record.
-    for bit in 0..512 * 8 {
+    for bit in 0..BLOCK * 8 {
         let mut bad = block.clone();
         bad[bit / 8] ^= 1 << (bit % 8);
         assert_eq!(RootRecord::decode(&bad, true), Ok(None), "bit {bit}");
@@ -181,25 +200,101 @@ fn root_record_bytes_and_refusals() {
     let reseal = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut bad = block.clone();
         change(&mut bad);
-        let hash = blake3::hash(&bad[..480]);
-        bad[480..512].copy_from_slice(&hash);
+        let hash = blake3::hash(&bad[..4064]);
+        bad[4064..].copy_from_slice(&hash);
         RootRecord::decode(&bad, true)
     };
     assert_eq!(reseal(&|b| b[8] = 9), Err(Error::Version(9)));
-    assert!(matches!(reseal(&|b| b[12] = 2), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[56..64].fill(0)), Err(Error::Corrupt(_)))); // sequence 0
-    assert!(matches!(reseal(&|b| b[72 + 82] = KIND_CHUNK), Err(Error::Corrupt(_))));
-    assert!(matches!(reseal(&|b| b[300] = 1), Err(Error::Corrupt(_)))); // reserved
-    assert!(matches!(reseal(&|b| b[450] = 1), Err(Error::Corrupt(_)))); // a MAC in version 1
-    // Unknown feature bits decode: the opener decides what to do with them.
-    assert_eq!(reseal(&|b| b[32] = 1).unwrap().unwrap().features, [0, 0, 1]);
+    assert!(matches!(reseal(&|b| b[32..40].fill(0)), Err(Error::Corrupt(_)))); // sequence 0
+    assert!(matches!(reseal(&|b| b[48 + 90] = KIND_CHUNK), Err(Error::Corrupt(_))));
+    // A flag nobody defined, what is reserved, the MAC.
+    for at in [13, 184, 224, 1023, 1024 + 41, 1024 + 63, 1152, 2048, 4031, 4032, 4063] {
+        assert!(matches!(reseal(&|b| b[at] = 1), Err(Error::Corrupt(_))), "{at}");
+    }
     // No wall clock.
     let quiet = RootRecord {
         stamp: Stamp::default(),
         ..record
     };
-    assert_eq!(quiet.encode()[200..208], i64::MIN.to_le_bytes());
+    assert_eq!(quiet.encode()[216..224], i64::MIN.to_le_bytes());
     assert_eq!(RootRecord::decode(&quiet.encode(), true), Ok(Some(quiet)));
+}
+
+#[test]
+fn a_table_of_parts_that_cannot_be() {
+    let (good, next) = two_parts();
+    let read = |parts: &[PartEntry], next_first: u64| {
+        let parts = PartTable::of(parts).unwrap();
+        RootRecord::decode(&RootRecord { parts, next_first, ..root_record() }.encode(), true)
+    };
+    let refused = |what: &str, parts: &[PartEntry], next: u64| {
+        assert!(matches!(read(parts, next), Err(Error::Corrupt(_))), "{what}");
+    };
+    assert!(read(&good, next).is_ok());
+    assert!(read(&good[..1], next).is_ok(), "addresses that were a part's are not given out again");
+    refused("no part", &[], next);
+    refused("an address not given out yet", &good, 2 * UNIT);
+    refused("the next address, and not on a unit", &good, next + 1);
+    refused("the next address, past the end", &good, ADDRESS_END);
+    let second = |change: &dyn Fn(&mut PartEntry)| {
+        let mut parts = good;
+        change(&mut parts[1]);
+        parts
+    };
+    refused("one identifier twice", &second(&|p| p.id = [1; 16]), next);
+    refused("no identifier", &second(&|p| p.id = [0; 16]), next);
+    refused("not on a unit", &second(&|p| p.first += 1), 4 * UNIT);
+    refused("the same addresses", &second(&|p| p.first = UNIT), next);
+    refused("too small", &second(&|p| p.blocks = MIN_BLOCKS - OVERHEAD - 1), next);
+    refused("more held than there is", &second(&|p| p.held = 1001), next);
+    refused("past the end", &second(&|p| p.blocks = u64::MAX), next);
+    refused("in the wrong order", &[good[1], good[0]], next);
+    // One address at least lies between two parts.
+    let mut close = good;
+    close[0].blocks = UNIT;
+    refused("touching", &close, next);
+    close[0].blocks = UNIT - 1;
+    assert!(read(&close, next).is_ok());
+    // One part at most is anything but in use, and one at least is.
+    let mut leaving = good;
+    leaving[0].state = PartState::Out;
+    refused("none in use", &leaving, next);
+    refused("none in use", &leaving[..1], next);
+    let more = |states: &[PartState]| {
+        let parts: Vec<PartEntry> = (1..).zip(states).map(|(n, &state)| PartEntry { id: [n as u8; 16], first: n * UNIT, state, ..good[0] }).collect();
+        read(&parts, 5 * UNIT)
+    };
+    use PartState::{Emptied, InUse, Leaving, Out};
+    assert!(more(&[InUse; 4]).is_ok());
+    for state in [Leaving, Emptied, Out] {
+        assert!(more(&[InUse, state, InUse, InUse]).is_ok());
+        assert!(more(&[InUse, state, Leaving, InUse]).is_err());
+    }
+    assert!(PartTable::of(&[good[0]; 5]).is_none());
+    // A state nobody defined, and an entry after an empty one.
+    let mut raw = root_record().encode();
+    for (at, byte) in [(1024 + 40, 0), (1024 + 40, 5), (1024 + 3 * 64, 1)] {
+        let kept = raw[at];
+        raw[at] = byte;
+        let hash = blake3::hash(&raw[..4064]);
+        raw[4064..].copy_from_slice(&hash);
+        assert!(matches!(RootRecord::decode(&raw, true), Err(Error::Corrupt(_))), "{at}");
+        raw[at] = kept;
+    }
+}
+
+#[test]
+fn addresses_of_a_part() {
+    let geometry = Geometry::new(1000).unwrap();
+    assert_eq!(geometry.addresses(), UNIT..UNIT + 870);
+    assert_eq!((geometry.device_block(UNIT), geometry.device_block(UNIT + 869)), (65, 934));
+    assert_eq!((geometry.slot(0, 0), geometry.slot(1, 0), geometry.slot(1, 63)), (1, 935, 998));
+    assert_eq!(geometry.next_first(), 2 * UNIT);
+    // At least one address between two parts is nobody's.
+    assert_eq!(Geometry::new(UNIT + OVERHEAD - 1).unwrap().next_first(), 2 * UNIT);
+    assert_eq!(Geometry::new(UNIT + OVERHEAD).unwrap().next_first(), 3 * UNIT);
+    assert!(Geometry::new(MIN_BLOCKS - 1).is_none() && Geometry::new(MIN_BLOCKS).is_some() && Geometry::new(u64::MAX).is_none());
+    assert_ne!(first_part(&[1; 16]), first_part(&[2; 16]));
 }
 
 #[test]
@@ -213,6 +308,7 @@ fn object_record_bytes_and_refusals() {
         created: 4,
         changed: 6,
         parent: 0,
+        stored: 0,
     };
     let bytes = file.encode();
     assert_eq!(bytes.len(), 64);
@@ -230,9 +326,17 @@ fn object_record_bytes_and_refusals() {
         created: 1,
         changed: 1,
         parent: 1,
+        stored: 0,
     };
+    // What the chunks store: as much as the size at most.
+    let whole = ObjectRecord { flags: 0, stored: 300, ..file };
+    assert_eq!(whole.encode()[48..50], [44, 1]);
+    assert_eq!(ObjectRecord::decode(&whole.encode()), Ok(whole));
     assert_eq!(ObjectRecord::decode(&dir.encode()), Ok(dir));
     let bad = |record: ObjectRecord| assert!(ObjectRecord::decode(&record.encode()).is_err());
+    bad(ObjectRecord { stored: 301, ..whole });
+    bad(ObjectRecord { stored: 1, ..file }); // inline
+    bad(ObjectRecord { stored: 1, ..dir });
     bad(ObjectRecord { chunk_shift: 11, ..file });
     bad(ObjectRecord { chunk_shift: 21, ..file });
     bad(ObjectRecord { size: 2049, ..file }); // inline and too large
@@ -259,7 +363,10 @@ fn object_record_bytes_and_refusals() {
     raw[0] = 3;
     assert!(ObjectRecord::decode(&raw).is_err());
     let mut raw = file.encode();
-    raw[50] = 1;
+    raw[40] = 1;
+    assert!(ObjectRecord::decode(&raw).is_err());
+    let mut raw = file.encode();
+    raw[56] = 1;
     assert!(ObjectRecord::decode(&raw).is_err());
     assert!(ObjectRecord::decode(&file.encode()[..63]).is_err());
     let mut long = file.encode();
@@ -324,7 +431,7 @@ fn node_bytes_and_refusals() {
     };
     let inner_bytes = inner.encode().unwrap();
     assert_eq!(inner_bytes[32..35], [1, 0, b'a']);
-    assert_eq!(inner_bytes[35..123], pointer(1, NODE as u32, 4, KIND_NODE, 0, 1).encode());
+    assert_eq!(inner_bytes[35..131],pointer(1, NODE as u32, 4, KIND_NODE, 0, 1).encode());
     assert_eq!(NodeImage::decode(&inner_bytes), Ok(inner.clone()));
 
     let refuse = |from: &[u8], change: &dyn Fn(&mut Vec<u8>)| {
@@ -392,17 +499,18 @@ fn commit_and_volume_records() {
         note: "nightly".into(),
     };
     let bytes = commit.encode();
-    assert_eq!(bytes.len(), 242 + 7);
-    assert_eq!(bytes[..88], commit.tree.encode());
-    assert_eq!(bytes[88], 8);
-    assert_eq!(bytes[96], 5);
-    assert_eq!(bytes[104..136], [3; 32]);
-    assert_eq!(bytes[136..168], [0; 32]);
-    assert_eq!(bytes[168..184], [1; 16]);
-    assert_eq!(bytes[184], 77);
-    assert_eq!(bytes[200], 12);
-    assert_eq!(bytes[240..242], [7, 0]);
-    assert_eq!(&bytes[242..], b"nightly");
+    assert_eq!(bytes.len(), 250 + 7);
+    assert_eq!(bytes[..96], commit.tree.encode());
+    assert_eq!(bytes[96], 8);
+    assert_eq!(bytes[104], 5);
+    assert_eq!(bytes[112..144], [3; 32]);
+    assert_eq!(bytes[144..176], [0; 32]);
+    assert_eq!(bytes[176..192], [1; 16]);
+    assert_eq!(bytes[192], 77);
+    assert_eq!(bytes[208], 12);
+    assert_eq!(bytes[216..248], [0; 32]);
+    assert_eq!(bytes[248..250], [7, 0]);
+    assert_eq!(&bytes[250..], b"nightly");
     assert_eq!(CommitRecord::decode(&bytes), Ok(commit.clone()));
     assert_eq!(commit.id(), blake3::hash(&bytes));
     let refuse = |change: &dyn Fn(&mut Vec<u8>)| {
@@ -410,15 +518,16 @@ fn commit_and_volume_records() {
         change(&mut bad);
         assert!(CommitRecord::decode(&bad).is_err());
     };
-    refuse(&|b| b[140] = 1); // a second parent
-    refuse(&|b| b[210] = 1); // a MAC
-    refuse(&|b| b[240] = 6); // the note's length
+    refuse(&|b| b[148] = 1); // a second parent
+    refuse(&|b| b[218] = 1); // a MAC
+    refuse(&|b| b[248] = 6); // the note's length
     refuse(&|b| b.push(b'x'));
-    refuse(&|b| b[245] = 0xff); // not UTF-8
-    refuse(&|b| b[96] = 8); // its own parent
-    refuse(&|b| b[82] = KIND_CHUNK);
+    refuse(&|b| b[253] = 0xff); // not UTF-8
+    refuse(&|b| b[104] = 8); // its own parent
+    refuse(&|b| b[90] = KIND_CHUNK);
 
     let volume = VolumeRecord {
+        flags: VOLUME_MARKED,
         root: 1,
         next_object: 40,
         head: 8,
@@ -428,7 +537,8 @@ fn commit_and_volume_records() {
         name: "data".into(),
     };
     let bytes = volume.encode();
-    assert_eq!(bytes.len(), 132);
+    assert_eq!(bytes.len(), 148);
+    assert_eq!(bytes[..8], [1, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(bytes[8], 1);
     assert_eq!(bytes[16], 40);
     assert_eq!(bytes[24], 8);
@@ -438,17 +548,14 @@ fn commit_and_volume_records() {
     assert_eq!(u64::from_le_bytes(bytes[56..64].try_into().unwrap()), 0);
     assert_eq!(u64::from_le_bytes(bytes[64..72].try_into().unwrap()), 172_800);
     assert_eq!(u64::from_le_bytes(bytes[72..80].try_into().unwrap()), 3600);
-    assert_eq!(&bytes[128..], b"data");
+    assert_eq!(&bytes[144..], b"data");
     assert_eq!(VolumeRecord::decode(&bytes), Ok(volume));
-    let mut bad = bytes.clone();
-    bad[0] = 1;
-    assert!(VolumeRecord::decode(&bad).is_err());
-    let mut bad = bytes.clone();
-    bad[8] = 2;
-    assert!(VolumeRecord::decode(&bad).is_err());
-    let mut bad = bytes;
-    bad[115] = 1;
-    assert!(VolumeRecord::decode(&bad).is_err());
+    // A flag nobody defined, another root directory, what is reserved.
+    for (at, byte) in [(0, 2), (4, 1), (8, 2), (112, 1), (143, 1)] {
+        let mut bad = bytes.clone();
+        bad[at] = byte;
+        assert!(VolumeRecord::decode(&bad).is_err(), "{at}");
+    }
 }
 
 proptest! {
@@ -460,8 +567,23 @@ proptest! {
 
     #[test]
     fn root_records_round_trip(tree in node_pointer(), sequence in 1u64.., epoch: u64, free: u64, waiting: u64,
-                               pool: [u8; 16], stamp in stamp(), features: [u64; 3]) {
-        let record = RootRecord { version: VERSION, flags: FLAG_EXPERIMENTAL, features, pool, sequence, epoch, tree, free, waiting, stamp };
+                               pool: [u8; 16], stamp in stamp(), moved: u64, moved_entries: u64, ids in proptest::collection::btree_set(any::<[u8; 16]>(), 1..=4),
+                               sizes: [u32; 4], held: u8, state in 0usize..4) {
+        // All in use but one, which may be anything.
+        let states = [PartState::InUse, PartState::Leaving, PartState::Emptied, PartState::Out];
+        let mut next_first = UNIT;
+        let mut parts = Vec::new();
+        for (n, id) in ids.iter().filter(|id| **id != [0; 16]).enumerate() {
+            let blocks = (MIN_BLOCKS - OVERHEAD).max(u64::from(sizes[n]));
+            let state = if n == 1 { states[state] } else { PartState::InUse };
+            parts.push(PartEntry { id: *id, first: next_first, blocks, held: u64::from(held) % blocks, state });
+            next_first = (next_first + blocks + 1).next_multiple_of(UNIT);
+        }
+        prop_assume!(!parts.is_empty());
+        let parts = PartTable::of(&parts).unwrap();
+        let record = RootRecord {
+            version: VERSION, flags: FLAG_EXPERIMENTAL, pool, sequence, epoch, tree, free, waiting, moved, moved_entries, next_first, stamp, parts,
+        };
         prop_assert_eq!(RootRecord::decode(&record.encode(), true), Ok(Some(record)));
     }
 
@@ -511,15 +633,20 @@ proptest! {
     /// The same with the magic and the hash made right, so that the fields
     /// behind them are reached.
     #[test]
-    fn sealed_records_take_anything(mut bytes in proptest::collection::vec(any::<u8>(), 512)) {
-        bytes[..8].copy_from_slice(b"NacreRT\0");
-        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let hash = blake3::hash(&bytes[..480]);
-        bytes[480..].copy_from_slice(&hash);
-        let _ = RootRecord::decode(&bytes, true);
-        bytes[..8].copy_from_slice(b"NacreFS\0");
-        let hash = blake3::hash(&bytes[..224]);
-        bytes[224..256].copy_from_slice(&hash);
-        let _ = Label::decode(&bytes);
+    fn sealed_records_take_anything(noise in proptest::collection::vec(any::<u8>(), 64), at in 12usize..1400, good: bool) {
+        for (magic, record) in [(b"PearlRT\0", true), (b"PearlLB\0", false)] {
+            let mut bytes = if good && record { root_record().encode() } else { vec![0; BLOCK] };
+            bytes[at..at + noise.len()].copy_from_slice(&noise);
+            bytes[..8].copy_from_slice(magic);
+            bytes[8..12].copy_from_slice(&VERSION.to_le_bytes());
+            let hash = blake3::hash(&bytes[..4064]);
+            bytes[4064..].copy_from_slice(&hash);
+            // What is taken encodes back to the same bytes.
+            if record {
+                if let Ok(Some(root)) = RootRecord::decode(&bytes, true) { prop_assert_eq!(root.encode(), bytes); }
+            } else if let Ok(label) = Label::decode(&bytes) {
+                prop_assert_eq!(label.encode(), bytes);
+            }
+        }
     }
 }

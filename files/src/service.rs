@@ -263,7 +263,7 @@ pub fn status_of(error: Error) -> u32 {
     match error {
         Error::Corrupt(_) | Error::Mismatch(_) => status::CORRUPT,
         Error::Device(_) => status::FAILED,
-        Error::NotFormatted | Error::Version(_) | Error::Feature(_) | Error::OlderRoot { .. } | Error::Failed | Error::Internal(_) => status::FAILED,
+        Error::NotFormatted | Error::Version(_) | Error::Parts | Error::Unsure(_) | Error::OlderRoot { .. } | Error::Failed | Error::Internal(_) => status::FAILED,
         Error::ReadOnly => status::READ_ONLY,
         Error::NoSpace => status::NO_SPACE,
         Error::NotFound => status::NOT_FOUND,
@@ -965,8 +965,8 @@ impl<D: BlockDevice + Clone> Service<D> {
     }
 
     /// After anything that may have made a checkpoint or failed the pool;
-    /// `before` is [`Fs::checkpointed`] as it was. The copied root an opening
-    /// may owe does not count: it proves nothing of the data area. Nor does one
+    /// `before` is [`Fs::checkpointed`] as it was. Taking the pool over after
+    /// an opening does not count: it proves nothing of the data area. Nor does one
     /// that made room within a request that then failed: on a nearly full pool
     /// with bad blocks there would be one each time, and no end to it.
     /// Says whether the pool had failed and was opened again.
