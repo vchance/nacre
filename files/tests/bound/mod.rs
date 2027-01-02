@@ -8,7 +8,7 @@ use crate::budget::{self, SPARE, said};
 use nacre_files::open::GIVE_UP_RUNS;
 use nacre_files::proto::{BUFFER, DURABLE, ROOT_HANDLE, SESSIONS, TXN_SHARE, TXN_SHARED, TXNS, kind, op, status};
 use nacre_files::service::{Clock, Config};
-use nacre_fs::{Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
+use nacre_fs::{CHANGED_LIMIT, DIRTY_LIMIT, Durability, FormatOptions, Fs, Retention, Stamp, WallClock};
 
 /// The free and waiting runs of the drive as the commit is given up: a level
 /// the test sets, for nothing bounds their number.
@@ -160,9 +160,43 @@ pub fn run(full: bool) {
     if full {
         log_and_mappings(&mut rig);
     }
+    let data = vec![9; BUFFER];
+    let changed = |rig: &mut budget::Rig| rig.service.fs().unwrap().changed_held();
+    let (mut file, mut passed, mut written) = (0, 0, 0);
+    if full {
+        // The pool holds so much content not written back, and so much of
+        // changed nodes, and past either writes a checkpoint, which takes both
+        // off the heap. How near the steps before came to that is chance: from
+        // a checkpoint on, both are filled to just under what they may be. The
+        // nodes now: with transactions open the conflict log has no room for
+        // so many names. The content once those hold what they may.
+        file = rig.create(0, ROOT_HANDLE, 0, "unwritten", kind::FILE);
+        println!("changed nodes before: {} KiB", changed(&mut rig) >> 10);
+        // A retention pass now, which gives nothing up without a known time, and
+        // this checkpoint shortly before the next: so that one comes due while
+        // no checkpoint is, and with both still on the heap.
+        rig.now += Config::F3.retention_every;
+        rig.ok(0, op::STAT, [file, 0, 0, 0], &[]);
+        passed = rig.now;
+        rig.now += Config::F3.retention_every - Config::F3.checkpoint_every / 2;
+        rig.ok(0, op::WRITE | DURABLE, [file, 0, 0, 4096], &data[..4096]);
+        written = rig.now;
+        assert!(changed(&mut rig) < CHANGED_LIMIT / 4, "no checkpoint was made");
+        let mut more = 0;
+        while changed(&mut rig) + (128 << 10) < CHANGED_LIMIT {
+            // By all in turn: where one has its share of the conflict log and no
+            // transaction is open, the whole log is emptied.
+            let slot = more % SESSIONS;
+            let made = rig.create(slot, ROOT_HANDLE, 0, &format!("{more:0>240}"), kind::FILE);
+            rig.ok(slot, op::RELEASE, [made, 0, 0, 0], &[]);
+            more += 1;
+            assert!(more < 20_000, "changed nodes stay at {} KiB", changed(&mut rig) >> 10);
+        }
+        println!("changed nodes: {} KiB of {}, {more} files", changed(&mut rig) >> 10, CHANGED_LIMIT >> 10);
+        said("changed nodes");
+    }
     // Every session's transactions, filled to just under what they may hold:
     // one write more would abort one, and then it would hold nothing.
-    let data = vec![9; BUFFER];
     let mut bytes = 0;
     for slot in 0..SESSIONS {
         for n in 0..TXNS {
@@ -188,11 +222,22 @@ pub fn run(full: bool) {
     assert!(hold(&rig) >= 8 << 20);
     if full {
         // Content not written back, outside any transaction.
-        let file = rig.create(0, ROOT_HANDLE, 0, "unwritten", kind::FILE);
-        for n in 0..30 {
-            rig.ok(0, op::WRITE, [file, 0, n * BUFFER as u64, BUFFER as u64], &data);
+        let unwritten = |rig: &mut budget::Rig| rig.service.fs().unwrap().dirty_held();
+        let mut at = 0;
+        loop {
+            let before = unwritten(&mut rig);
+            rig.ok(0, op::WRITE, [file, 0, at, BUFFER as u64], &data);
+            at += BUFFER as u64;
+            let after = unwritten(&mut rig);
+            assert!(after > before, "written out at {before} bytes of {DIRTY_LIMIT}");
+            if after + (after - before) > DIRTY_LIMIT {
+                break;
+            }
         }
+        println!("unwritten: {} bytes of {DIRTY_LIMIT}, {} buffers", unwritten(&mut rig), at / BUFFER as u64);
+        println!("changed nodes: {} KiB of {}", changed(&mut rig) >> 10, CHANGED_LIMIT >> 10);
         said("unwritten content");
+        assert!(changed(&mut rig) + (256 << 10) > CHANGED_LIMIT, "a checkpoint took the changed nodes");
         // Not a part has gone empty unseen: transactions, log, mappings and
         // this content together. Without the mappings it is under this.
         assert!(budget::live() >= 26 << 20, "{} KiB live", budget::live() >> 10);
@@ -201,13 +246,22 @@ pub fn run(full: bool) {
     assert!(!gone(&mut rig), "the commit was given up early");
     println!("{} runs as the commit is given up", rig.service.fs().unwrap().free_pieces());
     assert!(rig.service.fs().unwrap().free_pieces() >= RUNS * 98 / 100);
-    for _ in 0..200 {
-        rig.now += 61_000_000_000;
+    for pass in 1..=200 {
+        let now = passed + Config::F3.retention_every;
+        if full && pass == 1 {
+            assert!(rig.now < now && now < written + Config::F3.checkpoint_every, "a checkpoint is due before the pass");
+            rig.now = now;
+        } else {
+            rig.now += 61_000_000_000;
+        }
         // Not earlier than any commit's stamp, or nothing is dropped by age.
         let wall = NOW + (rig.now / 1_000_000_000) as i64;
         let clock = Clock { time: Default::default(), monotonic: rig.now, wall: WallClock::Confirmed(wall), stamp: Stamp { boot: [7; 16], monotonic: rig.now, wall: Some(wall) } };
         rig.service.tick(&clock);
         if gone(&mut rig) {
+            println!("given up in pass {pass}");
+            // With all the rest still held, or that would be another peak.
+            assert!(!full || pass == 1, "not in the pass that found everything full");
             break;
         }
     }

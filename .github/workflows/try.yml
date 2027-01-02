@@ -95,7 +95,23 @@ jobs:
             export MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-ignore-leaks" PROPTEST_CASES=2
             cargo +nightly miri "${words[@]}"
           else
-            cargo "${words[@]}"
+            set -o pipefail
+            cargo "${words[@]}" 2>&1 | tee try.log
+            # Green must mean that what was asked for ran. A test named with `--test` that leaves itself
+            # to the daily run in the short form, and a filter that only ignored tests or none match, fail.
+            # Of two filters, or a `--test` with a `*`, one that matched is enough.
+            skipped=$(grep -oE '[a-z0-9_]+: left to the daily run' try.log | cut -d: -f1 || true)
+            for test in $skipped; do
+              if [[ " ${words[*]} " == *" --test $test "* || " ${words[*]} " == *" --test=$test "* ]]; then
+                echo "::error::$test was named and did not run: it is left to the long form (-f short=false)"
+                exit 1
+              fi
+              echo "::warning::$test did not run: it is left to the long form (-f short=false)"
+            done
+            if grep -q '^test result: ' try.log && ! grep -qE '^test result: .* [1-9][0-9]* passed' try.log; then
+              echo "::error::no test ran: the filter matches none, or only ignored ones (-- --ignored)"
+              exit 1
+            fi
           fi
       # What an example drew for a person to look at
       # (`-f args='run -p console --example space-picture -- 1280 720 target/pictures/space.png'`).
