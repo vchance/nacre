@@ -1002,8 +1002,16 @@ impl<H: Host> Locked<'_, '_, H> {
         // holds another to the same endpoint: its message carries this one's
         // badge, which must not be delivered once the capability is revoked.
         let s = self.s;
-        let waited = matches!(capability.kind, Kind::Endpoint | Kind::Notification);
-        for t in threads_of(s, d).filter(|_| waited) {
+        // Mostly nobody waits, which one lock says.
+        let idle = match capability.kind {
+            Kind::Endpoint => s.endpoint(capability.slot).is_idle(),
+            Kind::Notification => s.notification(capability.slot).is_idle(),
+            _ => true,
+        };
+        if idle {
+            return;
+        }
+        for t in threads_of(s, d) {
             // A faulted thread's wait is on its handler, not on anything
             // its domain holds.
             if s.thread(t).fault.is_some() {

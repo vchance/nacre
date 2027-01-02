@@ -421,10 +421,15 @@ impl Rig {
                 // that ended is ended by this (or was, by the call). One
                 // whose fault failed and was recovered while it was taken was
                 // woken, and runs on.
+                // So was one that began to wait for what the same call had
+                // given away.
                 if let Some(run) = self.scheduler.park(id) {
-                    // It has no result: it runs the instruction again.
-                    assert!(faulted, "only its own fault wakes it here");
-                    self.switches.push(run.thread);
+                    if faulted {
+                        // It has no result: it runs the instruction again.
+                        self.switches.push(run.thread);
+                    } else {
+                        self.note_run(run);
+                    }
                 }
                 // The slot may hold another thread already: one the kernel
                 // made to free the domain this one ended.

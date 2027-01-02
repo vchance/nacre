@@ -3069,6 +3069,21 @@ impl<H: Host> Scheduler<H> {
                     "a faulted thread waits for its handler, not {thread_state:?}"
                 );
             }
+            // And its domain holds what lets it wait, being deleted or not: a
+            // thread whose domain has lost that, in whatever way, is told.
+            if let Some(wait) = self.threads.wait(i).filter(|_| !fault && !dying) {
+                let d = self.thread(i).domain;
+                let held = |wanted: &dyn Fn(&Capability) -> bool| locked.tables[d].iter_all().any(|(_, c)| wanted(&c));
+                let may = match (wait.on, thread_state) {
+                    (Queued::Senders, _) => held(&|c| c.id == self.threads.parcel(i).via),
+                    (Queued::Receivers, State::Receiving(object)) => {
+                        held(&|c| c.object == object && c.rights & rights::RECEIVE != 0)
+                    }
+                    (Queued::Waiters, State::Waiting(object)) => held(&|c| c.object == object),
+                    _ => true,
+                };
+                assert!(may, "thread {i} waits for what domain {d} has no capability to: {wait:?}");
+            }
             match thread_state {
                 State::Receiving(_) => {
                     let armed = armed.expect("a receiver is armed");

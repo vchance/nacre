@@ -278,3 +278,64 @@ fn a_thread_receives_with_a_reply_object_that_its_domain_moves_away() {
     moved_and_deleted(&mut rig, q, r, 2);
     assert_eq!(rig.woken(t), Some(GONE));
 }
+
+/// One thread is enough: its answer moves away the endpoint it then receives
+/// from, in one call.
+#[test]
+fn a_server_that_answers_with_the_endpoint_it_receives_from_is_told() {
+    let mut rig = Rig::new(BIG);
+    let way = rig.endpoint();
+    let s = process(&mut rig, &[(way, rights::RECEIVE)]);
+    let c = process(&mut rig, &[(way, rights::SEND | rights::GRANT)]);
+    let accept = 1 << abi::ACCEPT_SHIFT;
+    assert_eq!(rig.call(c, call::CALL, [accept, 7, NONE, NEVER]), Outcome::Blocked);
+    let received = rig.call(s, call::RECEIVE, [1 << 16, 0, NONE, NEVER]);
+    assert!(matches!(received, Outcome::Reply([status::OK, ..])), "{received:?}");
+    let answer = [1 << 16, info::MOVE, slots(&[0]), NEVER];
+    assert_eq!(rig.call(s, call::REPLY_RECEIVE, answer), Outcome::Blocked);
+    assert_eq!(rig.woken(s), Some(GONE));
+    rig.check();
+    assert!(rig.woken(c).is_some(), "it has the endpoint");
+    let landed = rig.answer(c)[2] & 0xffff;
+    rig.ok(c, call::DELETE, [landed, 0, 0, 0]);
+    rig.check();
+}
+
+/// The new holder keeps what was moved: the thread left behind is told all the
+/// same, and takes nothing that is sent from then on.
+#[test]
+fn a_thread_left_behind_by_a_move_takes_no_signal_of_the_new_holders() {
+    let mut rig = Rig::new(BIG);
+    let way = rig.endpoint();
+    let r = process(&mut rig, &[(way, rights::RECEIVE)]);
+    let q = process(&mut rig, &[(way, rights::SEND | rights::GRANT)]);
+    let object = rig.ok(q, call::CREATE, [BUDGET_SLOT as u64, abi::kind::NOTIFICATION, 0, 0])[1];
+    let t = beside(&mut rig, q);
+    assert_eq!(rig.call(t, call::WAIT, [object, 0, 0, NEVER]), Outcome::Blocked);
+    assert_eq!(rig.call(r, call::RECEIVE, [1 << 16 | 1 << 32, 0, NONE, NEVER]), Outcome::Blocked);
+    rig.ok(q, call::SEND, [0, info::MOVE, slots(&[object]), NEVER]);
+    assert_eq!(rig.woken(t), Some(GONE));
+    assert!(rig.woken(r).is_some());
+    let landed = rig.answer(r)[2] & 0xffff;
+    rig.ok(r, call::SIGNAL, [landed, 0, 0, 0]);
+    assert_eq!(rig.ok(r, call::WAIT, [landed, 0, 0, 0]), [status::OK, 1, 0]);
+    rig.check();
+}
+
+/// What is moved is one of two: the domain may wait on.
+#[test]
+fn a_thread_waits_on_while_its_domain_keeps_another_capability() {
+    let mut rig = Rig::new(BIG);
+    let way = rig.endpoint();
+    let r = process(&mut rig, &[(way, rights::RECEIVE)]);
+    let q = process(&mut rig, &[(way, rights::SEND | rights::GRANT)]);
+    let object = rig.ok(q, call::CREATE, [BUDGET_SLOT as u64, abi::kind::NOTIFICATION, 0, 0])[1];
+    let copy = rig.ok(q, call::DERIVE, [object, rights::ALL, 0, 0])[1];
+    let t = beside(&mut rig, q);
+    assert_eq!(rig.call(t, call::WAIT, [object, 0, 0, NEVER]), Outcome::Blocked);
+    moved_and_deleted(&mut rig, q, r, object);
+    assert_eq!(rig.woken(t), None);
+    rig.ok(q, call::SIGNAL, [copy, 0, 0, 0]);
+    assert_eq!(rig.woken(t), Some([status::OK, 1, 0]));
+    rig.check();
+}
