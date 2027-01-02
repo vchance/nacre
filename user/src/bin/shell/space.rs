@@ -713,6 +713,9 @@ enum Act {
     /// A press at this pixel of the screen's part below the line: goes to what
     /// is there, and is as Enter on the pane they are at already.
     Press(usize, usize),
+    /// Leaves the space, which puts the pane back, also where they are here
+    /// again before that was seen.
+    Leave,
 }
 
 /// What a key does, if it does anything.
@@ -807,6 +810,9 @@ extern "C" fn drawer(packed: usize) -> ! {
                     Event::Seen { shown: now } => {
                         came |= now;
                         shown = now;
+                        if !now {
+                            acts.push(Act::Leave);
+                        }
                     }
                     // What was lost may have been the face: a new ring begins
                     // with it. The picture stays meanwhile.
@@ -873,6 +879,10 @@ extern "C" fn drawer(packed: usize) -> ! {
                         false
                     }
                     Act::Lift => true,
+                    Act::Leave => {
+                        lifted = None;
+                        false
+                    }
                     Act::Press(x, y) => {
                         let by = (width / picture.width.max(1)).max(1);
                         let to = places.under(space, at, x / by, y / by);
