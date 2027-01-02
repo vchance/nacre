@@ -117,7 +117,7 @@ impl Node {
 
 /// The child a key belongs under: the last whose key is not above it, or the
 /// first.
-fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
+pub(crate) fn child_index(children: &[(Vec<u8>, Link)], key: &[u8]) -> usize {
     match children.binary_search_by(|c| c.0.as_slice().cmp(key)) {
         Ok(i) => i,
         Err(0) => 0,
