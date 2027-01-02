@@ -8776,7 +8776,17 @@ def desk_usb_ask_session(screen, size, usb):
         screen.said(question, mark)
         return len(screen.output())
 
-    mark = plug("usb-mouse,id=m2,port=4", "a mouse is on port 8. Use it instead of the one in use? type yes and Enter:")
+    # Asked while the text is covered: nothing is written until the text key, and that key does not hide it.
+    screen.to_windows()
+    time.sleep(1)
+    mark = len(screen.output())
+    monitor.command("device_add usb-mouse,id=m2,port=4,bus=usb.0")
+    screen.said("port 8 device", mark)
+    time.sleep(3)
+    if "type yes" in screen.output()[mark:]:
+        raise OSError("the question was written under the picture")
+    monitor.key("ctrl-backslash")
+    screen.said("a mouse is on port 8. Use it instead of the one in use? type yes and Enter:", mark)
     monitor.type("no\r")
     screen.said("console: not used", mark)
     monitor.command("device_del m2")

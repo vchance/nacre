@@ -4,7 +4,7 @@
 
 use crate::line::{LineDiscipline, LineEvent, Read};
 use crate::protocol::{
-    Chunk, DESK_BADGE, DEVICE_BADGE,DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
+    Chunk, DESK_BADGE, DEVICE_BADGE, DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
     WINDOW_BADGE,
 };
 

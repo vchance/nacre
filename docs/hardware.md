@@ -286,7 +286,8 @@ in, before or after the start. As the only mouse it is used at once, and the con
 
 - **Another mouse**, or **a USB keyboard**, is asked about: the console says what is on which port and waits for a line typed on the built-in
   keyboard. Type `yes` and Enter to use it (a second mouse then takes the first one's place), or only Enter for no. Only the text screen asks: with
-  windows shown, press **Ctrl-\\** to see the question. A no holds until the next start.
+  windows shown, press **Ctrl-\\** to see the question (after a half-typed line, press Enter first). While it is there, Ctrl-\\ and Ctrl-] do
+  nothing: answer it first. A no holds until the next start.
 - **A wireless receiver that serves both a keyboard and a mouse**: its mouse is used at once, and you are asked about its keyboard. Say yes only if
   you want to type on it. (Tried on an emulated controller in a host test only, never with a real receiver.) If one of the two stops while the other
   works, pull the receiver out and put it back.

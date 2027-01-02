@@ -431,7 +431,8 @@ above for these two kinds; never for sticks or network adapters). In a kernel wi
 - Where one is in use, the console asks, and only a whole typed line `yes` from a keyboard already in use means
   yes: anything else, and Esc, mean no. Never from the serial port, a program or the device asked about (a device
   that is a keyboard already in use and also a mouse can answer for its own mouse: it is trusted to type). The
-  question is shown, and answered, on the text face only, and not before a line that is being typed has ended. For a keyboard it says that it can type anything the
+  question is shown, and answered, on the text face only, and not before a line that is being typed on the text has ended (one left half typed before going to the
+  windows too). For a keyboard it says that it can type anything the
   person can. One USB keyboard and one USB mouse are served at a time, so a yes puts the new one in place of the
   one served.
 - One question at a time; a port that was said no to is not asked about again until the next start; at most four
@@ -460,10 +461,11 @@ is the keyboard's or the mouse's (`GRANT_HID`) and enumerates that device anew.
 other keyboard is in use, and does so too when it is swapped in for the only one. A mouse it poses as, where
 there is no other, can move the keys' focus between windows. **Gaps:** a firmware that still emulates a PS/2
 keyboard (a second USB controller Nacre does not take) could answer the echo, and a built-in keyboard that
-answers neither of two echoes and has not been typed on is not seen. A restart of `xhci` knows a device again by
-its port alone, so one swapped there in that moment is taken for the one that was. in the first case a person with only a USB keyboard is
-asked and cannot answer, in the second a USB keyboard is taken unasked. Naming the port in the options works in
-both, as before.
+answers neither of two echoes and has not been typed on is not seen: in the first case a person with only a USB
+keyboard is asked and cannot answer, in the second a USB keyboard is taken unasked. Naming the port in the options
+works in both, as before. A restart of `xhci` knows a device again by its port alone, so one swapped there in that
+moment is taken for the one that was. Eight devices that need a yes are remembered of each kind: with more
+keyboards than that beside the one in use, the oldest is forgotten.
 
 A keyboard on an approved port is trusted as the built-in one is: `Ctrl-]` works on it, so it can take the
 terminal back from a program. Asking for a code from the screen to be typed first would allow any port; that is

@@ -1168,7 +1168,11 @@ impl State {
         }
         match keys.scroll() {
             Some(way) => self.scroll(way),
-            None => keys.as_bytes().iter().for_each(|&b| self.typed(b, true)),
+            None => {
+                // These go to the text's line: a question waits for its end.
+                self.question.line(keys.as_bytes());
+                keys.as_bytes().iter().for_each(|&b| self.typed(b, true));
+            }
         }
     }
 

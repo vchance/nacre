@@ -247,11 +247,15 @@ impl Asking {
             {
                 let connection = s.connection;
                 self.kept[kind].restore = None;
-                let action = self.give(world, kind, place, Some(connection), true);
+                // One a person said yes to is given back with that yes, and
+                // without saying that no other is in use.
+                let chosen = self.kept[kind].chosen;
+                let action = self.give(world, kind, place, Some(connection), !chosen);
+                self.kept[kind].chosen = chosen;
                 self.trusted |= kind == KEYBOARD;
                 return action;
             } else if world.now >= until {
-                self.kept[kind].restore = None;
+                (self.kept[kind].restore, self.kept[kind].chosen) = (None, false);
             }
         }
         let in_use = self.keyboard_in_use(world);
@@ -386,7 +390,8 @@ impl Asking {
                 };
             let kept = &mut self.kept[kind];
             kept.restore = was.then_some((slot.port, until)).or(kept.restore);
-            (kept.passed, kept.chosen) = ([0; PLACES], false);
+            // A yes lasts as long as the wait for the one it chose.
+            (kept.passed, kept.chosen) = ([0; PLACES], kept.chosen && kept.restore.is_some());
             kept.needs_yes.iter_mut().filter(|e| e.0 != 0).for_each(|e| e.1 = None);
         }
         (self.typed_at, self.trusted) = (world.typed, false);

@@ -114,6 +114,22 @@ fn after_a_restart_the_one_in_use_comes_back_first_and_stays_in_use() {
 }
 
 #[test]
+fn a_yes_over_the_named_one_lasts_over_a_restart() {
+    let mut asking = Asking::default();
+    let named = |port, given| [Slot { named: 2, port, given }, Slot::default()];
+    let seen = [bound(kbd(2, 1)), kbd(8, 2)];
+    let w = world(&seen, named(2, None), false, 5);
+    asking.put(&w, KEYBOARD, 8);
+    let yes = Action::Give { kind: KEYBOARD, place: 8, connection: Some(1), old: 2, say: false };
+    assert_eq!(asking.answered(&w, true), yes);
+    let chosen = [kbd(2, 3), bound(kbd(8, 4))];
+    asking.restart(&world(&chosen, named(8, Some(1)), false, 9));
+    let listed = [bound(kbd(2, 1)), kbd(8, 2)];
+    let back = Action::Give { kind: KEYBOARD, place: 8, connection: Some(1), old: 2, say: false };
+    assert_eq!(asking.step(&world(&listed, named(2, None), false, 9)), back);
+}
+
+#[test]
 fn the_named_port_has_its_keyboard_back() {
     let named = Slot { named: 0x31, port: 0x31, given: None };
     let mut asking = Asking::default();
@@ -267,7 +283,8 @@ impl Model {
         self.asking.restart(&world_of(self, &seen));
         self.awaited = was.or(self.awaited);
         self.in_use = None;
-        self.chosen = false;
+        // A yes lasts with the wait for the one it chose.
+        self.chosen &= self.awaited.is_some();
         // The ports are the named ones again; connections start anew.
         for slot in &mut self.slots {
             (slot.port, slot.given) = (slot.named, None);
@@ -330,7 +347,7 @@ impl Model {
                 }
                 self.slots[kind] = Slot { port: place, given: connection, ..self.slots[kind] };
                 if kind == KEYBOARD {
-                    self.chosen = asked;
+                    self.chosen = asked || restored && self.chosen;
                     self.in_use = None;
                     if restored {
                         self.in_use = connection.map(|c| (place, c));
