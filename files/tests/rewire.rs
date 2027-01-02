@@ -85,6 +85,8 @@ struct Driver {
     bad_data: Rc<Cell<bool>>,
     /// Blocks no write reaches: a medium error each.
     bad_blocks: Rc<RefCell<BTreeSet<u64>>>,
+    /// Blocks that do not read: a medium error each.
+    bad_reads: Rc<RefCell<BTreeSet<u64>>>,
     /// Flushes that succeed before one that gives the cached writes up, and
     /// takes the driver with it.
     forget_after: Rc<Cell<Option<usize>>>,
@@ -107,6 +109,7 @@ impl Driver {
             fail_reads: Rc::default(),
             bad_data: Rc::default(),
             bad_blocks: Rc::default(),
+            bad_reads: Rc::default(),
         }
     }
 
@@ -151,6 +154,10 @@ impl BlockDevice for Driver {
             return Err(DeviceError::Medium(block));
         }
         self.step()?;
+        let end = block + buffer.len().div_ceil(BLOCK) as u64;
+        if let Some(&bad) = self.bad_reads.borrow().range(block..end).next() {
+            return Err(DeviceError::Medium(bad));
+        }
         let mut drive = self.disk.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
@@ -1548,6 +1555,104 @@ fn a_part_leaves_while_sessions_are_open() {
     for (name, byte, size) in (0..OLD).map(|n| (format!("old{n}"), n + 1, 50_000)).chain((0..writes).map(|n| (format!("new{}-{n}", n % 4), n, 9000))) {
         let file = fs.lookup(None, &root, &name).unwrap();
         assert_eq!(fs.read(None, &file, 0, 200_000).unwrap(), vec![byte; size], "{name}");
+    }
+}
+
+/// All that is lost with the blocks that do not read, as the shell asks for it:
+/// the paths, `None` for a name that is lost too, whether each is there today, and
+/// the mark.
+fn names_of_the_lost(rig: &mut Rig, slot: usize) -> (Vec<(Option<String>, bool)>, u64, usize) {
+    use proto::unread;
+    let (mut what, mut names, mut pages, mut listed) = (unread::BEGIN, Vec::new(), 0, None);
+    for _ in 0..100_000 {
+        let ([bytes, state, mark, _], page) = rig.ok(slot, op::UNREAD, [what, 0, 0, 0], &[]);
+        assert_eq!(*listed.get_or_insert(mark), mark);
+        what = unread::ON;
+        if state == unread::LOOKING {
+            assert_eq!(bytes, 0);
+            continue;
+        }
+        pages += 1;
+        let mut left = &page[..bytes as usize];
+        while !left.is_empty() {
+            let (lost, rest) = proto::take_lost(left).unwrap();
+            names.push((lost.path, lost.now));
+            left = rest;
+        }
+        if state == unread::LAST {
+            return (names, mark, pages);
+        }
+        what = unread::NEXT;
+    }
+    panic!("it does not end");
+}
+
+/// Blocks of the leaving part do not read. What is lost with them is said, over
+/// several pages, before they can be given up; and not if others do not read by
+/// then. Then the part leaves, and only those files give an error.
+#[test]
+fn what_does_not_read_is_named_before_it_is_given_up() {
+    let (mut rig, slot, [one, two]) = to_be_separated();
+    let given = [rig.driver.clone(), beside(&rig.driver, &two)];
+    let place = given[0].place().unwrap();
+    assert_eq!(rig.service.separate(place), Separated::Done);
+    // The first block of each of the files but one.
+    let fs = rig.service.fs().unwrap();
+    let chunks: Vec<_> = fs.live_runs().unwrap().into_iter().filter(|run| run.what == "chunk").collect();
+    let mut bad: Vec<u64> = chunks.iter().filter_map(|run| fs.places(run.address, run.blocks).unwrap().first().filter(|at| at.0 == 0).map(|at| at.1)).collect();
+    assert!(bad.len() >= usize::from(OLD), "{}", bad.len());
+    bad.pop();
+    rig.driver.bad_reads.borrow_mut().extend(&bad);
+    assert_eq!(names_of_the_lost(&mut rig, slot).0, []);
+    let unread = |rig: &mut Rig| rig.service.fs().unwrap().separation().unwrap().unread;
+    // What the list is when a few are found, and when all are.
+    let mut early = None;
+    for turns in 0.. {
+        assert!(turns < 20_000, "it does not come to them");
+        rig.now += SECOND;
+        if turn(&mut rig) == Some(Moving::Unread) {
+            break;
+        }
+        if early.is_none() && unread(&mut rig) >= 3 {
+            early = Some(names_of_the_lost(&mut rig, slot));
+        }
+    }
+    assert_eq!(unread(&mut rig), bad.len() as u64);
+    let (names, mark, pages) = names_of_the_lost(&mut rig, slot);
+    let lost: BTreeSet<String> = names.iter().map(|(path, now)| path.clone().filter(|_| *now).unwrap()).collect();
+    assert!(pages > 1 && lost.len() + 1 >= usize::from(OLD), "{pages}: {names:?}");
+    assert_eq!(names_of_the_lost(&mut rig, slot).0, names);
+
+    // Who was shown fewer has not given up the others.
+    let (fewer, old_mark, _) = early.unwrap();
+    assert!(fewer.len() < names.len(), "{fewer:?}");
+    for shown in [0, old_mark] {
+        assert_eq!(rig.service.give_up_unread(shown), Separated::Refused(3));
+        assert_eq!(unread(&mut rig), bad.len() as u64);
+    }
+    assert!(nacre_fs::separate::REASONS[3].contains("shown"));
+
+    assert_eq!(rig.service.give_up_unread(mark), Separated::Done);
+    assert_eq!(names_of_the_lost(&mut rig, slot).0, []);
+    for turns in 0.. {
+        assert!(turns < 20_000, "it does not end");
+        rig.now += SECOND;
+        if turn(&mut rig) == Some(Moving::Done) {
+            break;
+        }
+    }
+    assert_eq!(rig.service.not_held(&given), Some(0));
+    for drive in [&one, &two] {
+        drive.borrow_mut().power_cut();
+    }
+    let mut fs = Fs::open(Driver::on(two), Default::default()).unwrap();
+    let root = fs.root();
+    for (name, byte) in (0..OLD).map(|n| (format!("old{n}"), n + 1)) {
+        let file = fs.lookup(None, &root, &name).unwrap();
+        match fs.read(None, &file, 0, 200_000) {
+            Ok(read) => assert!(!lost.contains(&name) && read == [byte; 50_000], "{name}"),
+            Err(_) => assert!(lost.contains(&name), "{name}"),
+        }
     }
 }
 

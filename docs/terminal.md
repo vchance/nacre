@@ -276,9 +276,9 @@ what the pool is made of; a partition that is not in it can be tried again after
 It goes on by itself, also after `off`, a power cut or an end of the file service, and makes room for programs: while they
 use files it moves a small piece twenty times a second. Programs have less room until it is done, and `separate` says how
 much before you type `yes`; if they fill it, old versions go sooner. Where blocks of the leaving partition do not read,
-everything else is moved and the partition waits. `separate NAME <number> give-up` lets it leave without them: the files
-and old versions that had them stay and give an error there. It does not say yet which files they are; `nacre-fs` on
-another computer does. What is left in the partition is not wiped.
+everything else is moved and the partition waits. `separate NAME <number> give-up` then lists the files and old versions
+that have them, and after `GIVE UP` the partition leaves without them: those files stay and give an error there. If other
+blocks do not read by then than those it listed for, nothing is given up. What is left in the partition is not wiped.
 
 `volumes` prints the pool, then the stick if there is one. Each name is the volume's label, cleaned, and four digits made
 from its identity: `NACRE-4F2A`. A volume with no label takes its GPT partition's name, or `VOLUME`.

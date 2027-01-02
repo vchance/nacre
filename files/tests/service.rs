@@ -1780,7 +1780,7 @@ fn a_derived_grant_is_told_nothing_of_the_volume_and_the_top_is_not_derived() {
     let (mut rig, shell, inside, _) = granting();
     let badge = derive(&mut rig, shell, &[(inside, READING)], 0).unwrap();
     let program = opened(&mut rig, badge).unwrap();
-    for operation in [op::INFO, op::VOLUME, op::PARTS] {
+    for operation in [op::INFO, op::VOLUME, op::PARTS, op::UNREAD] {
         assert_eq!(rig.call(program, operation, [0; 4], &[]).0, status::DENIED, "{operation}");
     }
     assert_eq!(derive(&mut rig, shell, &[(ROOT_HANDLE, READING)], 0), Err(status::DENIED));

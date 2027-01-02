@@ -1085,7 +1085,7 @@ fn answer_parts(st: &mut State<'_>, parts: u64) {
             }
             what @ (strand::op::ROOM | strand::op::BEGIN | strand::op::STOP | strand::op::GIVE_UP) => {
                 let asked = u32::try_from(words[0]).map(|number| Free { number, start: words[1], blocks: words[2] });
-                let said = asked.map_or(Leaving::NotPart, |asked| separate_partition(st, what, asked));
+                let said = asked.map_or(Leaving::NotPart, |asked| separate_partition(st, what, asked, words[3]));
                 println!("root: partition {} was asked about leaving ({what}): {said:?}", words[0]);
                 said.answer()
             }
@@ -1219,7 +1219,7 @@ fn take_back(st: &mut State<'_>, at: usize) {
 fn let_go(st: &mut State<'_>) {
     use nacre_files::proto::separate::LET_GO;
     while st.ranges.count > 1 {
-        let Some([1, place, ..]) = ask_files(st, LET_GO, 0).ok().filter(|said| said.label == nacre_files::proto::status::OK).map(|said| said.words) else { return };
+        let Some([1, place, ..]) = ask_files(st, LET_GO, 0, 0).ok().filter(|said| said.label == nacre_files::proto::status::OK).map(|said| said.words) else { return };
         let Some(at) = st.extents().position(|extent| extent.start.checked_mul(u64::from(st.logical)) == Some(place)) else {
             println!("root: WRONG, the file service let go of a partition at {place}, which it was not given");
             return;
@@ -1230,18 +1230,19 @@ fn let_go(st: &mut State<'_>) {
 }
 
 /// One of `proto::separate`, asked of the file service about the partition that
-/// begins at `place` of the drive, in bytes.
-fn ask_files(st: &State<'_>, what: u64, place: u64) -> Result<Message, user::Error> {
+/// begins at `place` of the drive, in bytes. `shown` is for `GIVE_UP`.
+fn ask_files(st: &State<'_>, what: u64, place: u64, shown: u64) -> Result<Message, user::Error> {
     let cap = st.rewire_cap.filter(|_| st.files.as_ref().is_some_and(|files| !ended(files.domain))).ok_or(user::Error::NoCapability)?;
-    let message = Message::new(nacre_files::proto::op::SEPARATE, [what, place, 0, 0]);
+    let message = Message::new(nacre_files::proto::op::SEPARATE, [what, place, shown, 0]);
     call(cap, &message, 0, clock().saturating_add(nacre_files::attach::JOIN_ANSWER_NS))
 }
 
 /// What the shell asks about a partition of the volume that is to leave it, or to
 /// stay (`docs/design-strands.md` 5), passed on to the file service: only for a
-/// partition that the shell names by its number, its start and its size.
+/// partition that the shell names by its number, its start and its size. `shown` is
+/// the shell's fourth word.
 #[inline(never)]
-fn separate_partition(st: &State<'_>, what: u32, asked: Free) -> Leaving {
+fn separate_partition(st: &State<'_>, what: u32, asked: Free, shown: u64) -> Leaving {
     use nacre_files::proto::{separate, status};
     let same = |(extent, number): (Extent, u32)| number != 0 && (number, extent.start, extent.blocks) == (asked.number, asked.start, asked.blocks);
     if !st.extents().zip(st.partitions.numbers).any(same) {
@@ -1257,7 +1258,7 @@ fn separate_partition(st: &State<'_>, what: u32, asked: Free) -> Leaving {
         strand::op::STOP => separate::STOP,
         _ => separate::GIVE_UP,
     };
-    match ask_files(st, what, place) {
+    match ask_files(st, what, place, shown) {
         Ok(said) if said.label == status::OK && what == separate::ROOM => Leaving::Room(said.words),
         Ok(said) if said.label == status::OK || said.label == status::FAILED => Leaving::Said([said.words[0], said.words[1]]),
         Ok(said) if said.label == status::NOT_FOUND => Leaving::NotPart,

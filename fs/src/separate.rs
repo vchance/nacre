@@ -18,11 +18,14 @@ use crate::rings::PartId;
 
 /// Why a part does not leave, or stay: every text that [`Error::NotSeparated`]
 /// has, as [`crate::join::REASONS`].
-pub const REASONS: [&str; 3] = [
+pub const REASONS: [&str; 4] = [
     "a partition is leaving already",
     "it is the only partition of the volume",
     "the partition is empty already, and leaves",
+    "other blocks do not read now than those whose files were shown",
 ];
+/// What is to be given up is not what the person was shown ([`Fs::unread_mark`]).
+pub const NOT_SHOWN: Error = Error::NotSeparated(REASONS[3]);
 const ONE_ALREADY: Error = Error::NotSeparated(REASONS[0]);
 const ONLY: Error = Error::NotSeparated(REASONS[1]);
 const EMPTY_ALREADY: Error = Error::NotSeparated(REASONS[2]);
@@ -694,7 +697,9 @@ impl<D: BlockDevice> Fs<D> {
     /// The blocks that do not read are given up: a block of zeros takes the place
     /// of each. Whatever has one of them fails its hash and reads as an error, as
     /// it did, and the move can end. A person has said so, who was shown
-    /// [`Fs::unread_files`]. `NoSpace` if there is no room for the zeros.
+    /// [`Fs::unread_files`] or the pages of [`Fs::name_unread`], and
+    /// [`Fs::unread_mark`] is still what it was then. `NoSpace` if there is no room
+    /// for the zeros.
     pub fn give_up_unread(&mut self) -> Result<(), Error> {
         self.writable()?;
         self.take_over()?;
@@ -720,6 +725,13 @@ impl<D: BlockDevice> Fs<D> {
     /// each.
     pub(crate) fn unread(&self) -> Vec<u64> {
         self.leaving.unread.iter().map(|&(at, _)| at).collect()
+    }
+
+    /// A number for which blocks do not read: another one where they are others.
+    pub fn unread_mark(&self) -> u64 {
+        let mut bad = self.unread();
+        bad.sort_unstable();
+        bad.iter().fold(0xcbf2_9ce4_8422_2325, |mark, at| (mark ^ at).wrapping_mul(0x100_0000_01b3).rotate_left(23))
     }
 
     /// The part is empty: its free runs leave the table, and then it is not

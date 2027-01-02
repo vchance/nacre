@@ -373,7 +373,7 @@ pub struct Session {
 const fn generation_of(label: u32, words: [u64; 4]) -> Option<u64> {
     match label & proto::OP_MASK {
         op::INFO => Some(words[0]),
-        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME | op::PARTS => Some(words[3]),
+        op::BEGIN | op::COMMIT | op::SYNC | op::VOLUME | op::PARTS | op::UNREAD => Some(words[3]),
         _ => None,
     }
 }
@@ -807,6 +807,13 @@ impl Session {
     /// [`Session::fetch`].
     pub fn parts(&mut self) -> Result<[u64; 4], Error> {
         self.request(op::PARTS, [0; 4], &[])
+    }
+
+    /// A step of naming what is lost with the blocks that do not read; `what` is
+    /// one of `proto::unread`. (bytes, one of its answers, 0, generation); the page,
+    /// for `proto::take_lost`, is left for [`Session::fetch`].
+    pub fn unread(&mut self, what: u64) -> Result<[u64; 4], Error> {
+        self.request(op::UNREAD, [what, 0, 0, 0], &[])
     }
 
     /// The handle of `path` below the folder `dir`.

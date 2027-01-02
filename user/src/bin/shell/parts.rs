@@ -15,7 +15,8 @@ use nacre_fs::device::BLOCK;
 use nacre_fs::separate::REASONS as WHY_NOT;
 use nacre_fs::format::Geometry;
 use nacre_supervise::strand::{self, Joined, Kind, Leaving, Line};
-use user::files::proto::{PART_BYTES, PartLine};
+use nacre_linker::list::printable;
+use user::files::proto::{BUFFER, PART_BYTES, PartLine, take_lost, unread};
 use user::link::shell::{PARTS, PARTS_SIGNAL};
 use user::{Error, Message, call, clock, signal};
 
@@ -32,6 +33,8 @@ const LIST_NS: u64 = 5_000_000_000;
 /// And over a joining: the file service's answer, and four calls to the driver,
 /// each of which may be slow.
 const JOIN_NS: u64 = nacre_files::attach::JOIN_ANSWER_NS + 4 * nacre_blk::DRIVER_CALL_WAIT_NS;
+/// How often it is said that the names of what is lost are still looked for.
+const LOOKING_NS: u64 = 10_000_000_000;
 
 /// A size as people say it, in tenths, never more than it is.
 struct Size(u64);
@@ -229,6 +232,63 @@ impl Jobs {
         if joined == Joined::Done { Ok(()) } else { Err(Failure::Reported) }
     }
 
+    /// Says each file and version that is lost with the blocks that do not read.
+    /// Without an error the list was whole: only then may the person be asked to
+    /// give them up, and only those, for which the mark stands that this gives. It
+    /// may take long on a large pool, and Ctrl-C ends it.
+    fn name_lost(&mut self) -> Result<u64, Failure> {
+        let grant = self.sources().files.ok_or(Failure::Said("there is no file system"))?;
+        let odd = || Failure::Said("the file system's answer makes no sense");
+        let mut session = storage::open(grant)?;
+        let (mut what, mut count, mut quiet_since) = (unread::BEGIN, 0u64, clock());
+        let mut page = Vec::new();
+        let mut listed = None;
+        let mark = loop {
+            self.unstopped()?;
+            let [bytes, state, mark, _] = waiting::for_answer(What::Files, || session.unread(what)).map_err(storage::said)?;
+            let reopened = core::mem::take(&mut session.reopened);
+            if what != unread::BEGIN && (reopened || listed != Some(mark)) {
+                writeln!(self, "the blocks that do not read are others now: the list begins anew")?;
+                (what, count) = (unread::BEGIN, 0);
+                continue;
+            }
+            listed = Some(mark);
+            if state == unread::LOOKING {
+                what = unread::ON;
+                if clock().saturating_sub(quiet_since) > LOOKING_NS {
+                    writeln!(self, "still looking for the files that have them (Ctrl-C ends it)")?;
+                    quiet_since = clock();
+                }
+                continue;
+            }
+            page.clear();
+            page.resize(usize::try_from(bytes).ok().filter(|&bytes| bytes <= BUFFER).ok_or_else(odd)?, 0);
+            session.fetch(&mut page).map_err(storage::said)?;
+            let mut left = &page[..];
+            while !left.is_empty() {
+                let (lost, rest) = take_lost(left).ok_or_else(odd)?;
+                left = rest;
+                count += 1;
+                match (&lost.path, lost.now) {
+                    (Some(path), true) => writeln!(self, "  {}", printable(path))?,
+                    (Some(path), false) => writeln!(self, "  {}, only old versions of it", printable(path))?,
+                    (None, true) => writeln!(self, "  files or folders whose names do not read either")?,
+                    (None, false) => writeln!(self, "  old versions whose names do not read either")?,
+                }
+            }
+            quiet_since = clock();
+            match state {
+                unread::LAST => break mark,
+                unread::PAGE => what = unread::NEXT,
+                _ => return Err(odd()),
+            }
+        };
+        if count == 0 {
+            writeln!(self, "  no file and no old version")?;
+        }
+        Ok(mark)
+    }
+
     /// `separate NAME ...`. Before it begins the person is told what moves, what
     /// room is left for programs until it has ended, and that old versions may go
     /// sooner.
@@ -249,8 +309,9 @@ impl Jobs {
         let &(part, &line) = found;
         let number = line.number;
         let name = &pool.name;
-        let ask = |label: u32| {
-            let words = [u64::from(number), line.start, line.blocks, 0];
+        let mut shown = 0;
+        let ask = |label: u32, shown: u64| {
+            let words = [u64::from(number), line.start, line.blocks, shown];
             match waiting::for_answer(What::Files, || ask_root(label, words, JOIN_NS)) {
                 Ok(said) => Leaving::of(said.label, said.words),
                 Err(Error::NoCapability) => Leaving::NotNow,
@@ -263,7 +324,12 @@ impl Jobs {
                 if part.progress.unread == 0 {
                     return Err(Failure::Number("no block was found that does not read, or not yet: partition", number));
                 }
-                writeln!(self, "{} blocks of partition {number} do not read. Files and old versions that have one of them stay, and give an error where it was.", part.progress.unread)?;
+                if part.left != part.progress.unread {
+                    return Err(Failure::Said("everything else is moved first, and more may be found that does not read (type parts)"));
+                }
+                writeln!(self, "{} blocks of partition {number} do not read. They are in:", part.progress.unread)?;
+                shown = self.name_lost()?;
+                writeln!(self, "These stay, and give an error where such a block was.")?;
                 if !self.ask("These blocks are then given up for good. Type GIVE UP: ", b"GIVE UP\n", interrupts)? {
                     writeln!(self, "nothing was changed")?;
                     return Ok(());
@@ -271,7 +337,7 @@ impl Jobs {
                 (strand::op::GIVE_UP, format!("they are given up, and partition {number} goes on leaving"))
             }
             Separate::Part(_) => {
-                let [holds, free, missing, for_programs] = match ask(strand::op::ROOM) {
+                let [holds, free, missing, for_programs] = match ask(strand::op::ROOM, 0) {
                     Leaving::Room(words) => words,
                     other => {
                         said(self, other, "")?;
@@ -298,7 +364,7 @@ impl Jobs {
                 (strand::op::BEGIN, format!("partition {number} is leaving {name}"))
             }
         };
-        let answer = ask(label);
+        let answer = ask(label, shown);
         if said(self, answer, &done)? { Ok(()) } else { Err(Failure::Reported) }
     }
 }

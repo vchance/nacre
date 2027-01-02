@@ -432,6 +432,54 @@ pub mod op {
     /// with what each says; or `FAILED` -> [`crate::service::Separated::words`].
     /// `NOT_FOUND`: no such part. Any other badge: `UNSUPPORTED`.
     pub const SEPARATE: u32 = 45;
+    /// (one of [`super::unread`], 0, 0, 0) -> (bytes of the page, one of
+    /// [`super::unread`]'s answers, a mark, generation): what is lost with the
+    /// blocks that do not read and that keep a part from leaving, a page at a time,
+    /// written by [`super::put_lost`]. The mark is another one where the blocks are
+    /// others: then what was said before is no longer all, and the list begins anew. A call does a little of it, so that other
+    /// requests come between two: as long as it answers `LOOKING` it is asked to go
+    /// on. One client at a time. A derived grant: `DENIED`.
+    pub const UNREAD: u32 = 46;
+}
+
+/// The words of [`op::UNREAD`].
+pub mod unread {
+    /// Begin, with the first page.
+    pub const BEGIN: u64 = 0;
+    /// Go on with the page that is looked for.
+    pub const ON: u64 = 1;
+    /// The page was read: look for the next.
+    pub const NEXT: u64 = 2;
+
+    /// The page is not whole yet; there are no bytes.
+    pub const LOOKING: u64 = 0;
+    /// It is, and there are more.
+    pub const PAGE: u64 = 1;
+    /// It is, and it is the last.
+    pub const LAST: u64 = 2;
+}
+
+/// Writes one of the lost to the start of `out`; the bytes it took, or `None` if
+/// there are too few.
+pub fn put_lost(lost: &nacre_fs::unread::Lost, out: &mut [u8]) -> Option<usize> {
+    let path = lost.path.as_deref().unwrap_or_default().as_bytes();
+    let length = u16::try_from(path.len()).ok()?;
+    let out = out.get_mut(..12 + path.len())?;
+    out[..8].copy_from_slice(&lost.commit.to_le_bytes());
+    out[8] = u8::from(lost.now);
+    out[9] = u8::from(lost.path.is_some());
+    out[10..12].copy_from_slice(&length.to_le_bytes());
+    out[12..].copy_from_slice(path);
+    Some(12 + path.len())
+}
+
+/// The first of the lost in `bytes`, and what follows it.
+pub fn take_lost(bytes: &[u8]) -> Option<(nacre_fs::unread::Lost, &[u8])> {
+    let (head, rest) = bytes.split_first_chunk::<12>()?;
+    let [commit @ .., now, named, low, high] = *head;
+    let (path, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([low, high])))?;
+    let path = if named != 0 { Some(core::str::from_utf8(path).ok()?.into()) } else { None };
+    Some((nacre_fs::unread::Lost { commit: u64::from_le_bytes(commit), now: now != 0, path }, rest))
 }
 
 /// What [`op::SEPARATE`] is asked for.
@@ -443,7 +491,9 @@ pub mod separate {
     pub const BEGIN: u64 = 2;
     /// The one that is leaving stays, whichever it is.
     pub const STOP: u64 = 3;
-    /// The blocks that do not read, and that hold the move up, are given up.
+    /// The blocks that do not read, and that hold the move up, are given up: those
+    /// whose mark, from [`op::UNREAD`](super::op::UNREAD), is the word after the
+    /// place.
     pub const GIVE_UP: u64 = 4;
     /// -> (1, where it begins, 0, 0): a partition that the service was given and
     /// that is no part of the volume: it has left, or was to join and did not. The

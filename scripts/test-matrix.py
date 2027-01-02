@@ -20497,7 +20497,7 @@ def run_full_separate(machine, name, log, timeout):
         says(joins(b, called), "join", "partition 3 is part of")
         b.answered(f"separate {called} stop", "no partition is leaving the pool")
         b.answered(f"separate {called} 9", "the pool has no partition of that number")
-        b.serial("run --read /live.lua --write /in --space 2G /lua /live.lua\r")
+        b.serial("run --read /live.lua --write /in --space 14M /lua /live.lua\r")
         b.wait(lambda: said_in("started lua", b.output()), "the program's start")
         time.sleep(2)
         b.serial("\x1d")

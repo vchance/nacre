@@ -411,6 +411,9 @@ pub struct Service<D: BlockDevice + Clone> {
     changed: bool,
     /// The steps of a part that is leaving ([`strand`]).
     pace: strand::Pace,
+    /// What is lost with the blocks that keep it ([`op::UNREAD`]), and the opening
+    /// of the pool that this is about.
+    naming: (u64, nacre_fs::unread::Naming),
     /// The bytes the pool had written when this service started, to tell whether it has written since.
     written_at_start: u64,
 }
@@ -697,6 +700,7 @@ impl<D: BlockDevice + Clone> Service<D> {
             hold: false,
             changed: false,
             pace: strand::Pace::default(),
+            naming: Default::default(),
             written_at_start: 0,
         }
     }
@@ -1781,7 +1785,7 @@ impl<D: BlockDevice + Clone> Service<D> {
                 Ok(([result[0], result[1], result[2], generation], output))
             }
             // What a program that was handed folders has no use for.
-            op::INFO | op::VOLUME | op::PARTS if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
+            op::INFO | op::VOLUME | op::PARTS | op::UNREAD if session.grant & DERIVED_BADGE != 0 => refuse(status::DENIED),
             op::PARTS => {
                 let leaving = fs.separation();
                 let mut end = 0;
@@ -1794,6 +1798,11 @@ impl<D: BlockDevice + Clone> Service<D> {
                 }
                 let info = fs.info();
                 Ok(([end as u64, info.free_blocks, info.data_blocks, generation], end))
+            }
+            op::UNREAD => {
+                let (of, naming) = &mut self.naming;
+                let (state, end) = strand::name_unread(fs, naming, core::mem::replace(of, generation) != generation, a, buffer)?;
+                Ok(([end as u64, state, fs.unread_mark(), generation], end))
             }
             op::INFO => Ok(([generation, fs.head(), fs.info().free_blocks, flags], 0)),
             op::VOLUME => {

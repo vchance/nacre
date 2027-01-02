@@ -2035,7 +2035,7 @@ fn tell_let_go<D: Rewirable>(server: &Server<D>, current: &[D]) {
 #[inline(never)]
 fn separate<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachment: &mut Attachment<Waiting>, answer: u64, words: [u64; 4]) {
     use proto::separate as ask;
-    let [what, place, ..] = words;
+    let [what, place, shown, _] = words;
     let changes = matches!(what, ask::BEGIN | ask::STOP | ask::GIVE_UP);
     if changes && !attachment.detached() {
         // The calls that wait for a group checkpoint are answered first.
@@ -2064,7 +2064,7 @@ fn separate<D: Rewirable>(server: &mut Server<D>, current: &mut Vec<D>, attachme
         let done = match what {
             ask::BEGIN => server.service.separate(place),
             ask::STOP => server.service.stop_separating(),
-            _ => server.service.give_up_unread(),
+            _ => server.service.give_up_unread(shown),
         };
         WORK_UNTIL.store(0, Ordering::Relaxed);
         println!("files: a partition was to {}: {done:?}", ["leave", "stay", "leave without what does not read"][(what - ask::BEGIN) as usize]);

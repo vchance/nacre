@@ -18,7 +18,7 @@ pub mod op {
     /// It stays after all.
     pub const STOP: u32 = 5;
     /// It leaves without the blocks that do not read, which a person has given
-    /// up.
+    /// up. The fourth word is the file service's mark of what the person was shown.
     pub const GIVE_UP: u32 = 6;
 }
 

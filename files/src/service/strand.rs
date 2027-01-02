@@ -2,9 +2,16 @@
 //! (`docs/design-strands.md` 5): begun and stopped for the supervisor, and moved
 //! on in steps between two requests, at a pace that spares programs.
 
-use nacre_fs::{BlockDevice, Error, Moving, Room, Slice};
+use nacre_fs::separate::NOT_SHOWN;
+use nacre_fs::unread::Naming;
+use nacre_fs::{BlockDevice, Error, Fs, Moving, Room, Slice};
 
 use super::{Clock, Service};
+use crate::proto::{put_lost, unread};
+
+/// The nodes that one call reads for the names of what is lost: 256 KiB, as a
+/// step of the move.
+const NAME_NODES: u32 = 16;
 
 /// After the pool was opened, or opened again, a move that was going on waits
 /// this long: what starts then needs the disk more.
@@ -80,6 +87,34 @@ impl Separated {
     }
 }
 
+/// `op::UNREAD`: one step, and the page if it is whole. `anew`: the pool was
+/// opened again, or nobody asked before.
+pub(super) fn name_unread<D: BlockDevice>(fs: &mut Fs<D>, naming: &mut Naming, anew: bool, what: u64, buffer: &mut [u8]) -> Result<(u64, usize), Error> {
+    match what {
+        unread::BEGIN => *naming = Naming::default(),
+        _ if anew => *naming = Naming::default(),
+        unread::ON => {}
+        unread::NEXT => naming.next_page(),
+        _ => return Err(Error::InvalidArgument),
+    }
+    if fs.separation().is_none_or(|separation| separation.unread == 0) {
+        *naming = Naming::default();
+        return Ok((unread::LAST, 0));
+    }
+    // It reads what the last checkpoint wrote.
+    if fs.unsaved() {
+        fs.checkpoint()?;
+    }
+    if !fs.name_unread(naming, NAME_NODES)? {
+        return Ok((unread::LOOKING, 0));
+    }
+    let mut end = 0;
+    for lost in naming.page() {
+        end += buffer.get_mut(end..).and_then(|out| put_lost(lost, out)).ok_or(Error::Internal("a page of names is longer than the buffer"))?;
+    }
+    Ok((if naming.is_last() { unread::LAST } else { unread::PAGE }, end))
+}
+
 /// How a move stands, for a person.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
@@ -147,10 +182,12 @@ impl<D: BlockDevice + Clone> Service<D> {
         self.between_requests(|fs| fs.stop_separating())
     }
 
-    /// The blocks that do not read are given up, as a person has said.
+    /// The blocks that do not read are given up, as a person has said who was
+    /// shown what is lost with them; `shown` is the mark that `op::UNREAD` gave
+    /// with it. Refused if they are others by now.
     #[inline(never)]
-    pub fn give_up_unread(&mut self) -> Separated {
-        let done = self.between_requests(|fs| fs.give_up_unread());
+    pub fn give_up_unread(&mut self, shown: u64) -> Separated {
+        let done = self.between_requests(|fs| if fs.unread_mark() == shown { fs.give_up_unread() } else { Err(NOT_SHOWN) });
         self.pace.next = 0;
         done
     }
