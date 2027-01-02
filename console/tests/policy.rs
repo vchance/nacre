@@ -207,7 +207,14 @@ fn what_is_shown() {
         Given { how: How::Library, path: "/lib/z.so", opened: None },
         Given { how: How::Listed, path: "y.so", opened: None },
     ];
-    let start = Start { program: "/bin/tool", given: &given, store: Some(64), memory: 8 << 20, said_memory: true, linked: false, notes: "", summary: false };
+    let start = Start { program: "/bin/tool", given: &given, store: Some(64), memory: 8 << 20, said_memory: true, linked: false, window: false, notes: "", summary: false };
+    let windowed = shown(&Start { window: true, ..start }, 79);
+    assert!(windowed.contains("  window           one; it sees keys only while its window has the focus\n  console          none: it runs beside the shell\n"), "{windowed}");
+    assert_eq!(
+        Policy::read(whole("[nacre]\nwindow = true").as_bytes()).unwrap().launch("/p", "", [].into_iter()).unwrap().window,
+        true
+    );
+    assert!(Policy::read(whole("[nacre]\nwindow = 1").as_bytes()).is_err());
     assert_eq!(
         shown(&start, 79),
         "/bin/tool may\n\
@@ -246,7 +253,7 @@ fn a_path_cannot_look_like_the_list() {
         for pad in 0..columns {
             let path = format!("/a{}{line}{}| x {GOES_ON}/b ", " ".repeat(pad), " ".repeat(columns - pad));
             let given = [Given { how: How::Change, path: &path, opened: Some(&path) }];
-            let start = Start { program: &path, given: &given, store: Some(1), memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
+            let start = Start { program: &path, given: &given, store: Some(1), memory: 1 << 20, said_memory: true, linked: false, window: false, notes: "", summary: false };
             let out = shown(&start, columns);
             assert!(out.lines().all(|row| row.len() <= columns), "{out}");
             // Whole again, it is the path with its blanks written out.
@@ -261,7 +268,7 @@ assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
         }
     }
     let blanks = |path: &str| {
-        let start = Start { program: path, given: &[], store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
+        let start = Start { program: path, given: &[], store: None, memory: 1 << 20, said_memory: true, linked: false, window: false, notes: "", summary: false };
         shown(&start, 79).lines().next().unwrap().to_string()
     };
     assert_eq!(blanks("/a b"), "\"/a b\" may");
@@ -273,7 +280,7 @@ assert_eq!(one.matches(&written(&path)).count(), 3, "{one}");
 fn a_list_is_shown_a_screenful_at_a_time() {
     let long = format!("/{}", "n".repeat(500));
     let given = [Given { how: How::Read, path: &long, opened: None }];
-    let start = Start { program: "/t", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
+    let start = Start { program: "/t", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, window: false, notes: "", summary: false };
     let whole = shown(&start, 79);
     let all = whole.lines().count();
     // A page of all rows, of all but one, and small ones: together they are
@@ -362,7 +369,7 @@ fn the_summary_is_last_and_the_notes_are_paged() {
         Given { how: How::Change, path: "/out", opened: None },
         Given { how: How::Change, path: "/more", opened: None },
     ];
-    let plain = Start { program: "/bin/tool", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, notes: "", summary: false };
+    let plain = Start { program: "/bin/tool", given: &given, store: None, memory: 1 << 20, said_memory: true, linked: false, window: false, notes: "", summary: false };
     let with = Start { notes: "  volumes          photos = X (fat)\n  if allowed       it runs\n", summary: true, ..plain };
     let (mut a, mut b) = (String::new(), String::new());
     let (rows_plain, rows_with) = (plain.say(&mut a, 79, 0, 100).unwrap(), with.say(&mut b, 79, 0, 100).unwrap());

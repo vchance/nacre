@@ -27,17 +27,19 @@ pub const fn height(width: usize) -> usize {
 pub enum Face {
     Text,
     Space,
+    Work,
 }
 
 /// Writes the line's text into `out` and returns its length: the face, then
 /// who gets the keys, then `words`. `program` is the name of the program that
-/// has the terminal, `None` while Nacre has it.
+/// has the keys, with the number of its window if it has them through one;
+/// `None` while Nacre has them.
 ///
 /// A name is written between quotes after the word `program`, and a quote, a
 /// backslash and every byte that is not printable ASCII is written as `\xNN`:
 /// the only quotes are the line's own, so no name can end them and write
 /// `keys: Nacre` after.
-pub fn compose(face: Face, program: Option<&[u8]>, words: &str, out: &mut [u8; COLUMNS]) -> usize {
+pub fn compose(face: Face, program: Option<(&[u8], Option<u32>)>, words: &str, out: &mut [u8; COLUMNS]) -> usize {
     let mut at = 0;
     let mut put = |bytes: &[u8]| {
         for &byte in bytes {
@@ -50,10 +52,11 @@ pub fn compose(face: Face, program: Option<&[u8]>, words: &str, out: &mut [u8; C
     put(match face {
         Face::Text => b" text   keys: ",
         Face::Space => b" space  keys: ",
+        Face::Work => b" work   keys: ",
     });
     match program {
         None => put(b"Nacre"),
-        Some(name) => {
+        Some((name, number)) => {
             put(b"program \"");
             for &byte in name.iter().take(NAME) {
                 if matches!(byte, b' '..=b'~') && byte != b'"' && byte != b'\\' {
@@ -67,6 +70,20 @@ pub fn compose(face: Face, program: Option<&[u8]>, words: &str, out: &mut [u8; C
                 put(b"...");
             }
             put(b"\"");
+            // The number of its window, outside the quotes: it is Nacre's.
+            if let Some(mut number) = number {
+                let mut digits = [b' '; 11];
+                let mut first = digits.len();
+                loop {
+                    first -= 1;
+                    digits[first] = b'0' + (number % 10) as u8;
+                    number /= 10;
+                    if number == 0 {
+                        break;
+                    }
+                }
+                put(&digits[first - 1..]);
+            }
         }
     }
     if !words.is_empty() {

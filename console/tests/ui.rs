@@ -13,7 +13,7 @@ use proptest::prelude::*;
 
 fn line(face: Face, program: Option<&[u8]>, words: &str) -> String {
     let mut out = [0; COLUMNS];
-    let len = compose(face, program, words, &mut out);
+    let len = compose(face, program.map(|p| (p, None)), words, &mut out);
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
 
@@ -23,6 +23,9 @@ fn the_line_says_the_face_and_who_gets_the_keys() {
     assert_eq!(line(Face::Space, None, ""), " space  keys: Nacre");
     assert_eq!(line(Face::Text, Some(b"edit"), ""), " text   keys: program \"edit\"");
     assert_eq!(line(Face::Text, None, "no"), " text   keys: Nacre   no");
+    let mut out = [0; COLUMNS];
+    let len = compose(Face::Work, Some((b"panes 7", Some(12))), "", &mut out);
+    assert_eq!(&out[..len], b" work   keys: program \"panes 7\" 12");
 }
 
 #[test]

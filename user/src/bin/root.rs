@@ -1141,10 +1141,15 @@ const CONSOLE_PAGES: usize = 256;
 /// What the console has beside them where there is a desktop: a thread's
 /// stack and the page tables of the screen program's picture.
 const CONSOLE_DESKTOP_PAGES: usize = 64;
-/// What the screen program has beside its picture.
-const DESK_PAGES: usize = 128;
+/// What the screen program has beside its picture: itself, and the page
+/// tables of the windows' pictures, which stay once made: eight places of
+/// 64 MiB are at most 32 tables each.
+const DESK_PAGES: usize = 512;
 /// Whether there is a desktop: the shell is told.
 static DESKTOP: AtomicBool = AtomicBool::new(false);
+/// The screen program's endpoint as the shell is given it; 0 where there is
+/// none.
+static DESK_SERVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The serial port: its registers or ports, its interrupt line and the first
 /// port (0 for registers).
@@ -1302,15 +1307,25 @@ fn start_desk(
     let bytes = console::picture::bytes(width, height).ok_or("no room below the console's line")?;
     let argument = desk::Argument { width, height, layout: screen.layout };
     let badged = derive(service, SEND | GRANT, console::protocol::DESK_BADGE).map_err(|_| "no capability")?;
-    let mut capabilities = [give(badged, desk::CONSOLE, SEND | GRANT, 0); 3];
+    // Its endpoint: it alone receives on it, and the shell calls.
+    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+    let calls = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability")?;
+    let mut capabilities = [give(badged, desk::CONSOLE, SEND | GRANT, 0); 4];
     capabilities[1] = give(frames, desk::FRAMES, SIGNAL, 1);
-    let mut count = 2;
+    capabilities[2] = give(endpoint, desk::SERVICE, RECEIVE, 0);
+    let mut count = 3;
     if let Some(keys) = keys {
         capabilities[count] = give(keys, desk::KEYS, WAIT, 0);
         count += 1;
     }
     let started = start(boot, "desk", argument.pack(), &capabilities[..count], bytes / 4096 + DESK_PAGES);
     delete(badged).map_err(|_| "could not delete")?;
+    delete(endpoint).map_err(|_| "could not delete")?;
+    if started.is_some() {
+        DESK_SERVICE.store(calls, Relaxed);
+    } else {
+        delete(calls).map_err(|_| "could not delete")?;
+    }
     delete(started.ok_or("could not start it")?).map_err(|_| "could not delete")
 }
 
@@ -1375,8 +1390,13 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     if terminal.tls {
         argument |= user::link::shell::WITH_TLS;
     }
+    let desk = DESK_SERVICE.load(Relaxed);
     if DESKTOP.load(Relaxed) {
         argument |= user::link::shell::WITH_DESK;
+        if desk != 0 {
+            capabilities[count] = give(desk, user::link::shell::DESK, SEND | GRANT, 0);
+            count += 1;
+        }
     }
     if let Some(stick) = terminal.stick {
         capabilities[count] = give(stick, user::stick::wiring::SHELL, SEND | GRANT, 0);
@@ -1400,7 +1420,8 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     // Its commands on files and the network go deeper than most programs do.
     let shell = start_parent(boot, "shell", argument, &capabilities[..count], shell_pages)
         .ok_or("no shell")?;
-    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy].into_iter().flatten() {
+    let desk = (desk != 0).then_some(desk);
+    for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy, desk].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
     }
     // `log`, `tls` and `time` are the shell's alone from here.

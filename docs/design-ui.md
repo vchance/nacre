@@ -1,6 +1,7 @@
 # A screen for Nacre: the space, its panes, and the window system under them
 
-Status: **stages 0 and 1 are approved and built (section 9a); no later stage is approved.** Written 2027-01-01 against
+Status: **stages 0 and 1 are approved and built (section 9a). On 2027-01-01 the owner approved stages 2 and 3, in the
+emulator, and no later one** (stage 2 as built: 9b). Written 2027-01-01 against
 `c6ebbcf2` (`master`). Claims about the code cite file and line at that commit. No code was compiled or run for this
 text. Marks: **[R]** read in a file named here; **[M]** measured, in a document named here; **[G]** a guess or an
 estimate, with what it rests on; **(not checked)** where I did not look. A reviewer read the first version against
@@ -1001,10 +1002,56 @@ today; any other is refused.
 **Window badges** are every badge with the top bit set (`console::protocol::WINDOW_BADGE`). Their two requests do not
 exist yet, so every request is refused; `console/tests/server.rs` tries each under each badge.
 
+## 9b. Stage 2 as built: windows
+
+The code: `console/src/{window,scene,panes}.rs` (pure, host-tested; the `console` fuzz target drives the events ring
+and the gates), `user/src/gui.rs` (the messages, and what a program with a window is written against),
+`user/src/bin/console/{desktop,windows}.rs`, `user/src/bin/desk.rs`, `user/src/bin/shell/desktop.rs`,
+`user/src/bin/panes.rs` (a program with a window). No kernel ABI, kernel limit or disk format changed, and no rule
+was loosened. The boot is `x86-full-desk-windows`, in the daily run.
+
+**What the person does and sees.** `run --window panes left`, and again with `right`; the shell says `started 1` and
+its prompt is there at once. **Ctrl-]** at the prompt shows the windows, side by side in tiles (one, two, then 2x2,
+3x2, 3x3); the line says `work   keys: program "panes" 2`, the number being the window's and the program's in
+`list`; the window with the keys has a bright frame. **Alt-Tab** and Alt-Shift-Tab change it. **Ctrl-\\** is the
+text and the prompt. A program that ends, or is ended with `end`, takes its window with it. Asked about a policy
+with `[nacre] window = true`, the person reads:
+
+```
+  window           one; it sees keys only while its window has the focus
+  console          none: it runs beside the shell
+```
+
+and `access` says `window  one; it sees keys only while its window has the focus`.
+
+**Changed from the design, and why:**
+
+| What the text said | What is built | Why |
+|---|---|---|
+| Focus: the console tells the shell, the shell decides and tells the console and `desk` (2.4) | **The console decides**, from the list the shell gave it. The shell only says which windows there are, and `desk` is not told of the focus: the console draws its frame over the picture | The shell waits in a read at its prompt and hears nothing. So the chord works whatever the shell and `desk` are doing, and `desk` cannot mark another window as the one with the keys |
+| A window program has the console too (2.6's policy words) | **A window program has no console** and is not waited for: it runs beside the shell. `--output` is refused with `--window` | Two programs cannot both be in the foreground, and a lent console is one at a time. Text programs get windows of their own in stage 3 |
+| The shell places the windows; a resize comes from it (2.3 point 7) | One pure function of the number of windows and their order (`console::window::outer`), which the console and `desk` each work out; the console writes the resize into the ring | Nothing to keep in step but the list |
+| Request `open`, with the size from the shell's placing (2.3) | `size` asks it, `picture` hands the pixels over, `bare` lets the old ones go before new ones are made, so that a program needs one picture's memory and no more | |
+| The library draws into a second buffer (2.3 point 5) | Not built: a program draws in the picture `desk` reads | A half-drawn frame of its own may be seen for one frame |
+| `desk` has a deadline of 50 ms from the shell (1.3 rule 3) | 500 ms | An emulated machine composes a screen more slowly than that |
+| A new window opens behind unless started from the space (2.4) | It takes the keys **only while the screen shows the text**. While the windows are shown, one started then (from the serial port, which is also the prompt) opens behind | Whoever is typing into a window keeps the keys |
+| (not said) | **When the window with the keys goes, nobody has them** until the person presses Alt-Tab; the line says `keys: Nacre` and what is typed is dropped | A program can end in the middle of a password: the rest of it, and its Enter, must not land in a window nobody chose |
+| `close` (2.3 point 8) | **A program cannot close its window**: only the shell changes the list, and a window goes when its program ends. A program may let its picture go, and its empty tile stays | The console and `desk` each keep the list and work the places out from it. A window that could leave one of them alone would have another's picture shown where its own keys still go |
+| Window chords (4.4) | Alt-Tab and Alt-Shift-Tab, in a desktop kernel only: elsewhere Alt-Tab is Tab as before | |
+| A window's second line and tabs of what the program holds (2.5) | The frame has the number and the name | Nothing says what a program holds in the picture yet: `access` does |
+| `desk` restarted by the root task (2.7) | **Not built.** When `desk` ends or hangs the console goes to the text and says so; windows are gone until the next start, and their programs run on without being seen until ended | Restarting needs the root task's supervision and the shell to give the list again |
+| Record of 64 bytes with a key's code (2.3 point 3) | A key is the bytes it gives a terminal (`a`, `ESC [ A`), not a code; there are no key-up events | The console's decoder gives bytes. A program that needs key up and down needs more of it |
+
+**Limits.** A window program is a program of the shell's like any other: its domain and four threads come out of the
+shell's share, and eight run at once. Its memory is 2 MiB and, unless `--mem` says, the size of the screen's picture
+more (its window is at most that), which comes out of the shell's 16 or 64 MiB: on a large screen few fit, and one
+that cannot have its whole picture takes fewer lines of it.
+
 ## 10. Questions for the owner
 
 **Answered: the owner accepted the recommended answer to all five on 2027-01-01**, and approved building stages 0 and
-1 in the emulator. No later stage is approved. With them: Ctrl-] for the space, Ctrl-\\ for the text console; the
+1 in the emulator. Later the same day the owner approved stages 2 and 3, in the emulator; no later stage is
+approved. With them: Ctrl-] for the space, Ctrl-\\ for the text console; the
 shell runs the space; undo as today; the first desktop is kernel A without USB and network; flat look.
 
 1. **The two keys.** The Nacre key goes to the space; the text key always ends at the text prompt. (a) Ctrl-] for the

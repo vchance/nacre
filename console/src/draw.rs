@@ -29,6 +29,44 @@ impl Rect {
             height: self.height.min(height - y),
         }
     }
+
+    /// The part that is in both; `None` if nothing is.
+    pub fn intersection(self, other: Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = self.x.saturating_add(self.width).min(other.x.saturating_add(other.width));
+        let bottom = self.y.saturating_add(self.height).min(other.y.saturating_add(other.height));
+        (right > x && bottom > y).then(|| Rect::new(x, y, right - x, bottom - y))
+    }
+
+    /// The smallest rectangle that holds both.
+    pub fn union(self, other: Rect) -> Rect {
+        if self.width == 0 || self.height == 0 {
+            return other;
+        }
+        if other.width == 0 || other.height == 0 {
+            return self;
+        }
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let right = self.x.saturating_add(self.width).max(other.x.saturating_add(other.width));
+        let bottom = self.y.saturating_add(self.height).max(other.y.saturating_add(other.height));
+        Rect::new(x, y, right - x, bottom - y)
+    }
+}
+
+/// `0xRRGGBB` as a screen of `layout` keeps it.
+pub fn screen_colour(layout: Layout, rgb: u32) -> u32 {
+    match layout {
+        Layout::Bgr => rgb,
+        Layout::Rgb => rgb.swap_bytes() >> 8,
+        // Light or dark, by the sum of the three.
+        Layout::Mono => {
+            if (rgb >> 16 & 0xff) + (rgb >> 8 & 0xff) + (rgb & 0xff) > 3 * 0x50 {
+                0x00ff_ffff
+            } else {
+                0
+            }
+        }
+    }
 }
 
 /// A picture of `width` by `height` pixels, a line `width` pixels after the
@@ -38,6 +76,8 @@ pub struct Canvas<'a> {
     width: usize,
     height: usize,
     layout: Layout,
+    /// What is drawn is cut to this.
+    clip: Rect,
 }
 
 impl<'a> Canvas<'a> {
@@ -46,27 +86,37 @@ impl<'a> Canvas<'a> {
         if width.checked_mul(height)? > pixels.len() {
             return None;
         }
-        Some(Canvas { pixels, width, height, layout })
+        Some(Canvas { pixels, width, height, layout, clip: Rect::new(0, 0, width, height) })
     }
 
-    /// `0xRRGGBB` as the screen keeps it.
-    fn colour(&self, rgb: u32) -> u32 {
-        match self.layout {
-            Layout::Bgr => rgb,
-            Layout::Rgb => rgb.swap_bytes() >> 8,
-            // Light or dark, by the sum of the three.
-            Layout::Mono => {
-                if (rgb >> 16 & 0xff) + (rgb >> 8 & 0xff) + (rgb & 0xff) > 3 * 0x50 {
-                    0x00ff_ffff
-                } else {
-                    0
-                }
-            }
-        }
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Draws nothing outside `rect` until [`Canvas::unclip`].
+    pub fn clip(&mut self, rect: Rect) {
+        self.clip = rect.clip(self.width, self.height);
+    }
+
+    pub fn unclip(&mut self) {
+        self.clip = Rect::new(0, 0, self.width, self.height);
+    }
+
+    /// Writes pixels that are already as the screen keeps them, along a line
+    /// from `x`, `y`.
+    pub fn blit(&mut self, x: usize, y: usize, pixels: &[u32]) {
+        let Some(part) = Rect::new(x, y, pixels.len(), 1).intersection(self.clip) else {
+            return;
+        };
+        let at = part.y * self.width + part.x;
+        self.pixels[at..at + part.width].copy_from_slice(&pixels[part.x - x..part.x - x + part.width]);
     }
 
     pub fn fill(&mut self, rect: Rect, rgb: u32) {
-        let (rect, colour) = (rect.clip(self.width, self.height), self.colour(rgb));
+        let colour = screen_colour(self.layout, rgb);
+        let Some(rect) = rect.intersection(self.clip) else {
+            return;
+        };
         for y in rect.y..rect.y + rect.height {
             let at = y * self.width + rect.x;
             self.pixels[at..at + rect.width].fill(colour);

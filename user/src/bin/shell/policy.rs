@@ -78,6 +78,7 @@ pub struct Showing {
     stick: Vec<(String, Named)>,
     said_memory: bool,
     linked: bool,
+    window: bool,
     /// The policy's path, if it is in the pool.
     policy: Option<String>,
     /// The program's, as it is shown, and if it is in the pool.
@@ -246,6 +247,7 @@ impl Jobs {
             stick: Vec::new(),
             said_memory: launch.mem.is_some(),
             linked: policy.linked,
+            window: launch.window,
             policy: policy_at,
             from: String::new(),
             from_key: String::new(),
@@ -338,6 +340,11 @@ impl Jobs {
             reach_text.push_str(&shown.key);
             reach_text.push('\n');
         }
+        // A window is part of what a yes is to: one more line, so that the
+        // hash of a policy without one is what it was.
+        if showing.window {
+            reach_text.push_str("window\n");
+        }
         let reach = nacre_linker::list::hash(reach_text.as_bytes());
         // A `.wasm` pins the one value of its runner and translator; a compiled component the hash of the runner file that was read.
         let runner = if showing.runner { showing.pin.or(self.runner_read.map(|(_, hash, _)| hash)) } else { None };
@@ -358,6 +365,7 @@ impl Jobs {
             memory: pages as u64 * 4096,
             said_memory: showing.said_memory,
             linked: showing.linked,
+            window: showing.window,
             notes: &notes,
             summary: showing.allow.is_some(),
         };
