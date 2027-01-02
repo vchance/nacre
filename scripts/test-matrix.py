@@ -10845,43 +10845,6 @@ def limits_gigabytes_wrong(text):
     return []
 
 
-# MEASURE (temporary, not to be merged): what the translator takes for inputs of 1 to 3.6 MiB.
-def measure_translate_case(elf):
-    folder = os.environ["W1_DIR"]
-    made = lambda n: translate_components.component([translate_components.work(i, 12) for i in range(n)])
-    files = {"bin/translate": elf, "in/M1.WSM": made(3600), "in/M18.WSM": made(6500), "in/M30.WSM": made(10800), "out/keep": b""}
-    for tool in ("hexyl", "jaq"):
-        with open(os.path.join(folder, "tools", tool + ".wasm"), "rb") as f:
-            files[f"in/{tool}.wasm"] = f.read()
-    names = ["M30.WSM", "jaq.wasm", "hexyl.wasm"]
-    print("measure: " + ", ".join(f"{name} {len(files['in/' + name])}" for name in names), flush=True)
-
-    def script_of(said):
-        def command(name, extra):
-            def typed(text):
-                peaks = re.findall(r"measured \d+ KiB input, [^\r\n]*?(\d+) KiB of heap", text)
-                memory = 1500 if extra is None or not peaks else int(peaks[-1]) // 1024 + extra
-                print(f"measure: {name} with {memory}M", flush=True)
-                return f"run --mem {memory}M --input /in/{name} --output /out/{name} /bin/translate\r"
-            return typed
-
-        def done(count):
-            ran = lambda: len(re.findall(r"\d+ translate (?:exited|ended)[^\r\n]*|no room to start it", said())) >= count
-            return ([], ("wait", ran))
-
-        script, expected, count = [], ["nacre shell; type help", "> "], 0
-        for name in names:
-            for extra in (None, 6, 10):
-                script.append((expected, command(name, extra)))
-                count += 1
-                script.append(done(count))
-                expected = ["> "]
-        script.append((expected, None))
-        return script
-
-    return files, script_of
-
-
 def posix_output_case(elf):
     """`run --input` and `run --output` (docs/design-posix.md, the start block's version 3): the file is made whole, or not at all."""
     cap = 4 << 20
@@ -10984,7 +10947,7 @@ def posix_output_more_case(elf):
 
 POSIX_CASES = {"output": posix_output_case, "output2": posix_output_more_case, "limits": lambda elf: limits_case(elf, False), "limits-large": lambda elf: limits_case(elf, True),
                "files": posix_files_case, "lua": posix_lua_case, "run": posix_run_case, "denied": posix_denied_case, "entropy": posix_entropy_case, "damaged": posix_damaged_case, "std-hello": std_hello_case, "std-files": std_files_case, "std-random": std_random_case, "std-jsonxf": std_jsonxf_case, "std-files-lost": std_files_lost_case, "std-files-drv": std_files_drv_case, **{f"std-{name}": std_tests_case(name) for name in STD_TESTS_BOOTS}, "translate": translate_case,
-               "limits-gigabytes": limits_gigabytes_case, "measure": measure_translate_case,
+               "limits-gigabytes": limits_gigabytes_case,
                "translate-run": translate_run_case, "translate-setup": translate_setup_case, "translate-torn": translate_torn_case, "translate-module": translate_module_case}
 
 
@@ -11017,10 +10980,6 @@ def limits_large_machine():
 def limits_gigabytes_machine():
     note = "on 4 GiB a program writes 1 GiB of its own and ends, and the memory comes back; what does not fit is refused"
     return dict(with_memory(posix_machine("limits-gigabytes", note), "4G"), timeout=900)
-
-
-def measure_translate_machine():
-    return dict(with_memory(posix_machine("measure", "MEASURE"), "4G"), name="x86-full-measure-translate", timeout=3000, wasm=True, tools=True)
 
 
 def limits_restart_machine():
@@ -11304,7 +11263,7 @@ def run_posix(machine, name, log, timeout):
         print("".join(f"std-{what[4:]}: the test program {name} is {len(data)} bytes\n" for name, data in elf.items()), end="", flush=True)
     elif what in ("std-files", "std-files-lost", "std-files-drv", "std-stick", "std-random"):
         elf = std_files_elf()
-    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module", "measure"):
+    elif what in ("translate", "translate-run", "translate-setup", "translate-torn", "translate-module"):
         elf = translate_elf()
     else:
         elf = lua_elf() if what in ("lua", "files") or what in LIB_CASES else startcheck_elf()
@@ -11392,8 +11351,6 @@ def run_posix(machine, name, log, timeout):
         problems += [f"no line '{want}'" for want in STD_FILES_DRV_SAID if want not in text]
     if what == "limits-gigabytes":
         problems += limits_gigabytes_wrong(text)
-    if what == "measure":
-        print("\n".join(re.findall(r"(?:translate: measured|translate exited|translate: the memory|translate: too little|no room)[^\r\n]*", text)), flush=True)
     if what == "translate":
         for name, (_, compiled) in translate_direct_inputs().items():
             if name not in TRANSLATE_REFUSED:
@@ -22326,7 +22283,6 @@ def main():
         dict(limits_large_machine(), c=True),
         limits_restart_machine(),
         dict(limits_gigabytes_machine(), c=True),
-        measure_translate_machine(),
         dict(posix_machine("lua", "Lua, read from the pool, runs a script handed to it, and its exit code is shown"), c=True),
         dict(posix_machine("stick", "a program copied from a USB stick and started, and a folder of the stick handed to Lua"), c=True),
         lib_machine("plugin", "Lua loads a C module, a shared library that `run --lib` handed it"),
