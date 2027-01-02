@@ -387,7 +387,7 @@ impl Kept {
     fn moving(&mut self, fault: Option<Fault>, stay: Option<u64>) -> Result<bool, String> {
         self.run(fault, |kept, drive| {
             let (mut fs, mut found) = kept.look(drive)?;
-            let id = kept.leaves.unwrap();
+            let Some(id) = kept.leaves else { return Ok(true) };
             let went = |e: Error| if drive.borrow().gone { Ok(false) } else { Err(format!("{e:?}")) };
             if fs.parts().iter().all(|part| part.id != id) {
                 return Ok(true);
