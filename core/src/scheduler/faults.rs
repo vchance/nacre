@@ -989,7 +989,8 @@ impl<H: Host> Locked<'_, '_, H> {
         let new = if endpoint == NO_SLOT {
             None
         } else {
-            ipc_capability(&self.tables[d], endpoint, rights::SEND, Kind::Endpoint)?;
+            let named = ipc_capability(&self.tables[d], endpoint, rights::SEND, Kind::Endpoint)?;
+            self.refuse_doomed(named.object)?;
             let new = self.derived(d, endpoint, rights::SEND, badge)?;
             // Before the old one goes, which may be to the same endpoint.
             self.g.objects.hold(new.object);

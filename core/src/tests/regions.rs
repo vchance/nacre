@@ -919,3 +919,33 @@ proptest::proptest! {
         proptest::prop_assert_eq!(changed(&changes, true), changed(&changes, false));
     }
 }
+
+/// Memory that backs a region, destroyed by who made it while the region's
+/// manager attaches it again between any two steps.
+#[test]
+fn a_manager_of_a_region_cannot_keep_a_destroy_going_with_its_memory() {
+    let mut c = Client::new();
+    let top = c.rig.budget(300);
+    let boss = c.rig.spawn(&[], top);
+    let sub = c.rig.ok(boss, call::SPLIT, [B, 40, 0, 0])[1];
+    let memory = c.rig.ok(boss, call::ALLOCATE, [sub, 2, 0, 0])[1];
+    let object = c.rig.object_in(boss, memory).unwrap();
+    let theirs = c.rig.scheduler.give(c.rig.domain(boss), memory, c.rig.domain(c.p), rights::ALL);
+    let attach = [c.region, theirs, abi::NO_SLOT, EP, 1, 0, 0, 0];
+    assert_eq!(c.rig.call8(c.p, call::REGION_ATTACH, attach), Outcome::Reply(OK));
+    assert_eq!(c.map(0, 0, READ_ONLY), Outcome::Reply(OK));
+    c.rig.paused = true;
+    let mut outcome = c.rig.call(boss, call::DESTROY, [sub, 0, 0, 0]);
+    let mut steps = 0;
+    while outcome == Outcome::Blocked {
+        assert!(steps < 60, "the DESTROY does not end");
+        let again = c.rig.call8(c.p, call::REGION_ATTACH, attach);
+        assert!(matches!(again, Outcome::Reply([status::OK | status::GONE | status::OCCUPIED, ..])), "{again:?}");
+        let _ = c.map(0, 0, READ_ONLY);
+        outcome = c.rig.step(boss);
+        steps += 1;
+    }
+    assert_eq!(outcome, Outcome::Reply(OK));
+    assert!(!c.rig.exists(object));
+    c.rig.check();
+}

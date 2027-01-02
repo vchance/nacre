@@ -783,6 +783,12 @@ def make_stick(kernel=None, stick=None, options=None, may_write=False, may_nvme=
     # Nor is the desktop's test build, whose keys hang a program and whose file service stalls, anything but its own test's.
     if (DESK_TEST_MARK in data) != (kernel == in_nvme_target(X86_KERNEL, "fulldesk")):
         raise SystemExit(f"{kernel}: the desktop's test build is there where it must not be, or not where it must")
+    # A desktop holds no driver of a network or of a stick. `full` holds each of them: without that, their absence elsewhere would prove nothing.
+    held = [mark for mark in NET_STICK_MARKS if mark in data]
+    if kernel == in_nvme_target(X86_KERNEL, "full") and len(held) != len(NET_STICK_MARKS):
+        raise SystemExit(f"{kernel} lacks a mark of a network or stick driver: it has only {held}")
+    if held and kernel in (in_nvme_target(X86_KERNEL, k) for k in ("fulldesk", "fulldeskplain", "fulldeskusb")):
+        raise SystemExit(f"{kernel}: a desktop holds a network or stick driver: {held}")
     tls_test = in_nvme_target(X86_KERNEL, "fulltls")
     if (b"NACRE-TLS-TEST-IMAGE" in data) != (kernel == tls_test):
         raise SystemExit(f"{kernel}: the test image of `tls` (which trusts a test authority) is there where it must not be, or not where it must")
@@ -5385,8 +5391,9 @@ TEST_WORDS = (b"kill-seed=7 service-kills=3 restart-test=stale driver-stuck=1 fi
 # 37 with no stick read (was 38), 29 with one read (was 33), 29 in the build that saves (was 32). The number has to stay
 # FLAT from stick to stick: `flat_places`.
 # 31 before ABI 6.0: the print capability has a place of its own, and each start takes one more.
-FULL_USB_PLACES = 26  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`
-USBROOT_PLACES = 37
+FULL_USB_PLACES = 25  # as `FULL_PLACES`: at the shell's start, with the two copies it lends `tls`, and (was 26) the shell's capability to the list endpoint, held until the shell starts
+# 36 since the list endpoint of the shell's question (`usb_supervisor`, `SUPERVISOR_LIST`) holds a place of its own (was 37).
+USBROOT_PLACES = 36
 # The same once a stick's driver and `usbread` run beside the keyboard's: at
 # the fewest while the keyboard is started with an empty reader's driver waiting.
 USBREAD_PLACES = 29
@@ -8315,7 +8322,24 @@ def desk_laptop_machine(suffix, width, height):
                 note=f"the plain desktop on a drive laid out as the laptop's, {width}x{height}: programs from files in text windows, no write to the drive")
 
 
-def run_desk_laptop(machine, name, log, timeout, size):
+# The same as the owner's stick with a USB mouse has it (`--full-desk-usb`): the plain `full-desk-usb`, a USB keyboard and mouse on the ports the
+# stick's options name, and a second mouse plugged in on a port that is not named, which is how a person learns a port's number.
+def desk_usb_laptop_machine(suffix, width, height):
+    machine = desk_laptop_machine(suffix, width, height)
+    command = [a if a != "qemu-xhci" else "qemu-xhci,id=usb,addr=3" for a in machine["command"]]
+    # The IOMMU before the controller, which has its message interrupt only then.
+    iommu = next(i for i, a in enumerate(command) if a.startswith("intel-iommu"))
+    moved = command[iommu - 1:iommu + 1]
+    del command[iommu - 1:iommu + 1]
+    at = command.index("qemu-xhci,id=usb,addr=3") - 1
+    command[at:at] = moved
+    command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", "usb-mouse,id=m1,bus=usb.0,port=3"]
+    return dict(machine, command=command, name="x86-full-desk-usb-laptop" + suffix, kernel="fulldeskusb",
+                runner=functools.partial(run_desk_laptop, size=(width, height), usb=True),
+                note=f"the plain desktop with a USB mouse on a drive laid out as the laptop's, {width}x{height}: no write to the drive")
+
+
+def run_desk_laptop(machine, name, log, timeout, size, usb=False):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     laptop_disk(disk)
@@ -8324,6 +8348,11 @@ def run_desk_laptop(machine, name, log, timeout, size):
     trace = os.path.join(OUT, name + "-trace.txt")
     command = machine["command"] + ["-drive", f"if=none,id=disk,format=raw,file={disk}",
                                     "-device", f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11"]
+    if usb:
+        stick = os.path.join(OUT, name + "-stick.img")
+        make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, b"usb-keyboard=6\nusb-mouse=7\n")
+        command = [a.replace(nvme_file(STICK, "fulldeskplain"), stick) for a in command]
+        assert any(stick in a for a in command), "the machine does not boot from the stick with the ports' options"
     for event in NVME_TRACE_EVENTS:
         command += ["-trace", f"enable={event}"]
     problems = []
@@ -8335,7 +8364,7 @@ def run_desk_laptop(machine, name, log, timeout, size):
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=errors)
         try:
-            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size)
+            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size, usb)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -8360,12 +8389,25 @@ def run_desk_laptop(machine, name, log, timeout, size):
     print(f"{name}: the drive was sent {commands['admin']} admin commands and {commands['read']} reads, "
           f"{commands['write']} writes, {commands['flush']} flushes", flush=True)
     os.remove(disk)
+    if usb:
+        os.remove(stick)
     return text, problems
 
 
-def desk_laptop_session(screen, size):
+def desk_laptop_session(screen, size, usb=False):
     monitor = screen.monitor
+    if usb:
+        monitor.gap = 0.12
+        screen.said("root: usb: port 6: the keyboard types", 0)
+        screen.said("root: usb: port 7: the mouse moves the pointer", 0)
     screen.start()
+    if usb:
+        # A mouse on a port that is not named does nothing, and the line says which port it is on.
+        mark = len(screen.output())
+        monitor.command("device_add usb-mouse,id=m2,bus=usb.0,port=4")
+        screen.said("root: usb: port 8 is not named: a mouse there needs usb-mouse=8, a keyboard usb-keyboard=8", mark)
+        monitor.command("device_del m2")
+        screen.said("port 8 device", mark)
     # `stats` says the console's part: the screen less the kernel's lines at its foot, at most 200 pixels.
     if screen.seen["width"] != size[0] or not size[1] - 200 < screen.seen["height"] < size[1]:
         raise OSError(f"the console's part is {screen.seen['width']}x{screen.seen['height']}, on a screen that was to be {size[0]}x{size[1]}")
@@ -8410,13 +8452,21 @@ def desk_laptop_session(screen, size):
     monitor.type("\r")
     one = heard(one, b"heard [hi]")
     picture = screen.windows("1+copied", [text(1, one), text(2, two)])
+    if usb:
+        # A press in the second window gives it the keys, and the arrow is over it.
+        mouse = DeskMouse(screen)
+        width = screen.seen["width"]
+        mouse.to(width // 2 + width // 4, mouse.y - 60)
+        mouse.button(True)
+        mouse.button(False)
+        picture = screen.windows(f"2+copied{mouse.at()}", [text(1, one), text(2, two)])
     save_png(picture, stem + ".png")
 
     held = "text   keys: Nacre   copied"
     screen.to_text(held)
     mark = len(screen.output())
-    screen.command("stats", "picture copied whole in")
-    for line in re.findall(r"console: screen[^\n]*", screen.output()[mark:]):
+    screen.command("stats", "blending")
+    for line in re.findall(r"console: (?:screen|blending)[^\n]*", screen.output()[mark:]):
         print(f"{screen.seen['name']}: {line}", flush=True)
     for number in (1, 2):
         mark = screen.type_line(f"end {number}")
@@ -9209,7 +9259,7 @@ def run_pearl_eject(machine, name, log, timeout):
             time.sleep(8)
             if len(lines_found(served, whole())) != 1:
                 raise OSError("the stick was served again before it was pulled")
-            answered("volumes", [], absent=("Pearl, USB stick",))
+            answered("volumes", ["USB port 1: turned off until it was empty"], absent=("Pearl, USB stick",))
             answered(f"files {volume}", ["no volume"])
             # Pulled: the port was already off, so the pull is not waited for by a line; the port must be empty for a few seconds.
             monitor.command("device_del pearl")
@@ -9218,6 +9268,16 @@ def run_pearl_eject(machine, name, log, timeout):
             plug("one", 2)
             volume = volume_of()
             said = volume.rstrip(":")
+            # A second stick plugged in while this one is served waits, and `volumes` says so, with what to do (it does not read it).
+            said_second = monitor.command("device_add usb-storage,id=second,drive=two,bus=usb.0,port=3,removable=on")
+            if "Error" in said_second:
+                raise OSError(f"the second stick was not plugged: {said_second!r}")
+            until(r"root: usb: port [\d.]+: a second stick; it waits until the first is taken out$")
+            time.sleep(2)
+            answered("volumes", [f"take {said} out (eject it first)", "USB port 3: a stick (", ") waits: one stick at a time"])
+            monitor.command("device_del second")
+            time.sleep(2)
+            answered("volumes", [], absent=("waits:",))
             answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
             monitor.command("device_del pearl")
             time.sleep(4)
@@ -14196,6 +14256,9 @@ INFO_MUTE_MARK = b"INFO-MUTE TEST"
 # `usb-restart-test` and `full-crash`.
 USB_HOOKS_MARK = b"as the test asks"
 DESK_TEST_MARK = b"NACRE-DESK-TEST-IMAGE"
+# A line each of the network's and the stick's programs (`vnet`, `igb`, `net`, `usbnet`, `usbdisk`, `usbread`): no desktop holds any.
+NET_STICK_MARKS = (b"vnet: device status at the hand-over", b"igb: link up after ", b"net: ATTACH failed: ",
+                   b"usbnet: the adapter did not start", b"usbdisk: the stick did not start: ", b"usbread: ready")
 # What only a kernel built with `fixed-layout` says (rt/src/aslr.rs): its
 # programs are at the same addresses every boot. No stick has it.
 FIXED_MARK = b"fixed layout build"
@@ -20587,8 +20650,8 @@ def run_full_volumes_run(machine, name, log, timeout):
 # What is saved to the sticks, by its name in the pool: the most there may be, and a size that fills no cluster.
 SAVE_FILES = {"four": pattern_bytes(4 << 20, 21), "odd": pattern_bytes(70001, 22), "none": b"", "five": pattern_bytes(5 << 20, 1)}
 # The fewest free places of root's, one under `full`'s on this machine (27), and of the USB supervisor's: the save endpoint.
-SAVE_PLACES = 25  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was
-SAVE_USBROOT_PLACES = 29
+SAVE_PLACES = 24  # root's, measured with the Pearl stick's image (x86-full-save): one under what it was, and (was 25) the list capability held until the shell starts
+SAVE_USBROOT_PLACES = 28  # 29 before the list endpoint took a place
 # How long a hung `usbput` may take to be ended, with room for a slow host.
 SAVE_HUNG_S = 400
 SAVE_AWAY = r"root: usb: port 1: usbread makes way for a save$"
@@ -24128,6 +24191,8 @@ def main():
         desk_laptop_machine("", 1280, 800),
         desk_laptop_machine("-1080", 1920, 1080),
         desk_laptop_machine("-1600", 2560, 1600),
+        desk_usb_laptop_machine("", 1280, 800),
+        desk_usb_laptop_machine("-1600", 2560, 1600),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),

@@ -47,6 +47,7 @@ use devices::{Claim, DEVICE_SLOTS, Line, NO_LINE};
 mod dma;
 
 mod teardown;
+pub use teardown::DEAD_BATCH;
 use teardown::{End, Work};
 
 mod allocate;
@@ -1035,6 +1036,22 @@ impl<H: Host> Global<H> {
 type Derivations = Tree<PLACES, { PLACES.div_ceil(64) }>;
 
 impl<H: Host> Global<H> {
+    /// The capability at `place`, just put in a table and in the tree, names
+    /// `object`: it is one of its holders. Nothing for a dead one.
+    fn join_holders(&self, place: usize, object: ObjectId) {
+        if let Some(list) = self.objects.holders(object) {
+            self.tree.join(list, place);
+        }
+    }
+
+    /// The capability at `place` is about to leave its table and the tree, or
+    /// to name `object` no more.
+    fn leave_holders(&mut self, place: usize, object: ObjectId) {
+        if let Some(list) = self.objects.holders(object) {
+            self.tree.leave(list, place);
+        }
+    }
+
     /// Counts `capability`, just put in a table, against its object.
     fn count_capability(&self, capability: &Capability) {
         self.objects
@@ -3393,7 +3410,8 @@ struct Locked<'l, 't, H: Host> {
 impl<H: Host> Locked<'_, '_, H> {
     /// Panics unless the tree's links agree, it has a node exactly where there
     /// is a capability, and every capability names what its parent names (or
-    /// both are dead) with no right the parent lacks. For tests.
+    /// both are dead, or the object is being destroyed and one of them is)
+    /// with no right the parent lacks. For tests.
     fn check_tree(&self) {
         self.g.tree.check();
         for place in 0..PLACES {
@@ -3408,7 +3426,20 @@ impl<H: Host> Locked<'_, '_, H> {
             };
             let parent = self.g.tree.at(parent).and_then(|at| self.capability_at(at));
             let parent = parent.expect("a parent is somewhere");
-            assert_eq!(child.object, parent.object, "place {place}");
+            // One of the two may be dead before the other: the object is being
+            // destroyed, a number of its holders a hold (`make_dead`).
+            let half_dead = (child.object == cap::DEAD) != (parent.object == cap::DEAD);
+            if half_dead {
+                let live = if child.object == cap::DEAD { parent.object } else { child.object };
+                let owner = self.g.objects.owner(live).or_else(|| {
+                    let mut devices = self.g.device_objects.iter().flatten();
+                    devices.find(|(object, _)| *object == live).map(|&(_, owner)| owner)
+                });
+                let doomed = [Some(live), owner].into_iter().flatten().any(|id| self.g.objects.doomed(id));
+                assert!(doomed, "place {place}: dead apart from its parent, and {live:?} stays");
+            } else {
+                assert_eq!(child.object, parent.object, "place {place}");
+            }
             assert_eq!(child.rights & !parent.rights, 0, "place {place}");
         }
     }
@@ -3424,6 +3455,19 @@ impl<H: Host> Locked<'_, '_, H> {
                 controls += u32::from(c.rights & rights::CONTROL != 0);
             }
             assert_eq!(self.g.objects.held(id), (held, controls), "{id:?}");
+            // And its list of holders is every place that names it, those
+            // being deleted among them.
+            #[cfg(any(test, feature = "fake"))]
+            {
+                let list = self.g.objects.holders(id).expect("named, so there");
+                let mut listed = self.g.tree.holders(list);
+                listed.sort_unstable();
+                let tables = self.tables.iter().enumerate();
+                let swept = tables.flat_map(|(d, table)| {
+                    table.iter_all().filter(|(_, c)| c.object == id).map(move |(slot, _)| slot_place(d, slot))
+                });
+                assert_eq!(listed, swept.collect::<Vec<_>>(), "the holders of {id:?}");
+            }
         };
         // Every object something names, in a table or not.
         for place in 0..PLACES {
@@ -3547,6 +3591,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.tables[d].insert_at(slot, capability).map_err(status_of)?;
         self.g.count_capability(&capability);
         self.g.tree.insert(slot_place(d, slot), parent);
+        self.g.join_holders(slot_place(d, slot), capability.object);
         Ok(())
     }
 
@@ -4525,6 +4570,23 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// `GONE` if the budget that `object` goes with is being destroyed: nothing
+    /// is added to the object, no mapping, window or attachment. A step of
+    /// the `DESTROY` takes some of those away and the object only once there
+    /// are none, so whoever could add one between two steps could keep it
+    /// going for ever. A device's object sits in the kernel's memory; it goes
+    /// with the budget of the domain that made it.
+    fn refuse_doomed(&self, object: ObjectId) -> Result<(), u64> {
+        let goes_with = self.g.objects.owner(object).or_else(|| {
+            let mut devices = self.g.device_objects.iter().flatten();
+            devices.find(|(device, _)| *device == object).map(|&(_, owner)| owner)
+        });
+        match goes_with {
+            Some(budget) if self.g.objects.doomed(budget) => Err(status::GONE),
+            _ => Ok(()),
+        }
+    }
+
     /// The slot of the domain the capability in `slot` of domain `d` names, if
     /// that domain can still be changed: `GONE` if it is ending or has ended.
     ///
@@ -4939,9 +5001,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.g.count_capability(&capability);
             }
             if moving {
+                // Its node moves with it, and stays among the holders.
                 self.g.tree.relocate(here, slot_place(to, slot));
             } else {
                 self.g.tree.insert(slot_place(to, slot), Some(here));
+                self.g.join_holders(slot_place(to, slot), capability.object);
             }
             self.note_ports(to, capability.kind);
             landed[k] = Some(slot as u64);
@@ -5095,10 +5159,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 .objects
                 .get(capability.object)
                 .ok_or(status::NO_CAPABILITY)?;
-            let paid = self.g.objects.owner(capability.object);
-            if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
-                return Err(status::GONE);
-            }
+            self.refuse_doomed(capability.object)?;
             self.refuse_dying(e)?;
             let pages = object.page_count();
             let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;

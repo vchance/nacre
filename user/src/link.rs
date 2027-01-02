@@ -441,6 +441,16 @@ pub mod usb {
     /// The save endpoint, to receive on, in a kernel with `usbput`
     /// (`docs/design-stick-write.md` 1).
     pub const SUPERVISOR_SAVE: u64 = 5;
+    /// The list endpoint, to receive on: the shell asks on it which sticks are there (`nacre_stick::list`). Only the USB supervisor receives on it.
+    pub const SUPERVISOR_LIST: u64 = 40;
+    const _: () = assert!(
+        SUPERVISOR_LIST as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES
+            && SUPERVISOR_LIST != SUPERVISOR_NET_LINK
+            && SUPERVISOR_LIST as usize != abi::BUDGET_SLOT
+            && SUPERVISOR_LIST as usize != abi::PRINT_SLOT
+    );
+    /// In the supervisor's argument: the list endpoint is there, in [`SUPERVISOR_LIST`]. Where it is not, that slot is an ordinary one.
+    pub const SUPERVISOR_LISTS: u64 = 1 << 61;
     const _: () = assert!((SUPERVISOR_SAVE as usize) < abi::boot::IMAGE_SLOTS);
     /// The link to the network's supervisor, to receive on, where the network
     /// is a USB adapter (`docs/design-one-kernel.md` 10).
@@ -450,7 +460,7 @@ pub mod usb {
     /// The console's capability for the pointer, where a mouse's port is
     /// named. Above the boot images' slots and the budget's.
     pub const SUPERVISOR_MOUSE: u64 = 32;
-    const _: () = assert!(SUPERVISOR_MOUSE != abi::BUDGET_SLOT as u64 && SUPERVISOR_MOUSE != abi::PRINT_SLOT as u64);
+    const _: () = assert!(SUPERVISOR_MOUSE != abi::BUDGET_SLOT as u64 && SUPERVISOR_MOUSE != abi::PRINT_SLOT as u64 && SUPERVISOR_MOUSE != SUPERVISOR_LIST);
 
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
