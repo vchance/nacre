@@ -111,6 +111,7 @@ fn named(kind: Kind, request_type: u8, request: u8) -> bool {
         Kind::Hub => &[],
         Kind::Storage => &[(0x21, 0xff), (0xa1, 0xfe)],
         Kind::Keyboard => &[(0x21, 0x09), (0x21, 0x0a), (0x21, 0x0b)],
+        Kind::Mouse => &[(0x21, 0x0b)],
         Kind::Ecm => &[(0x21, 0x43)],
         Kind::Ncm => &[
             (0x21, 0x43),

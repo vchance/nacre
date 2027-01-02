@@ -5,7 +5,7 @@ mod common;
 use common::invariants::{decoding, message, session};
 use console::LineDiscipline;
 use console::Read;
-use console::protocol::{Chunk, DATA, Error, Mode, Op, Reply, Request, Size};
+use console::protocol::{Chunk, DATA, Error, Mode, Op, Pointer, Reply, Request, Size};
 use proptest::prelude::*;
 
 fn chunk() -> impl Strategy<Value = Chunk> {
@@ -27,6 +27,8 @@ fn request() -> impl Strategy<Value = Request> {
         chunk().prop_map(Request::Keys),
         any::<(u64, u32, u32)>().prop_map(|(bytes, width, height)| Request::Picture { bytes, width, height }),
         chunk().prop_map(Request::Holder),
+        (any::<(i16, i16)>(), 0..8u8, any::<bool>())
+            .prop_map(|((dx, dy), buttons, gone)| Request::Pointer(Pointer { dx, dy, buttons, gone })),
     ]
 }
 
@@ -42,6 +44,7 @@ fn reply() -> impl Strategy<Value = Reply> {
         Some(Op::Keys),
         Some(Op::Picture),
         Some(Op::Holder),
+        Some(Op::Pointer),
     ]);
     let error = prop::sample::select(vec![Error::Malformed, Error::Busy, Error::Cancelled]);
     prop_oneof![
@@ -64,6 +67,7 @@ fn reply() -> impl Strategy<Value = Reply> {
         (op, error).prop_map(|(op, error)| Reply::Failed { op, error }),
         Just(Reply::Pictured),
         Just(Reply::Held),
+        Just(Reply::Pointed),
     ]
 }
 

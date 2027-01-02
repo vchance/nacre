@@ -5,6 +5,7 @@
 //! | Hub | always; `xhci` walks it, no program gets it |
 //! | Mass storage, SCSI, bulk-only | on every port but the one named for an adapter |
 //! | Boot keyboard | only on the port the owner named |
+//! | Boot mouse | only on the port the owner named |
 //! | CDC network adapter (ECM, NCM) | only on the port the owner named |
 //! | Anything else | never |
 //!
@@ -128,6 +129,8 @@ pub struct Named {
     pub keyboard: Option<PortPath>,
     /// `usb-net=`.
     pub net: Option<PortPath>,
+    /// `usb-mouse=`.
+    pub mouse: Option<PortPath>,
 }
 
 /// As it is written: `3`, `3.1.4`.
@@ -147,6 +150,8 @@ pub enum Kind {
     Storage,
     /// A boot keyboard.
     Keyboard,
+    /// A boot mouse.
+    Mouse,
     /// CDC Ethernet Control Model.
     Ecm,
     /// CDC Network Control Model.
@@ -337,6 +342,14 @@ pub fn function(device: &Device, config: &Configuration, number: u8) -> Option<G
                 ..grant(Kind::Keyboard, first)
             })
         }
+        // The mouse protocol of the same subclass. Its report has 3 bytes.
+        (class::HID, 1, 2) => {
+            let report = only(config, first, Transfer::Interrupt, true)?;
+            (report.packet_size >= 3).then(|| Grant {
+                interrupt_in: Some(report),
+                ..grant(Kind::Mouse, first)
+            })
+        }
         (class::COMMUNICATIONS, subclass @ (0x06 | 0x0d), _) => {
             let kind = if subclass == 0x06 {
                 Kind::Ecm
@@ -431,7 +444,7 @@ impl Bindings {
 /// The rule of section 5.2 for every interface of a configuration.
 pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Named) -> Bindings {
     let mut entries = [None; INTERFACES_MAX];
-    let mut taken = [false; 4];
+    let mut taken = [false; 5];
     for (&number, to) in config.numbers().iter().zip(entries.iter_mut()) {
         let outcome = match function(device, config, number) {
             None => Outcome::Listed(Why::NotServed),
@@ -443,6 +456,7 @@ pub fn bind(device: &Device, config: &Configuration, port: PortPath, named: &Nam
                     Kind::Storage => (1, named.net != Some(port)),
                     Kind::Keyboard => (2, named.keyboard == Some(port)),
                     Kind::Ecm | Kind::Ncm => (3, named.net == Some(port)),
+                    Kind::Mouse => (4, named.mouse == Some(port)),
                 };
                 if !allowed && grant.kind == Kind::Storage {
                     Outcome::Listed(Why::AdaptersPort)

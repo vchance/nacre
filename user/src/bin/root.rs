@@ -251,6 +251,7 @@ const SHARES: &[(&str, [u8; 3])] = &[
     ("xhci", [1, 4, 1]),
     ("usbdisk", [1, 4, 0]),
     ("usbkbd", [1, 4, 0]),
+    ("usbmouse", [1, 4, 0]),
     ("usbread", [1, 4, 0]),
     // In `usbread`'s place while a file is saved, never beside it.
     #[cfg(feature = "stick-save")]
@@ -265,6 +266,11 @@ const SHELL_USB: [u8; 3] = [4, 16, 0];
 /// Without USB the shell runs eight programs (`RUNNING`): its own domain and
 /// theirs, four threads each and four of its own (the last is the network time's).
 const SHELL_ALONE: [u8; 3] = [9, 36, 0];
+/// In a desktop with USB (`full-desk-usb`), which has no network and no stick (docs/design-ui.md 6.2, kernel B; D13): the shell runs five programs
+/// (`RUNNING_DESK_USB` in shell.rs), and `usbroot` holds itself, `xhci`, `usbkbd` and `usbmouse`. With `desk`, `term`, the console, the disk's two
+/// and this program that is all 16 domains.
+const SHELL_DESK_USB: [u8; 3] = [6, 24, 0];
+const USBROOT_DESKTOP: [u8; 3] = [4, 15, 1];
 
 /// Whether the shell has the USB share: set before it is started.
 static SHELL_WITH_USB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -316,14 +322,14 @@ const fn share_const(name: &str) -> [u8; 3] {
 /// thing root restarts (`files` or a disk driver) in threads and DMA spaces. None
 /// in domains: a supervisor destroys the old budget, and its domain's count goes
 /// back to root, before it starts the new one.
-const fn top_total(shell: [u8; 3], usb: bool, top: &[&str]) -> [u32; 3] {
+const fn top_total(shell: [u8; 3], usb: Option<[u8; 3]>, top: &[&str]) -> [u32; 3] {
     let mut sum = [ROOT_OWN[0] as u32, ROOT_OWN[1] as u32, ROOT_OWN[2] as u32];
     let mut reserve = [0u32; 3];
     let mut lane = 0;
     while lane < 3 {
         sum[lane] += shell[lane] as u32;
-        if usb {
-            sum[lane] += share_const("usbroot")[lane] as u32;
+        if let Some(usb) = usb {
+            sum[lane] += usb[lane] as u32;
         }
         let mut at = 0;
         while at < top.len() {
@@ -351,12 +357,14 @@ const fn top_total(shell: [u8; 3], usb: bool, top: &[&str]) -> [u32; 3] {
 const MACHINE: [u32; 3] = [abi::limits::DOMAINS as u32, abi::limits::THREADS as u32, abi::dma::SPACES as u32];
 const _: () = {
     let mut with = 0;
-    while with < 3 {
+    while with < 4 {
         let total = match with {
-            0 => top_total(SHELL_ALONE, false, TOP),
-            1 => top_total(SHELL_USB, true, TOP),
+            0 => top_total(SHELL_ALONE, None, TOP),
+            1 => top_total(SHELL_USB, Some(share_const("usbroot")), TOP),
             // The desktop: eight programs without USB and network.
-            _ => top_total(SHELL_ALONE, false, TOP_DESKTOP),
+            2 => top_total(SHELL_ALONE, None, TOP_DESKTOP),
+            // And five with a USB keyboard and mouse.
+            _ => top_total(SHELL_DESK_USB, Some(USBROOT_DESKTOP), TOP_DESKTOP),
         };
         assert!(
             total[0] <= MACHINE[0] && total[1] <= MACHINE[1] && total[2] <= MACHINE[2],
@@ -387,6 +395,11 @@ const _: () = {
     assert!(1 + xhci[0] + disk[0] + kbd[0] + read[0] <= usb[0]);
     assert!(3 + xhci[1] + disk[1] + kbd[1] + read[1] <= usb[1]);
     assert!(xhci[2] <= usb[2]);
+    let mouse = share_const("usbmouse");
+    assert!(1 + xhci[0] + kbd[0] + mouse[0] <= USBROOT_DESKTOP[0]);
+    assert!(3 + xhci[1] + kbd[1] + mouse[1] <= USBROOT_DESKTOP[1]);
+    assert!(xhci[2] <= USBROOT_DESKTOP[2]);
+    assert!(SHELL_DESK_USB[0] >= 1 + 5 && SHELL_DESK_USB[1] >= 4 + 5 * 4);
     // The first start of the file system, before the shell: the storage manager
     // takes what the shell will, and is gone before it (`virtio_steps`).
     let store = share_const("store");
@@ -404,6 +417,12 @@ const _: () = {
 fn share_of(name: &str) -> Option<[u8; 3]> {
     if name == "shell" && !SHELL_WITH_USB.load(Relaxed) {
         return Some(SHELL_ALONE);
+    }
+    if DESKTOP.load(Relaxed) && name == "shell" {
+        return Some(SHELL_DESK_USB);
+    }
+    if DESKTOP.load(Relaxed) && name == "usbroot" {
+        return Some(USBROOT_DESKTOP);
     }
     SHARES.iter().find(|(known, _)| *known == name).map(|(_, counts)| *counts)
 }
@@ -1222,7 +1241,7 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
     seeds_erased(boot);
     let (device, interrupt, port) = serial_port(boot)?;
     let service = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
-    let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 9];
+    let mut capabilities = [give(service, console::SERVICE, RECEIVE, 0); 10];
     capabilities[1] = give(device, console::DEVICE, ALL, 0);
     capabilities[2] = give(interrupt, console::INTERRUPT, CONTROL, 0);
     let mut count = 3;
@@ -1268,7 +1287,13 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
         } else {
             None
         };
-        desktop = Some((frames, keys));
+        // The screen program's endpoint, made here so that the console can be
+        // given the capability to tell it the tiles' order.
+        let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
+        let order = derive(endpoint, SEND, ::console::window::ORDER_BADGE).map_err(|_| "no capability")?;
+        capabilities[count] = give(order, console::DESK_ORDER, SEND, 0);
+        count += 1;
+        desktop = Some((frames, keys, endpoint));
         argument.desktop = true;
         pages += CONSOLE_DESKTOP_PAGES;
     }
@@ -1282,9 +1307,9 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
     .ok_or("no console")
     .and_then(|console| delete(console).map_err(|_| "could not delete"))?;
     // Without the screen program the console is a text console as ever.
-    if let Some((frames, keys)) = desktop {
+    if let Some((frames, keys, endpoint)) = desktop {
         DESKTOP.store(true, Relaxed);
-        if let Err(what) = start_desk(boot, service, frames, keys, argument) {
+        if let Err(what) = start_desk(boot, service, endpoint, frames, keys, argument) {
             println!("root: no screen program: {what}");
         } else if !boot.image("term").is_empty()
             && let Err(what) = start_term(boot, argument)
@@ -1308,6 +1333,7 @@ fn start_console(boot: &Boot) -> Result<u64, &'static str> {
 fn start_desk(
     boot: &Boot,
     service: u64,
+    endpoint: u64,
     frames: u64,
     keys: Option<u64>,
     screen: user::link::console::Argument,
@@ -1319,7 +1345,6 @@ fn start_desk(
     let argument = desk::Argument { width, height, layout: screen.layout };
     let badged = derive(service, SEND | GRANT, console::protocol::DESK_BADGE).map_err(|_| "no capability")?;
     // Its endpoint: it alone receives on it, and the shell calls.
-    let endpoint = create_endpoint(BUDGET).map_err(|_| "no endpoint")?;
     let calls = derive(endpoint, SEND | GRANT, 0).map_err(|_| "no capability")?;
     let mut capabilities = [give(badged, desk::CONSOLE, SEND | GRANT, 0); 4];
     capabilities[1] = give(frames, desk::FRAMES, SIGNAL, 1);
@@ -1444,7 +1469,7 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     for (name, slot) in boot.entries() {
         // The shell does not run these, and has slots for better: it keeps two
         // for every program that runs.
-        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbdisk", "usbread", "usbput", "usbnet", "desk", "term", "options"].contains(&name) {
+        if ["console", "shell", "devicetree", "block", "nvme", "store", "files", "vnet", "igb", "net", "netroot", "xhci", "usbkbd", "usbmouse", "usbdisk", "usbread", "usbput", "usbnet", "desk", "term", "options"].contains(&name) {
             continue;
         }
         capabilities[count] = give(slot, slot, READ, 0);
@@ -1570,7 +1595,12 @@ fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'sta
 /// endpoint and, where files are saved, the save endpoint; the supervisor
 /// receives on both.
 #[cfg(not(feature = "usb-report"))]
-fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64>, Option<u64>), &'static str> {
+fn start_usb(
+    boot: &Boot,
+    keys: u64,
+    pointer: Option<u64>,
+    network: Option<u64>,
+) -> Result<(Option<u64>, Option<u64>), &'static str> {
     use user::link::usb as wire;
     if usb::off(boot) {
         return Ok((None, None));
@@ -1600,8 +1630,9 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     };
     #[cfg(not(feature = "stick-save"))]
     let save = None;
-    // info, function, bar, stick, save, keys, network link, and the seven images (xhci, usbkbd, usbdisk, usbread, usbput, files, options).
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 14];
+    // info, function, bar, stick, save, keys, pointer, network link, and the eight images (xhci, usbkbd, usbmouse, usbdisk, usbread, usbput,
+    // files, options).
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 16];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
@@ -1616,6 +1647,11 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
         gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
         count += 1;
     }
+    // And what moves the pointer only where a mouse is.
+    if let Some(pointer) = pointer.filter(|_| usb::mouse_named(boot)) {
+        gives[count] = give(pointer, wire::SUPERVISOR_MOUSE, SEND, 0);
+        count += 1;
+    }
     let mut argument = wire::SUPERVISOR | (pages as u64) << wire::SUPERVISOR_PAGES_SHIFT;
     // The link the network's supervisor calls on, for a USB network adapter.
     if let Some(link) = network {
@@ -1625,7 +1661,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     }
     // There is no options image where the boot volume has no options file.
     for (name, slot) in boot.entries() {
-        if ["xhci", "usbkbd", "usbdisk", "usbread", "usbput", "files", "options"].contains(&name) {
+        if ["xhci", "usbkbd", "usbmouse", "usbdisk", "usbread", "usbput", "files", "options"].contains(&name) {
             gives[count] = give(slot, slot, READ, 0);
             count += 1;
         }
@@ -1648,6 +1684,11 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     for held in [child, budget] {
         delete(held).map_err(|_| "could not delete")?;
     }
+    // A kernel with no stick's driver (a desktop's) has nothing behind the endpoint.
+    if boot.image("usbdisk").is_empty() {
+        delete(stick).map_err(|_| "could not delete")?;
+        return Ok((None, save));
+    }
     Ok((Some(stick), save))
 }
 
@@ -1668,6 +1709,7 @@ fn usb_supervisor(boot: &Boot, argument: u64) -> Result<(), &'static str> {
         wire::SUPERVISOR_BAR,
         ((argument & !wire::SUPERVISOR_NETWORK) >> wire::SUPERVISOR_PAGES_SHIFT) as usize,
         usb::keyboard_named(boot).then_some(wire::SUPERVISOR_KEYS),
+        (usb::mouse_named(boot) && !boot.image("usbmouse").is_empty()).then_some(wire::SUPERVISOR_MOUSE),
         true,
         argument & wire::SUPERVISOR_NETWORK != 0,
     )
@@ -1804,11 +1846,20 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         let badge = console::protocol::KEYS_BADGE;
         Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability for the keyboard's keys")?)
     };
+    // The same for the pointer, in a kernel with the USB mouse's driver.
+    let pointer = if boot.image("usbmouse").is_empty() {
+        None
+    } else {
+        let badge = console::protocol::MOUSE_BADGE;
+        Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability for the mouse's pointer")?)
+    };
     let mut network = None;
     // The root task's end of the link between the two supervisors, until both
     // have theirs.
     let mut link = None;
-    if !boot.image("netroot").is_empty() {
+    // A desktop with USB has this program's image for the USB supervisor, and no network's drivers.
+    let cards = ["vnet", "igb", "usbnet"].iter().any(|name| !boot.image(name).is_empty());
+    if cards && !boot.image("netroot").is_empty() {
         let started = match adapter {
             Some(port) => {
                 let made = create_endpoint(BUDGET).map_err(|_| "no link endpoint")?;
@@ -1852,12 +1903,15 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     #[cfg(not(feature = "usb-report"))]
     if let Some(keys) = keys {
         // Without a network there is nobody at the other end.
-        match start_usb(boot, keys, link.filter(|_| network.is_some())) {
+        match start_usb(boot, keys, pointer, link.filter(|_| network.is_some())) {
             Ok(grants) => (stick, save) = grants,
             Err(what) => println!("root: no USB: {what}"),
         }
         delete(keys).map_err(|_| "could not delete")?;
-        forget_images(boot, &["xhci", "usbkbd", "usbdisk", "usbread", "options"])?;
+        if let Some(pointer) = pointer {
+            delete(pointer).map_err(|_| "could not delete")?;
+        }
+        forget_images(boot, &["xhci", "usbkbd", "usbmouse", "usbdisk", "usbread", "options"])?;
         #[cfg(feature = "stick-save")]
         forget_images(boot, &["usbput"])?;
     }
@@ -3106,6 +3160,9 @@ fn main(argument: usize) {
             user::slots::reserve(wire::SUPERVISOR_KEYS);
         } else if delete(wire::SUPERVISOR_KEYS).is_ok() {
             println!("root: WRONG, usb: what types was given with no keyboard named");
+        }
+        if usb::mouse_named(&boot) && !boot.image("usbmouse").is_empty() {
+            user::slots::reserve(wire::SUPERVISOR_MOUSE);
         }
         STACK.store(DEEP_STACK_PAGES, Relaxed);
         if let Err(what) = usb_supervisor(&boot, argument as u64) {

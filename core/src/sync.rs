@@ -150,6 +150,7 @@ mod held {
     use std::cell::RefCell;
     use std::vec::Vec;
 
+    // Each lock is also counted, for the tests of what a hold does (`tally`).
     // Under loom, every thread of a model runs on one operating system thread,
     // so what each holds is kept by loom's own notion of a thread.
     #[cfg(not(loom))]
@@ -162,6 +163,7 @@ mod held {
     }
 
     pub fn acquire(rank: u32) {
+        crate::tally::locks(1);
         HELD.with(|held| {
             let mut held = held.borrow_mut();
             if let Some(&last) = held.iter().max() {

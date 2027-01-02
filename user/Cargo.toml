@@ -320,6 +320,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "usbmouse"
+test = false
+bench = false
+
+[[bin]]
 name = "usbnet"
 test = false
 bench = false

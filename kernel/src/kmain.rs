@@ -272,7 +272,7 @@ mod programs {
     /// The first desktop (docs/design-ui.md 6.2, kernel A): the console, the
     /// shell, the screen program, the disk and the files. No network and no
     /// USB.
-    #[cfg(feature = "full-desk")]
+    #[cfg(all(feature = "full-desk", not(feature = "full-desk-usb")))]
     pub const IMAGES: [(&str, &[u8]); 10] = [
         ("console", program!("console")),
         ("shell", program!("shell")),
@@ -286,6 +286,26 @@ mod programs {
         ("nvme", program!("nvme")),
         ("store", program!("store")),
         ("files", program!("files")),
+    ];
+    /// The same with a USB keyboard and mouse (docs/design-ui.md 6.2, kernel
+    /// B; stage 5): the controller's driver, the two devices' and the root
+    /// task's program again, which supervises them. No network and no stick.
+    #[cfg(feature = "full-desk-usb")]
+    pub const IMAGES: [(&str, &[u8]); 14] = [
+        ("console", program!("console")),
+        ("shell", program!("shell")),
+        ("desk", program!("desk")),
+        ("term", program!("term")),
+        ("demo", program!("demo")),
+        ("panes", program!("panes")),
+        ("block", program!("block")),
+        ("nvme", program!("nvme")),
+        ("store", program!("store")),
+        ("files", program!("files")),
+        ("netroot", program!("root")),
+        ("xhci", program!("xhci")),
+        ("usbkbd", program!("usbkbd")),
+        ("usbmouse", program!("usbmouse")),
     ];
     /// The console, the shell and what it can run (docs/terminal.md). The
     /// root task starts the shell when there is one.

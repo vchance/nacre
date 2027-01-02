@@ -8,8 +8,10 @@
 //!
 //! `HEIGHT` is the console's part's, without the kernel's strip. A `WINDOW` is
 //! `NUMBER:NAME:WORD:TYPED:PROBE`, in the order the windows came, `PROBE` empty
-//! or `MADE/REFUSED`; or a text program's, `NUMBER:NAME:@FILE[:PAGES]`, whose
-//! terminal is fed the bytes of `FILE` and scrolled back `PAGES`. `FOCUS` is
+//! or `MADE/REFUSED`, then `:X,Y,BUTTONS` if it was told of the pointer; or a
+//! text program's, `NUMBER:NAME:@FILE[:PAGES[:C,R,C,R]]`, whose terminal is
+//! fed the bytes of `FILE`, scrolled back `PAGES` and marked between two cells.
+//! `FOCUS`, which may end in `@X,Y` for the mouse's arrow there, is
 //! the number of the one with the keys, `shell` for the shell's pane or `0`
 //! for nobody, with `+copied` while copied text is held. A PPM picture of the
 //! screen QEMU emulates, whose first byte of a pixel is blue. **The shell's
@@ -20,6 +22,7 @@ use std::io::Write;
 use console::bar::{self, COLUMNS, Face};
 use console::draw::{Canvas, Rect, mark, screen_colour, still};
 use console::panes::{self, Panes};
+use console::pointer::Arrow;
 use console::render::{Format, Surface};
 use console::scene::{self, Title};
 use console::terminal::{Scroll, Terminal};
@@ -42,8 +45,8 @@ struct Window<'a> {
 
 enum Holds<'a> {
     Panes(Panes<'a>),
-    /// A text program's output, and the pages scrolled back.
-    Text(Vec<u8>, usize),
+    /// A text program's output, the pages scrolled back and what is marked.
+    Text(Vec<u8>, usize, Option<Marked>),
 }
 
 fn parsed(text: &str) -> Window<'_> {
@@ -55,23 +58,47 @@ fn parsed(text: &str) -> Window<'_> {
     let holds = match word.strip_prefix('@') {
         Some(file) => {
             let pages = next().map_or(0, |n| n.parse().expect("pages"));
-            Holds::Text(std::fs::read(file).expect("the text"), pages)
+            let marked = next().map(|marked| {
+                let mut marked = marked.split(',').map(|n| n.parse::<usize>().expect("a number"));
+                let mut next = || marked.next().expect("column,line,column,line");
+                ((next(), next()), (next(), next()))
+            });
+            Holds::Text(std::fs::read(file).expect("the text"), pages, marked)
         }
         None => {
             let (typed, probe) = (next().expect("what was typed"), next().expect("the probe"));
             let probe = probe.split_once('/').map(|(made, refused)| (made.parse().unwrap(), refused.parse().unwrap()));
-            Holds::Panes(Panes { word: word.as_bytes(), typed: typed.as_bytes(), probe })
+            let pointer = next().map(|told| {
+                let mut told = told.split(',').map(|n| n.parse::<u16>().expect("a number"));
+                let mut next = || told.next().expect("x,y,buttons");
+                (next(), next(), next() as u8)
+            });
+            Holds::Panes(Panes { word: word.as_bytes(), typed: typed.as_bytes(), probe, pointer })
         }
     };
     Window { number, name, holds }
 }
 
+/// The first and last marked cell, each a column and a line.
+type Marked = ((usize, usize), (usize, usize));
+
 /// A text window's own picture, as `term` draws it.
-fn text_picture(pixels: &mut [u32], width: usize, height: usize, scale: usize, text: &[u8], pages: usize) {
+fn text_picture(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    scale: usize,
+    text: &[u8],
+    pages: usize,
+    marked: Option<Marked>,
+) {
     let mut terminal = Box::new(Terminal::<8192, 49152>::new());
     terminal.resize(width / (font::WIDTH * scale), height / (font::HEIGHT * scale));
     text.iter().for_each(|&b| terminal.feed(b));
     (0..pages).for_each(|_| terminal.scroll(Scroll::Up));
+    if let Some((from, to)) = marked {
+        terminal.select(from, to);
+    }
     let format = Format { stride: width, scale, layout: Layout::Bgr };
     let mut surface = Memory(std::mem::take(&mut pixels.to_vec()));
     for row in 0..terminal.size().1 {
@@ -99,8 +126,8 @@ fn windows_picture(pixels: &mut [u32], width: usize, height: usize, windows: &[W
                         Canvas::new(&mut pixels, inner.width, inner.height, Layout::Bgr).expect("a picture");
                     panes::draw(&mut canvas, panes);
                 }
-                Holds::Text(text, pages) => {
-                    text_picture(&mut pixels, inner.width, inner.height, scale, text, *pages);
+                Holds::Text(text, pages, marked) => {
+                    text_picture(&mut pixels, inner.width, inner.height, scale, text, *pages, *marked);
                 }
             }
             (inner.width, pixels)
@@ -133,6 +160,15 @@ fn main() {
     let (focus, windows): (&str, Vec<Window<'_>>) = match rest.split_first() {
         Some((word, rest)) if word == "windows" => (&rest[0], rest[1..].iter().map(|w| parsed(w)).collect()),
         _ => ("0", Vec::new()),
+    };
+    // `@X,Y`: the mouse's arrow, its tip there in the console's part.
+    let (focus, arrow) = match focus.split_once('@') {
+        Some((focus, at)) => {
+            let (x, y) = at.split_once(',').expect("x,y");
+            let scale = font::scale(width);
+            (focus, Some(Arrow { x: x.parse().expect("x"), y: y.parse().expect("y"), scale }))
+        }
+        None => (focus, None),
     };
     let (focus, copied) = match focus.strip_suffix("+copied") {
         Some(focus) => (focus, bar::COPIED),
@@ -183,6 +219,16 @@ fn main() {
         if let Some(at) = focused {
             let tile = window::outer(width, tiles, windows.len(), at);
             scene::focus(tile, scale).into_iter().for_each(|side| fill(side, scene::FOCUS));
+        }
+    }
+    // The arrow is over everything.
+    if let Some(arrow) = arrow {
+        for y in 0..height {
+            for x in 0..width {
+                if let Some(colour) = arrow.at(x, y) {
+                    memory.0[y * width + x] = colour;
+                }
+            }
         }
     }
     // The shell's pane is not drawn here: the picture ends above it.

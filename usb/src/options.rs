@@ -33,6 +33,10 @@ pub enum Refused {
     NetNotAPath,
     /// Two `usb-net=` words that do not name the same port.
     NetTwice,
+    /// `usb-mouse=` is not a port path.
+    MouseNotAPath,
+    /// Two `usb-mouse=` words that do not name the same port.
+    MouseTwice,
 }
 
 impl Refused {
@@ -43,6 +47,8 @@ impl Refused {
             Refused::Twice => "usb-keyboard= is given twice and differs; no USB keyboard will type",
             Refused::NetNotAPath => "usb-net= is not a port number; no USB network adapter is used",
             Refused::NetTwice => "usb-net= is given twice and differs; no USB network adapter is used",
+            Refused::MouseNotAPath => "usb-mouse= is not a port number; no USB mouse moves the pointer",
+            Refused::MouseTwice => "usb-mouse= is given twice and differs; no USB mouse moves the pointer",
         }
     }
 }
@@ -66,6 +72,9 @@ pub struct Options {
     pub keyboard: Result<Option<PortPath>, Refused>,
     /// The port path `usb-net=` names, if any.
     pub net: Result<Option<PortPath>, Refused>,
+    /// The port path `usb-mouse=` names, if any: a mouse has the power of the
+    /// person's hand, by the same rule as the keyboard.
+    pub mouse: Result<Option<PortPath>, Refused>,
 }
 
 /// What one more word naming a port adds to those before it.
@@ -90,6 +99,7 @@ pub fn parse(text: &[u8]) -> Options {
         unknown: false,
         keyboard: Ok(None),
         net: Ok(None),
+        mouse: Ok(None),
     };
     let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(text);
     for line in text.split(|&b| b == b'\n' || b == b'\r') {
@@ -105,6 +115,9 @@ pub fn parse(text: &[u8]) -> Options {
             } else if let Some(value) = word.strip_prefix(b"usb-net=") {
                 options.net = named(options.net, value, Refused::NetNotAPath, Refused::NetTwice);
                 options.unknown |= options.net.is_err();
+            } else if let Some(value) = word.strip_prefix(b"usb-mouse=") {
+                options.mouse = named(options.mouse, value, Refused::MouseNotAPath, Refused::MouseTwice);
+                options.unknown |= options.mouse.is_err();
             } else if word == b"nacre-options=secure-boot" {
                 options.not_opened = true;
             } else if word == b"nacre-options=cut" || word == b"nacre-options=unread" {

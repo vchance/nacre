@@ -89,6 +89,7 @@ use crate::space::{AddressSpace, MapError, USER_BASE, USER_END};
 use crate::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use crate::sync::{Guard, SpinLock, array_of, rank};
+use crate::tally;
 use crate::timer::NEVER;
 use crate::tree::Tree;
 use core::sync::atomic::{AtomicBool as Flag, AtomicU32 as Counter};
@@ -101,6 +102,8 @@ pub const MAX_DOMAINS: usize = if cfg!(loom) {
     4
 } else if cfg!(miri) {
     8
+} else if cfg!(feature = "domains-64") {
+    64
 } else {
     16
 };
@@ -373,6 +376,21 @@ impl fmt::Display for ExitDetail<'_> {
             write!(f, ", {recovered} faults recovered")?;
         }
         Ok(())
+    }
+}
+
+/// Whose use of the tables a `slots:` line says: the first program on the
+/// budget, or the budget's number.
+#[cfg(feature = "slots-report")]
+struct Whose(Option<Name>, usize);
+
+#[cfg(feature = "slots-report")]
+impl fmt::Display for Whose {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(name) => write!(f, "{name}"),
+            None => write!(f, "budget {}", self.1),
+        }
     }
 }
 
@@ -974,6 +992,7 @@ impl<H: Host> Global<H> {
 
     /// The first place on ring `which` of the endpoint in `slot`.
     fn ring_head(&self, slot: Slot, which: usize) -> Option<usize> {
+        tally::links(1);
         let head = self.rings[usize::from(slot)][which];
         (head != NO_PLACE).then_some(usize::from(head))
     }
@@ -1030,11 +1049,11 @@ impl<H: Host> Global<H> {
             return;
         }
         let slot = usize::from(capability.slot);
+        let before = self.receivers[slot].fetch_add(1, Relaxed);
         assert!(
-            !self.closed[slot].load(Relaxed),
+            before > 0 || !self.closed[slot].load(Relaxed),
             "an endpoint without receivers cannot open again"
         );
-        self.receivers[slot].fetch_add(1, Relaxed);
     }
 }
 
@@ -1285,6 +1304,7 @@ impl<H: Host> Scheduler<H> {
 
     /// The record of thread `t`.
     fn thread(&self, t: usize) -> Guard<'_, Thread<H::Context>> {
+        tally::threads(1);
         self.records[t].lock_rank(rank::THREAD | t as u32)
     }
 
@@ -1355,6 +1375,7 @@ impl<H: Host> Scheduler<H> {
             kind,
             waited,
             since: H::now(),
+            _work: tally::Hold::begin(kind),
             machine: PhantomData,
         };
         // Counted with the lock held, which is what makes one writer at a time.
@@ -3251,6 +3272,8 @@ struct Timed<'a, H: Host> {
     kind: usize,
     waited: Option<u64>,
     since: u64,
+    /// What is done in it, for the host tests.
+    _work: tally::Hold,
     machine: PhantomData<fn() -> H>,
 }
 
@@ -3281,10 +3304,21 @@ impl<'a, H: Host> SlowLock<'a, H> {
     }
 }
 
+/// Every thread slot, lowest first. Each loop over them goes through here, so
+/// that the host tests can count its turns (`tally`).
+fn every_thread() -> impl DoubleEndedIterator<Item = usize> {
+    (0..MAX_THREADS).inspect(|_| tally::threads(1))
+}
+
+/// Every domain slot, as `every_thread`.
+fn every_domain() -> impl DoubleEndedIterator<Item = usize> {
+    (0..MAX_DOMAINS).inspect(|_| tally::domains(1))
+}
+
 /// The live threads of domain `d`. Each thread's lock is taken, and let go, as
 /// it is looked at.
 fn threads_of<H: Host>(s: &Scheduler<H>, d: usize) -> impl Iterator<Item = usize> + '_ {
-    (0..MAX_THREADS).filter(move |&t| {
+    every_thread().filter(move |&t| {
         let thread = s.thread(t);
         thread.alive && thread.domain == d
     })
@@ -3297,7 +3331,7 @@ fn thread_mask<H: Host>(s: &Scheduler<H>, d: usize) -> u64 {
 
 /// The numbers of the bits set in `mask`, lowest first.
 fn bits(mask: u64) -> impl Iterator<Item = usize> {
-    (0..MAX_THREADS).filter(move |&t| mask & (1 << t) != 0)
+    every_thread().filter(move |&t| mask & (1 << t) != 0)
 }
 
 /// What a system call that is not a plain IPC call works on: everything that
@@ -3434,7 +3468,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// anything that lets go of what was unmapped: a frame freed, a notice
     /// that a mapping has gone, or the lock.
     fn flush_shootdowns(&mut self) {
-        for d in 0..MAX_DOMAINS {
+        for d in every_domain() {
             let pages = core::mem::take(&mut self.g.unflushed[d]);
             if pages != 0 {
                 H::unmapped(d, self.current, pages as usize);
@@ -3544,7 +3578,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // Thread slots are taken from the top, and domain slots from the
         // bottom, so that the two indexes differ and a place that confuses
         // one with the other shows up in the tests.
-        let thread = (0..MAX_THREADS)
+        let thread = every_thread()
             .rev()
             .find(|&t| !self.s.thread(t).alive)
             .ok_or("too many threads")?;
@@ -3705,20 +3739,18 @@ impl<H: Host> Locked<'_, '_, H> {
     #[cfg(feature = "slots-report")]
     fn say_slots(&self) {
         use crate::object::slots;
-        self.g.objects.report_slots(|name, index, most, total| {
-            let one = |t| (slots::of(most, t), slots::of(total, t));
+        let unnoted = self.g.objects.report_slots(|name, index, most, total| {
+            let one = |t| (slots::of(most.tables, t), slots::of(total, t));
             let (d, th, dma) = (one(Table::Domains), one(Table::Threads), one(Table::Dma));
-            match name {
-                Some(name) => self.s.log(format_args!(
-                    "slots: {name}: at most domains {}/{}, threads {}/{}, dma {}/{}",
-                    d.0, d.1, th.0, th.1, dma.0, dma.1
-                )),
-                None => self.s.log(format_args!(
-                    "slots: budget {index}: at most domains {}/{}, threads {}/{}, dma {}/{}",
-                    d.0, d.1, th.0, th.1, dma.0, dma.1
-                )),
-            }
+            let [endpoints, notifications, replies, pagers] = most.pools;
+            self.s.log(format_args!(
+                "slots: {}: at most domains {}/{}, threads {}/{}, dma {}/{}, endpoints {endpoints}, notifications {notifications}, replies {replies}, pagers {pagers}",
+                Whose(name, index), d.0, d.1, th.0, th.1, dma.0, dma.1
+            ));
         });
+        if unnoted != 0 {
+            self.s.log(format_args!("slots: INCOMPLETE: {unnoted} uses are in no line, every row was taken"));
+        }
     }
 
     /// `LIMITS`: reads or sets what the budget in `slot` may take of the fixed
@@ -3754,7 +3786,7 @@ impl<H: Host> Locked<'_, '_, H> {
     }
 
     fn free_domain_slot(&self) -> Option<usize> {
-        self.g.domains.iter().position(Option::is_none)
+        every_domain().find(|&d| self.g.domains[d].is_none())
     }
 
     /// Puts a domain with no threads in the free slot `d`: the one way a domain
@@ -3892,8 +3924,10 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => return,
         };
         // What it asked to be told of other domains' ends lapses with it.
-        for other in self.g.domains.iter_mut().flatten() {
-            if other.watch.is_some_and(|w| w.owner == d) {
+        for e in every_domain() {
+            if let Some(other) = self.g.domains[e].as_mut()
+                && other.watch.is_some_and(|w| w.owner == d)
+            {
                 other.watch = None;
             }
         }
@@ -3914,7 +3948,7 @@ impl<H: Host> Locked<'_, '_, H> {
             .current_thread
             .filter(|&c| s.thread(c).alive && s.thread(c).domain == d);
         // Step 1: mark every thread.
-        for t in 0..MAX_THREADS {
+        for t in every_thread() {
             let mut thread = s.thread(t);
             if thread.alive && thread.domain == d {
                 thread.dying = true;
@@ -4185,7 +4219,7 @@ impl<H: Host> Locked<'_, '_, H> {
             return;
         }
         let (budget, generation) = (domain.budget, self.g.domain_generation[d]);
-        let Some(t) = (0..MAX_THREADS).rev().find(|&t| !s.thread(t).alive) else {
+        let Some(t) = every_thread().rev().find(|&t| !s.thread(t).alive) else {
             self.g.orphans = true;
             return;
         };
@@ -4212,7 +4246,7 @@ impl<H: Host> Locked<'_, '_, H> {
         if !core::mem::take(&mut self.g.orphans) {
             return;
         }
-        for d in 0..MAX_DOMAINS {
+        for d in every_domain() {
             let ending = self.g.domains[d].as_ref().is_some_and(|domain| domain.ending);
             if ending && threads_of(self.s, d).next().is_none() {
                 self.undertake(d);
@@ -4635,7 +4669,7 @@ impl<H: Host> Locked<'_, '_, H> {
         // The global lock covers which slots are free: a slot is taken here,
         // by `spawn` and by `retire_thread`, and by nothing else. Taken from
         // the top, as `spawn` does.
-        let thread = (0..MAX_THREADS)
+        let thread = every_thread()
             .rev()
             .find(|&t| !s.thread(t).alive)
             .ok_or(status::NO_MEMORY)?;
@@ -5108,8 +5142,12 @@ impl<H: Host> Locked<'_, '_, H> {
     /// Counts `capability`, about to be put in a table, if it lets its holder
     /// receive from an endpoint.
     ///
-    /// An endpoint that is closed has no capability with `RECEIVE`, and
-    /// cannot get one: the only ways to make a capability are `CREATE` (a new
+    /// A `DESTROY` closes an endpoint in its first step and may take more to
+    /// come to its capabilities: those that receive can be copied until then,
+    /// and the copies are made dead with them. The endpoint stays closed.
+    ///
+    /// Otherwise an endpoint that is closed has no capability with `RECEIVE`,
+    /// and cannot get one: the only ways to make a capability are `CREATE` (a new
     /// object, never closed), `DERIVE` and transfer (a child has at most its
     /// parent's rights, and every ancestor of a capability with `RECEIVE` has
     /// it too, so some capability with it must exist), and boot code, which

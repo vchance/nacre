@@ -1,7 +1,8 @@
 //! One console's requests, waiting reads, watch and reset.
 
 use console::protocol::{
-    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, Message, Mode, Op, Reply, Request, Size, Then, WINDOW_BADGE, writes,
+    Chunk, DESK_BADGE, DecodeError, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size, Then,
+    WINDOW_BADGE, writes,
 };
 use console::{Console, Gate, Handled, Signal, gate};
 
@@ -347,6 +348,7 @@ fn every_request_under_every_badge() {
         Request::Drain { then: Then::Drop },
         Request::Picture { bytes: 8192, width: 8, height: 8 },
         Request::Holder(Chunk::take(b"edit")),
+        Request::Pointer(Pointer { dx: -3, dy: 700, buttons: 5, gone: false }),
     ];
     // Every operation is among them.
     for byte in 1..=255u64 {
@@ -371,6 +373,9 @@ fn every_request_under_every_badge() {
         let keys = matches!(request, Request::Keys(_));
         let picture = matches!(request, Request::Picture { .. });
         let holder = matches!(request, Request::Holder(_));
+        let pointer = matches!(request, Request::Pointer(_));
+        let got = gate(MOUSE_BADGE, &sent);
+        assert!(if pointer { matches!(got, Gate::Pointer(_)) } else { is_refused(got) }, "{request:?}");
         let got = gate(KEYS_BADGE, &sent);
         assert!(if keys { matches!(got, Gate::Keys(_)) } else { is_refused(got) }, "{request:?}");
         let got = gate(DESK_BADGE, &sent);
@@ -378,14 +383,14 @@ fn every_request_under_every_badge() {
         // The lender and the shell.
         let got = gate(0, &sent);
         match request {
-            _ if keys || picture => assert!(is_refused(got), "{request:?}"),
+            _ if keys || picture || pointer => assert!(is_refused(got), "{request:?}"),
             _ if holder => assert_eq!(got, Gate::Holder(Chunk::take(b"edit"))),
             _ => assert_eq!(got, Gate::Client),
         }
         // A lent program, and any other badge.
-        for badge in [1, 4, 99] {
+        for badge in [1, 5, 99] {
             let got = gate(badge, &sent);
-            if keys || picture || holder {
+            if keys || picture || holder || pointer {
                 assert!(is_refused(got), "badge {badge} {request:?}");
             } else {
                 assert_eq!(got, Gate::Client);

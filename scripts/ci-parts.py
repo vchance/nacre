@@ -32,7 +32,8 @@ HOST = {
 }
 # Run after the crates of the part.
 HOST_MORE = {
-    "core": [],
+    # What a hold looks at, with tables of another size (docs/realtime.md 7): the same formulas must fit.
+    "core": ["cargo test -p nacre-core --lib --features domains-64 tests::holds"],
     # The file system and its service must also build without std.
     "fs": ["cargo build -p nacre-fs --lib --no-default-features"],
     "files": ["cargo build -p nacre-files --lib"],
@@ -75,7 +76,7 @@ HOST_CRATES = """nacre-core nacre-ring abi loader console fdt font pci iommu nac
 KERNEL_X86 = """block ramdisk-test restart-test storage-bench nvme-write nvme-zero net net-service net-dhcp
     net-tcp net-restart-test net-service,igb net-restart-test,igb bench hw-report nvme-report nvme-save usb
     usb-restart-test usb-report usb,usb-write usb-save rt-report usb-write-test usb-report-test full full-crash full-tls-test
-    full-save full-save-crash full-pearl full-pearl-crash full-desk full-desk-test
+    full-save full-save-crash full-pearl full-pearl-crash full-desk full-desk-test full-desk-usb
     full-nvme-write full-everyday log-wrap-test usb-write""".split()
 # Their builds want the gate of QEMU's test drive.
 KERNEL_NVME = ["nvme-restart-test", "full-nvme-crash"]

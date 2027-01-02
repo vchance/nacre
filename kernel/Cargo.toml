@@ -49,6 +49,9 @@ full-desk = ["full"]
 # Test only: `full-desk` whose screen program changes, hangs or ends at a key, and whose file service answers one marked change late
 # (`x86-full-desk*`). Never a kernel a stick is made from.
 full-desk-test = ["full-desk"]
+# The desktop with a USB keyboard and mouse on ports the owner names (docs/design-ui.md 6.2, kernel B; stage 5): `xhci`, `usbkbd`, `usbmouse` and
+# their supervisor beside `full-desk`'s. No network and no USB stick. The shell runs five programs.
+full-desk-usb = ["full-desk"]
 # Test kernels only (never one a stick is made from): says what each budget used of the fixed tables, at most,
 # when a domain starts or ends.
 slots-report = ["nacre-core/slots-report"]

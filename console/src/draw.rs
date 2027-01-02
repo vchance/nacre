@@ -53,6 +53,18 @@ impl Rect {
     }
 }
 
+/// Lays `over` on `under` with `alpha` of 256 parts of it: each of the three
+/// colours of a pixel by itself, in whole numbers, two of them at once. The
+/// order of the colours does not matter.
+pub fn blend(under: &mut [u32], over: &[u32], alpha: u32) {
+    let (alpha, rest) = (alpha.min(256), 256 - alpha.min(256));
+    for (under, &over) in under.iter_mut().zip(over) {
+        let outer = (over & 0x00ff_00ff) * alpha + (*under & 0x00ff_00ff) * rest;
+        let middle = (over & 0x0000_ff00) * alpha + (*under & 0x0000_ff00) * rest;
+        *under = (outer >> 8 & 0x00ff_00ff) | (middle >> 8 & 0x0000_ff00);
+    }
+}
+
 /// `0xRRGGBB` as a screen of `layout` keeps it.
 pub fn screen_colour(layout: Layout, rgb: u32) -> u32 {
     match layout {

@@ -765,7 +765,7 @@ fn every_request_is_one_xhci_allows() {
         let device = Device::parse(&fake.device, fake.device[..8].try_into().unwrap(), fake.speed).unwrap();
         let config = Configuration::parse(&fake.configurations[1], fake.speed).unwrap();
         let port = PortPath::root(1).unwrap();
-        let named = Named { keyboard: None, net: Some(port) };
+        let named = Named { keyboard: None, net: Some(port), mouse: None };
         let Some(Outcome::Bound(grant)) = bind(&device, &config, port, &named).get(0) else {
             panic!("not bound");
         };
