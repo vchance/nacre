@@ -454,6 +454,7 @@ fn many_faults_lose_their_handler_at_once() {
         assert_eq!(rig.fault(t), Outcome::Blocked);
     }
     let did = destroyed(&mut rig, p, sub);
+    println!("count: faults lose their handler: {did:?}");
     row("faults lose their handler: places", did.places, 2 * T * D * S);
 }
 
