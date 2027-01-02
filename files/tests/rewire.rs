@@ -1477,7 +1477,7 @@ fn a_part_leaves_while_sessions_are_open() {
     let given = [rig.driver.clone(), beside(&rig.driver, &two)];
     let place = given[0].place().unwrap();
     let old = rig.ok(slot, op::LOOKUP, [ROOT_HANDLE, 0, 4, 0], b"old3").0[0];
-    let txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
+    let mut txn = 0;
     let generation = rig.ok(slot, op::INFO, [0; 4], &[]).0[0];
     let room = rig.service.room_to_separate(place).unwrap();
     assert!(room.missing == 0 && room.holds > 200 && room.for_programs > 0, "{room:?}");
@@ -1515,6 +1515,9 @@ fn a_part_leaves_while_sessions_are_open() {
             assert!(line.left <= room.holds && line.place == Some(place) && !line.progress.no_room);
             estimated |= line.progress.seconds.is_some();
             continue;
+        }
+        if alone == 0 {
+            txn = rig.ok(slot, op::BEGIN, [0; 4], &[]).0[0];
         }
         rig.now += if alone == 0 { AT_WORK_NS } else { 1_000_000 };
         alone += 1;
@@ -1563,11 +1566,14 @@ fn a_move_goes_on_after_every_loss_of_the_driver() {
         assert_eq!(rig.service.separate(place), Separated::Done);
         let mut confirmed = BTreeMap::new();
         let mut more = calls;
+        let mut turns: BTreeMap<String, u32> = BTreeMap::new();
         rig.lose_after(more);
         for n in 0u32.. {
-            assert!(n < 30_000, "{calls}: it does not end: {:?}", rig.service.fs().map(|fs| fs.separation()));
+            assert!(n < 30_000, "{calls}: it does not end: {losses} losses, {more}, {turns:?}, {:?}", rig.service.fs().map(|fs| (fs.separation(), fs.info())));
             rig.now += SECOND;
-            let done = turn(&mut rig) == Some(Moving::Done);
+            let moved = turn(&mut rig);
+            *turns.entry(format!("{moved:?}")).or_default() += 1;
+            let done = moved == Some(Moving::Done);
             let (name, value) = (format!("w{}", n % 5), vec![n as u8; 5000]);
             if n % 3 == 0 && !rig.service.detached() && !done {
                 let made = rig.call(slot, op::CREATE, [ROOT_HANDLE, 0, name.len() as u64, kind::FILE], name.as_bytes());
