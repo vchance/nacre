@@ -1768,13 +1768,22 @@ extern "C" fn copier(packed: usize) -> ! {
     user::thread_exit()
 }
 
-/// The test build's keys for the screen program, which has none of its own:
-/// F8 holds it up for some seconds, F9 has it refuse the next picture a window
+/// The test build's: pictures are copied as they once were, with a look at the
+/// clock after each line, for comparing the two.
+#[cfg(feature = "desk-test")]
+static EACH_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The test build's keys: F7 turns [`EACH_LINE`] on and off, and the others are
+/// for the screen program, which has none of its own: F8 holds it up for some seconds, F9 has it refuse the next picture a window
 /// hands in, F10 change its picture, F11 hang, F12 end.
 #[cfg(feature = "desk-test")]
 fn test_key(code: u8) {
     use user::link::desk::{END, HANG, LATE, MARK, REFUSE};
     let bits = match code {
+        0x41 => {
+            EACH_LINE.fetch_xor(true, Relaxed);
+            return;
+        }
         0x42 => LATE,
         0x43 => REFUSE,
         0x44 => MARK,

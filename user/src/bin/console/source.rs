@@ -7,7 +7,6 @@
 use core::sync::atomic::{Ordering::SeqCst, fence};
 
 use console::bar;
-use console::draw::Rect;
 use console::picture::{self, Alive, COUNT_AT, Damage, HEADER, Header, READ, RECTS_AT};
 use console::render::{Format, Surface};
 use console::space::read_enlarged;
@@ -15,6 +14,20 @@ use user::mapping::Spot;
 use user::{clock, delete, guarded, map};
 
 use super::{Framebuffer, PICTURE_MOST, SPAN};
+
+/// The pixels written between two looks at the clock: a piece of the copy is
+/// longer than it was asked to be by these at most.
+const BATCH: usize = 16 * 1024;
+
+/// [`BATCH`], or 1 in the test build where the clock is to be looked at after
+/// each line, as it once was (`super::test_key`).
+fn batch() -> usize {
+    #[cfg(feature = "desk-test")]
+    if super::EACH_LINE.load(core::sync::atomic::Ordering::Relaxed) {
+        return 1;
+    }
+    BATCH
+}
 
 /// What is left of the frame being copied.
 struct Work {
@@ -228,9 +241,16 @@ impl Source {
         }
         let mut pixels = [0u32; SPAN];
         let (by, top) = (self.by, bar::height(width));
-        while let Some(rect) = self.work.damage.rect(self.work.next)
-            && clock().saturating_sub(started) < most
-        {
+        // Written since the last look at the clock, which is a system call:
+        // one for each line took several times what the line's copy did.
+        let mut unlooked = 0;
+        while let Some(rect) = self.work.damage.rect(self.work.next) {
+            if unlooked >= batch() {
+                if clock().saturating_sub(started) >= most {
+                    break;
+                }
+                unlooked = 0;
+            }
             let rect = rect.clip(self.width, limit);
             let y = rect.y + self.work.line;
             if self.work.line >= rect.height {
@@ -255,6 +275,7 @@ impl Source {
                     Framebuffer(0).write(at, &pixels[..count * by]);
                 }
             }
+            unlooked += rect.width * by * by;
             self.spent[1] += (rect.width * by * by) as u64;
             self.work.line += 1;
             if self.work.line >= rect.height {

@@ -8071,8 +8071,10 @@ def desk_space_fast_session(screen, size):
         for whole in (False, True):
             key("ctrl-bracket_right")
             screen.space(folders)
+            # As before: all of it is drawn and copied (`w`), with a look at the clock after each line (F7).
             if whole:
                 key("w")
+                key("f7")
             walk(folders, "", ["right"])
             screen.to_text()
             mark = len(screen.output())
@@ -8088,6 +8090,7 @@ def desk_space_fast_session(screen, size):
             screen.space(folders, "r")
             if whole:
                 key("w")
+                key("f7")
             key("left")
             screen.space(folders)
             screen.to_text()
