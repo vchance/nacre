@@ -14475,9 +14475,10 @@ def wasm4_machine():
                 note="`run FILE` of a compiled WebAssembly component: told by content, the runner started with the file handed over")
 
 
-# The fewest pages the shell of the smallest pool (16 MiB) may have free before it has run anything: a little under what it had
-# when this was written. 46 pages lost unnoticed were enough to refuse a program of 12 MiB.
-SHELL_FREE_PAGES_LEAST = 3400
+# The fewest pages the shell of the smallest pool (16 MiB, 4096 pages) may have free before it has run anything: a little under the
+# 3676 measured on 2027-01-02. 46 pages lost unnoticed were enough to refuse a program of 12 MiB. (A run finds less free than this:
+# the runner and the program's file are read out of the same memory.)
+SHELL_FREE_PAGES_LEAST = 3660
 
 
 def run_wasm4(machine, name, log, timeout):
@@ -14530,17 +14531,15 @@ def run_wasm4(machine, name, log, timeout):
         (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
         (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
-        # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
         (["too large a program: 8 MiB at most", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
         # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
         (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
         # Said, and less than that: refused.
-        # 11M and not 12M: at 12M (3072 pages) the shell of 16 MiB had 3076 of its 4096 pages free (2027-01-02), and how many a start
-        # finds moves by some with where things are mapped. `SHELL_FREE_PAGES_LEAST` watches the shell's own size.
-        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"{run} --read /in --write /out /bin/cli.cwasm fs\r"),
-        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        # The run that reads and writes folders is the second boot's (below); this one keeps the count of started programs.
+        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"{run} /bin/tool exit 3\r"),
+        (["tool exited with code 3", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
         (["console taken back", "is still running", "> "], "list\r"),
@@ -14594,8 +14593,32 @@ def run_wasm4(machine, name, log, timeout):
         problems.append(f"the shell grew: {free and free[1]} pages of the smallest pool (4096) are free at its first prompt, "
                         f"wanted {SHELL_FREE_PAGES_LEAST} or more; what it holds leaves that much less for programs on a small computer")
     problems += host_check(disk)
+    # The run with folders, on a fresh disk and 1 GiB, where the shell has more than 16 MiB. Measured on 2027-01-02 with 16 MiB: at
+    # 11M it ends with `a fiber stack of 512 KiB could not be allocated` (with 520 names listed the engine's heap is over 8 MiB), and
+    # at 12M (3072 pages) the shell had 3076 of its 4096 pages free when it asked: 4 pages, which move with where things are mapped.
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    posix_pool(disk, files)
+    script = [
+        (["nacre shell; type help", "> "], "run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(on_disk(with_memory(machine, "1G"), disk), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    second = log_text(log)
+    problems += [problem] if problem else []
+    if PANIC.search(second):
+        problems.append(f"saw '{PANIC.search(second).group(0)}'")
+    if "WRONG" in second:
+        problems.append("saw 'WRONG'")
+    problems += host_check(disk)
     os.remove(disk)
-    return text, problems
+    return f"{text}\n===== the second boot, 1 GiB =====\n{second}", problems
 
 
 def policy_wasm_machine():
@@ -23626,6 +23649,8 @@ def type_script_lines(process, log, timeout, type_text=None, script=None, ends=F
                 if time.monotonic() - start > timeout:
                     return "the host waited in vain"
                 time.sleep(0.05)
+            # The quiet of `GIVE_UP_QUIET_S` is counted from here.
+            since = time.monotonic()
         elif typed is not None:
             # Or made from what was said so far.
             if callable(typed):
