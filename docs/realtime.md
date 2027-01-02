@@ -286,8 +286,8 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | Destroying one object with one holder (before K1: D x S + 8, 1 025) | places read | 8 | 2 |
 | Destroying an object that every table is full of capabilities to | places read | 68, whatever D | 65 |
 | `DELETE` of a capability, C derived from it | links | C + 24, C up to all places | 964 for 960 |
-| `REVOKE`, a hold that only closes what is to go (docs/revocation.md section 9), 6 cores | links | 16 (8c + 16) + 16 for c cores, whatever D | MEASURE |
-| `REVOKE`, a hold that takes, C in one branch | links | C + 16 (8c + 16) + 200; C + 200 before 2027-01-02 | MEASURE |
+| `REVOKE`, a hold that only closes what is to go (docs/revocation.md section 9), 6 cores | links, and marks made | 160c + 336 for c cores, whatever D | 1 202 |
+| `REVOKE`, a hold that takes, C in one branch | links | C + 160c + 520 (C + 200 before it closed anything) | MEASURE |
 | The end of a domain that paid for a context others hold | places | D x S + 9S | 1 478 |
 | The end of a domain while a `DESTROY` ends others | places | (D - 3) x S + 9S | 1 280 |
 | A step of a `DESTROY`, the other domains paid for 16 budgets down | turns over domains | 7D | 112 |

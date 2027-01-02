@@ -611,12 +611,14 @@ pub(super) fn refused_until_broken_off(rig: &mut Rig, p: usize, x: usize, calls:
         assert_eq!(rig.call8(x, number, args), failed(status::GONE), "call {number}");
         rig.check();
     }
+    let revoker = rig.scheduler.id(p);
     rig.scheduler.end(p, format_args!("ended"));
     // At once: its core has not even let it go yet.
     for &(number, args) in calls {
         let done = rig.call8(x, number, args);
         assert!(ok(done), "call {number}: {done:?}");
     }
+    assert!(!rig.scheduler.interrupted(revoker));
     rig.collect();
     assert!(!rig.scheduler.alive(p));
     rig.check();

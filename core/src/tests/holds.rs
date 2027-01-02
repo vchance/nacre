@@ -267,9 +267,10 @@ fn a_revoke_of_a_long_branch() {
     }
     assert_eq!(outcome, Outcome::Reply([status::OK, branch as u64, 0]));
     let marks = 32 * CORES + 64;
-    row("a REVOKE that closes: links", closing.links, 4 * marks + 16);
-    println!("hold: a REVOKE that takes: links: {}, at most {}", taking.links, branch + 4 * marks + 200);
-    assert!(taking.links <= branch + 4 * marks + 200, "{} links", taking.links);
+    // Four links for each mark it may make, and the mark.
+    row("a REVOKE that closes: links", closing.links, 5 * marks + 16);
+    println!("hold: a REVOKE that takes: links: {}, at most {}", taking.links, branch + 5 * marks + 200);
+    assert!(taking.links <= branch + 5 * marks + 200, "{} links", taking.links);
 }
 
 /// The contexts a domain paid for are looked for in every table when it ends.
