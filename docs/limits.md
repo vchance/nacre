@@ -945,7 +945,8 @@ section 13.
 | L7 | Devices, root's boot information | L6 | |
 
 L6 waits for locking stage 5 because teardown today sweeps every table for
-each object destroyed, and `MAP_INTO` and fault searches scan every domain.
+each object destroyed, and `MAP_INTO` scans every domain (fault searches did
+too, until K3 of docs/plan-more-programs.md).
 With holders, an operation costs what the object's own capabilities cost.
 Domains stay at 16 until then. Locking stage 6 makes the stepped teardown
 shared; nothing here waits for it.

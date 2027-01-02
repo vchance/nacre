@@ -686,7 +686,7 @@ impl<H: Host> Locked<'_, '_, H> {
     /// now on it is of no use, and is not counted.
     pub(super) fn set_deleting(&mut self, d: usize, slot: usize) {
         if let Ok(capability) = self.tables[d].get(slot as u64) {
-            self.g.uncount_capability(&capability);
+            self.g.uncount_capability(d, &capability);
         }
         self.tables[d].set_deleting(slot);
     }
@@ -1041,7 +1041,7 @@ impl<H: Host> Locked<'_, '_, H> {
         let counted = !self.tables[d].is_deleting(slot);
         let capability = self.tables[d].remove(slot).expect("a capability to delete");
         if counted {
-            self.g.uncount_capability(&capability);
+            self.g.uncount_capability(d, &capability);
         }
         self.g.leave_holders(place, capability.object);
         self.g.tree.remove(place);

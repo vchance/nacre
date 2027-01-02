@@ -3645,6 +3645,64 @@ fn loom_the_closing_of_a_handler_endpoint_racing_a_fault_that_queues() {
     delivery_against_closure(false);
 }
 
+/// The only other receiver of the handler endpoint gives its right up while
+/// the thread faults. The endpoint stays open, as the faulting domain may
+/// receive there itself, but that answers nothing: whichever comes first, a
+/// search finds the fault lost, by what is kept of who receives
+/// (`scheduler::answerers`), and the domain ends.
+#[test]
+fn loom_the_last_receiver_that_can_answer_going_racing_a_fault_that_queues() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create_unowned(Object::reply());
+        let (_, t, srv, _) = handled(&s, budget, endpoint, reply);
+        s.give(s.domain_of(srv), 1, s.domain_of(t), rights::RECEIVE);
+        let faulting = {
+            let s = s.clone();
+            spawn_big(move || faults(&s, t))
+        };
+        let deleted = syscall(&s, srv, 0, call::DELETE, args([1, 0, 0, 0]));
+        assert!(matches!(deleted, Done::Ran([status::OK, ..])), "{deleted:?}");
+        faulting.join().unwrap();
+        if s.alive(t) {
+            assert!(!s.interrupted(s.id(t)));
+        }
+        assert!(!s.alive(t), "left waiting for itself");
+        assert!(queued(t).is_empty(), "it was run: {:?}", queued(t));
+        free_endings(&s, 0);
+        // The manager and the server.
+        assert_eq!(s.global().domains.iter().flatten().count(), 2);
+        s.check_waits();
+    });
+}
+
+/// A `CREATE`, which notes who receives at the new endpoint with the world
+/// held shared, while a fault is queued and searched for. Neither disturbs
+/// the other: the endpoint is made, and the fault waits and is received.
+#[test]
+fn loom_a_create_racing_a_fault_that_is_searched_for() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big_shallow(|| {
+        let (s, budget, endpoint) = world();
+        let reply = s.create_unowned(Object::reply());
+        let (m, t, srv, _) = handled(&s, budget, endpoint, reply);
+        let faulting = {
+            let s = s.clone();
+            spawn_big(move || faults(&s, t))
+        };
+        let b = crate::scheduler::BUDGET_SLOT as u64;
+        let created = syscall(&s, m, 0, call::CREATE, args([b, kind::ENDPOINT, 0, 0]));
+        assert!(matches!(created, Done::Ran([status::OK, ..])), "{created:?}");
+        faulting.join().unwrap();
+        assert!(s.alive(t), "the server can answer it");
+        s.check_waits();
+        let got = syscall(&s, srv, 0, call::RECEIVE, receive(1, 0, NEVER));
+        assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+        s.check_waits();
+    });
+}
+
 /// Whether anything is derived from the capability with id `root`.
 fn anything_below(s: &Sched, root: u64) -> bool {
     s.derivations().iter().any(|&(_, _, parent)| parent == Some(root))
@@ -4916,6 +4974,35 @@ fn loom_a_region_fault_racing_the_close_of_its_endpoint() {
 #[test]
 fn loom_a_region_fault_racing_the_removal_of_its_region() {
     region_fault_against_removal(false);
+}
+
+/// A region fault, with the world shared, against the end of the domain whose
+/// thread waits for it. The endpoint stays, as the manager receives there too.
+/// The fault was handed over, and is lost with the reply object; or it finds
+/// nobody waiting, is queued, and the manager takes it.
+#[test]
+fn loom_a_region_fault_racing_the_end_of_its_pager() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    check_big(|| {
+        let p = Paged::new(NEVER);
+        p.wait();
+        let faulted = {
+            let (s, t) = (p.s.clone(), p.t);
+            spawn_big(move || Paged::fault(&s, t, 0))
+        };
+        p.s.end(p.srv, format_args!("killed"));
+        faulted.join().unwrap();
+        free_endings(&p.s, 0);
+        p.s.check_waits();
+        // Slot 0 of the manager is its reply object.
+        let got = syscall(&p.s, p.m, 2, call::RECEIVE, receive(p.endpoint, 0, NEVER));
+        if p.s.alive(p.t) {
+            assert!(matches!(got, Done::Ran([status::OK, ..])), "{got:?}");
+        } else {
+            assert!(matches!(got, Done::Blocked), "{got:?}");
+        }
+        p.s.check_waits();
+    });
 }
 
 /// A donating call in the models (`docs/realtime.md` 9): a manager `m`, a
