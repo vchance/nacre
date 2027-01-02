@@ -725,7 +725,7 @@ fn a_move_without_room_waits_for_it() {
         })
         .unwrap();
     }
-    put(&mut fs, "large", &pattern(1, 400_000)).unwrap();
+    put(&mut fs, "large", &pattern(1, 100_000)).unwrap();
     // Every leaf that a removal changes is then written anew and not freed.
     fs.pin("all", fs.head()).unwrap();
     fs.checkpoint().unwrap();

@@ -811,13 +811,16 @@ fn a_pin_finds_room_where_old_versions_fill_the_volume() {
             }
             small += 1;
         }
-        if !fs.commits().unwrap().iter().any(|c| c.sequence == oldest) {
-            continue;
+        if fs.commits().unwrap().iter().any(|c| c.sequence == oldest) {
+            fs.pin(&format!("p{round}"), oldest).unwrap_or_else(|e| panic!("round {round}: {e:?}, {:?}", fs.info()));
+            fs.checkpoint().unwrap();
+            assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
+            sound(&mut fs).unwrap();
         }
-        fs.pin(&format!("p{round}"), oldest).unwrap_or_else(|e| panic!("round {round}: {e:?}, {:?}", fs.info()));
-        fs.checkpoint().unwrap();
-        assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
-        sound(&mut fs).unwrap();
+        // Only versions fill the next round.
+        for small in 0..small {
+            remove(&mut fs, &format!("s{n}-{small}")).unwrap();
+        }
     }
     assert!(fs.pins().unwrap().len() > 3, "{:?}", fs.pins());
 }
