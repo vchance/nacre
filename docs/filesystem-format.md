@@ -1407,11 +1407,20 @@ that the rest is given up is a person's word, asked for before.
   after "out" from itself.
 - **When the copies are compared.** Those of the part's own blocks after all are made
   and a checkpoint has put them on the medium: the table says where both are. Where
-  the two differ, the original is copied again only if it has the hash that a kept
-  commit's pointer says: after a separation that was stopped it may have decayed
-  since, and the copy is then the good one. A block that an earlier part had left on this one is compared in the step after its
+  a block differs, the original is copied again only if it is right by the hash that
+  a kept commit's pointer says, of the run at its own places or of the run as the
+  table has it with this one block from its own place: after a separation that was
+  stopped the original may have decayed since, and the copy is then the good one. A
+  block that an earlier part had left on this one is compared in the step after its
   copy, since nothing says later where it was; a cut just there leaves that one copy
   uncompared, and its hash still tells.
+- **Before used blocks are looked for, what programs changed is in a checkpoint.** A
+  node of the pool tree that a change has replaced is in no table until then, and
+  would be taken for one that is used: it would be given an item, and be waiting too.
+- **Older versions.** The move gives none up. What it has still to move is kept back
+  from transactions that add, so these find the pool full sooner, and then the rule
+  of 8.2 drops the oldest commits for them. Whoever begins a separation is told
+  before how much is left for programs (`Fs::room_to_separate`).
 - **Stopping:** from leaving back to in use, in one checkpoint. The items stay, and
   the held addresses stay held. From emptied there is no way back.
 - **The step to "out" by section 7.** Record `n - 1` names the part and is on it.
