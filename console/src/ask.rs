@@ -175,6 +175,7 @@ mod tests {
     fn nothing_is_taken_before_the_question_is_on_the_screen() {
         let mut q = asked();
         assert_eq!(q.typed(b'y'), Fed::Not);
+        assert_eq!(q.typed(b'\r'), Fed::Not);
         assert!(q.to_show().is_some());
         assert!(q.to_show().is_none());
         assert_eq!(q.typed(b'y'), Fed::Taken(b'y'));
