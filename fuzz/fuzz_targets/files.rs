@@ -6,7 +6,8 @@
 //! grouped and flushed; the clock moves; clients vanish; a device call fails
 //! or the driver goes at any of them and the pool is put on a new one; the
 //! service is restarted on the same drive, with or without a power cut. In
-//! `files` a second partition of the drive joins the pool while all that goes on.
+//! `files` a second partition of the drive joins the pool while all that goes on,
+//! and either of the two leaves it again.
 //!
 //! Every `OK` is judged against a small model of the volume and of each
 //! session: the handle must be one that session was given and not one more,
@@ -52,9 +53,10 @@ use libfuzzer_sys::fuzz_target;
 use nacre_files::open::{open_pool, open_volume};
 use nacre_files::proto::{self, BUFFER, DURABLE, HANDLES, OP_MASK, ROOT_HANDLE, SESSIONS, TXN_BYTES, TXNS, kind, mark, op, status};
 use nacre_files::service::group::{Flushed, Submitted};
-use nacre_files::service::{Clock, Config, Interrupted, Joined, Reply, RewireError, Service};
+use nacre_files::service::{Clock, Config, Interrupted, Joined, Reply, RewireError, Separated, Service};
 use nacre_fs::device::BLOCK;
-use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Error, FormatOptions, Fs, Kind, MemDevice, OpenOptions, Retention, Rights, Stamp, WallClock};
+use nacre_fs::format::PartState;
+use nacre_fs::{BlockDevice, DeviceError, DeviceInfo, Error, FormatOptions, Fs, Kind, MemDevice, Moving, OpenOptions, Retention, Rights, Stamp, WallClock};
 
 const SECOND: u64 = 1_000_000_000;
 const PAGE: u64 = 4096;
@@ -429,6 +431,10 @@ impl BlockDevice for Driver {
     fn lost(&self) -> bool {
         self.plan.gone.get()
     }
+
+    fn place(&self) -> Option<u64> {
+        Some(self.from * BLOCK as u64)
+    }
 }
 
 fn options() -> FormatOptions {
@@ -772,11 +778,18 @@ struct Rig {
     forks: Vec<BTreeMap<u64, Tree>>,
     /// The model no longer knows which history the pool has: the run ends.
     blind: bool,
-    /// The second partition is given to the pool with the first: it was said to
-    /// be a part, or that it may be one.
-    beside: bool,
-    /// It was said to be a part. No opening may leave it out.
-    joined: bool,
+    /// Which of the drive's two partitions the pool is given: those that are parts
+    /// of it or may be.
+    given: [bool; 2],
+    /// Which of them it needs, as the last root says that is known to be on the
+    /// drive; `None` while a change of that is in doubt. No opening may find
+    /// anything else.
+    known: Option<[bool; 2]>,
+    /// Which of them began to leave, at some time: what they hold since may be the
+    /// remains of a part, and keep them from joining.
+    left: [bool; 2],
+    /// How often one was to join: each time it gets an identifier of its own.
+    joins: u8,
 }
 
 impl Rig {
@@ -821,37 +834,67 @@ impl Rig {
             asked_newer: false,
             forks: Vec::new(),
             blind: false,
-            beside: false,
-            joined: false,
+            given: [true, false],
+            known: Some([true, false]),
+            left: [false; 2],
+            joins: 0,
         }
     }
 
-    /// What the pool is given when it is opened: the second partition too where it
-    /// is, or may be, a part.
-    fn devices(&self, both: bool) -> Vec<Driver> {
-        let mut devices = vec![self.driver.clone()];
-        if both && !DAMAGE {
-            devices.push(self.driver.beside());
-        }
-        devices
+    /// A partition of the drive, by the driver there is now.
+    fn partition(&self, at: usize) -> Driver {
+        if at == 0 { self.driver.clone() } else { self.driver.beside() }
     }
 
-    /// How many parts the pool has, and how many partitions it holds.
-    fn parts(&mut self) -> Option<(usize, usize)> {
-        self.look(|fs| (fs.parts().len(), fs.partitions().count()))
+    /// Those of them, as the pool is given them when it is opened.
+    fn devices(&self, which: [bool; 2]) -> Vec<Driver> {
+        (0..2).filter(|&at| which[at]).map(|at| self.partition(at)).collect()
     }
 
-    /// The second partition joins the pool, as the root task has it
-    /// (`Service::join`), with the driver lost or a call failed at any point.
-    fn join(&mut self, input: &mut Input) {
-        // As the program does: what waits for a group checkpoint is answered first.
-        self.flush();
-        // One that may be a part is not offered again, one that is may be asked for.
-        let Some((parts, held)) = self.parts() else { return };
-        if self.beside && parts == 1 {
+    /// Which partitions the pool has open, parts or not, and which it needs: one
+    /// that is out is named by the root until it is cleared, and not needed.
+    fn partitions(&mut self) -> Option<([bool; 2], [bool; 2])> {
+        self.look(|fs| {
+            let (mut held, mut needed) = ([false; 2], [false; 2]);
+            for (_, device, state) in fs.partitions() {
+                let at = usize::from(device.from != 0);
+                assert!(!held[at], "the pool has partition {at} twice");
+                held[at] = true;
+                needed[at] = state.is_some_and(|state| state != PartState::Out);
+            }
+            (held, needed)
+        })
+    }
+
+    /// The state of the part that is not in use, if there is one.
+    fn leaving(&mut self) -> Option<PartState> {
+        self.look(|fs| fs.parts().iter().map(|part| part.state).find(|&state| state != PartState::InUse)).flatten()
+    }
+
+    /// What the pool says of its partitions is taken for good, where all it
+    /// answers from is on the drive.
+    fn learn(&mut self) {
+        if self.look(|fs| fs.info().failed || fs.durable_pending()) != Some(false) {
             return;
         }
-        assert_eq!((parts, held), if self.beside { (2, 2) } else { (1, 1) });
+        self.known = self.partitions().map(|(_, needed)| needed);
+        self.durable = self.durable.max(self.service.pool_sequence());
+    }
+
+    /// The program closes a partition that the pool does not have, and gives it
+    /// back (`proto::separate::LET_GO`): it may join then, or again.
+    fn let_go(&mut self) {
+        while self.given == [true; 2] && !self.service.detached() {
+            let Some(at) = self.service.not_held(&self.devices(self.given)) else { return };
+            assert!(self.known.is_none_or(|known| !known[at]), "partition {at} is a part and was let go of");
+            self.given[at] = false;
+            met("a partition let go of");
+        }
+    }
+
+    /// The driver goes, or a call of it fails, at some point of what comes next, in
+    /// five of eight cases.
+    fn trouble(&mut self, input: &mut Input) {
         let how = input.byte();
         if how < 160 {
             let after = u32::from(input.byte() % 64);
@@ -865,12 +908,30 @@ impl Rig {
             self.driver.plan.apply.set(how & 2 == 2);
             self.driver.plan.forget.set(input.byte());
         }
+    }
+
+    /// The partition that is not in the pool joins it, as the root task has it
+    /// (`Service::join`), with the driver lost or a call failed at any point.
+    fn join(&mut self, input: &mut Input) {
+        // As the program does: what waits for a group checkpoint is answered first.
+        self.flush();
+        let Some((held, needed)) = self.partitions() else { return };
+        // One that may be a part is not offered again, one that is may be asked for.
+        let member = needed == [true; 2];
+        if self.given == [true; 2] && !member {
+            return;
+        }
+        assert!((0..2).all(|at| self.given[at] || !held[at]), "the pool has {held:?} and was given {:?}", self.given);
+        let at = self.given.iter().position(|&given| !given).unwrap_or(1);
+        self.trouble(input);
         self.look(|fs| fs.set_smallest_part(SECOND_PART));
         let Some(info) = self.look(|fs| fs.info()) else { return };
         let generation = self.service.generation();
         let faults = self.faults();
         self.asked();
-        let said = self.service.join(self.driver.beside(), [9; 16]);
+        self.joins = self.joins.wrapping_add(1);
+        self.known = None;
+        let said = self.service.join(self.partition(at), [b'j', self.joins, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
         let hit = self.hit(faults);
         self.driver.plan.fail_flush.set(None);
         met(match said {
@@ -883,18 +944,21 @@ impl Rig {
         });
         match said {
             Joined::Done => {
-                assert!(!info.read_only && !self.beside, "a partition joined a pool that takes none");
-                (self.beside, self.joined) = (true, true);
+                assert!(!info.read_only && !member, "a partition joined a pool that takes none");
+                self.given[at] = true;
+                if self.left[at] {
+                    met("a partition that had left joined again");
+                }
             }
             Joined::Unknown => {
                 assert!(hit, "a join ended in doubt with nothing wrong");
-                self.beside = true;
+                self.given[at] = true;
             }
             Joined::ReadOnly => assert!(info.read_only, "READ_ONLY of a pool that takes writes"),
             Joined::Failed => assert!(hit || info.failed, "a join failed by itself"),
             Joined::Refused(why) => {
                 let why = nacre_fs::join::REASONS[why];
-                assert!(hit || self.beside && why.contains("already"), "a blank partition was refused: {why}");
+                assert!(hit || self.left[at] || member && why.contains("already"), "a blank partition was refused: {why}");
             }
         }
         self.notice_reopen(&[]);
@@ -904,16 +968,138 @@ impl Rig {
             let _ = self.service.take_interrupted();
             return;
         }
-        if let Some((parts, held)) = self.parts() {
-            assert_eq!(held, if self.beside { 2 } else { 1 }, "{said:?}: the partitions the pool holds");
-            assert!(!self.joined || parts == 2, "{said:?}: {parts} parts");
+        if let Some((held, needed)) = self.partitions() {
+            assert_eq!(held[at], self.given[at], "{said:?}: whether the pool has the partition");
             if said == Joined::Done {
                 // With all there was before it.
                 assert!(self.service.fs().is_some_and(|fs| !fs.durable_pending()), "a join was said of a root that may be lost");
-                self.durable = self.durable.max(self.service.pool_sequence());
+                assert!(needed[at], "a partition joined and is no part");
+            } else {
+                assert!(member || said == Joined::Unknown || !needed[at], "{said:?}, and the partition is a part");
             }
         }
+        self.learn();
+        self.let_go();
         self.as_before("a join");
+    }
+
+    /// A part leaves, one of `separate`'s requests or some steps of the move, as
+    /// the program makes them between two requests, and with the same faults.
+    /// That what does not read is given up is asked for with a wrong mark only: what
+    /// is lost by it is for the tests of `files/tests/rewire.rs`.
+    fn separation(&mut self, input: &mut Input) {
+        match input.byte() {
+            0..=79 => self.separate(input),
+            80..=219 => self.moves(input),
+            220..=239 => self.change_parts(input, "stop", |service| service.stop_separating()),
+            _ => {
+                let Some(mark) = self.look(|fs| fs.unread_mark()) else { return };
+                let said = self.service.give_up_unread(mark ^ 1);
+                assert_eq!(said, if self.service.fs().is_none() { Separated::Failed } else { Separated::Refused(3) }, "given up unseen");
+            }
+        }
+    }
+
+    fn separate(&mut self, input: &mut Input) {
+        let at = input.below(2);
+        let place = if at == 0 { 0 } else { self.driver.blocks * BLOCK as u64 };
+        self.change_parts(input, "separate", |service| service.separate(place));
+        // Whatever was said: it may have begun where that is in doubt.
+        self.left[at] = true;
+    }
+
+    /// A part begins to leave, or stays after all.
+    fn change_parts(&mut self, input: &mut Input, what: &str, ask: impl FnOnce(&mut Service<Driver>) -> Separated) {
+        self.flush();
+        let (Some((_, needed)), before) = (self.partitions(), self.leaving()) else { return };
+        let begins = what == "separate";
+        self.trouble(input);
+        let Some(info) = self.look(|fs| fs.info()) else { return };
+        let (generation, faults) = (self.service.generation(), self.faults());
+        self.asked();
+        self.known = None;
+        let said = ask(&mut self.service);
+        let hit = self.hit(faults);
+        self.driver.plan.fail_flush.set(None);
+        met(match (begins, said) {
+            (true, Separated::Done) => "a separation begun",
+            (true, Separated::Missing(_)) => "a separation without room",
+            (true, Separated::Failed) => "a separation that failed",
+            (true, _) => "a separation refused",
+            (false, Separated::Done) => "a separation stopped",
+            (false, Separated::Failed) => "a stop that failed",
+            (false, _) => "a stop refused",
+        });
+        match said {
+            Separated::Done if begins => assert!(!info.read_only && before.is_none() && needed == [true; 2], "a part leaves that cannot"),
+            Separated::Done => assert!(!info.read_only && before == Some(PartState::Leaving), "{before:?}, and it stays"),
+            Separated::Missing(blocks) => assert!(begins && blocks > 0, "{what}: {blocks} blocks are missing"),
+            Separated::Refused(0) => assert!(begins && before.is_some(), "{what}: one leaves already"),
+            Separated::Refused(1) => assert!(begins && needed != [true; 2], "{what}: it is the only one"),
+            Separated::Refused(2) => assert!(!begins && before.is_some_and(|state| state != PartState::Leaving), "{what}: it is empty"),
+            Separated::NotFound => assert!(if begins { needed != [true; 2] } else { before.is_none() }, "{what}: not found"),
+            Separated::ReadOnly => assert!(info.read_only, "{what}: READ_ONLY of a pool that takes writes"),
+            Separated::Failed => assert!(hit || info.failed, "{what}: it failed by itself"),
+            Separated::Refused(why) => panic!("{what}: refused for {why}"),
+        }
+        self.notice_reopen(&[]);
+        assert!(hit || self.service.generation() == generation, "{what} opened the pool again");
+        if self.service.detached() {
+            return;
+        }
+        if said == Separated::Done && self.look(|fs| fs.durable_pending()).is_some_and(|pending| pending) {
+            panic!("{what} was said of a root that may be lost");
+        }
+        if said == Separated::Done && self.partitions().is_some() {
+            assert_eq!(self.leaving(), begins.then_some(PartState::Leaving), "{what}: done");
+        }
+        self.learn();
+        self.let_go();
+        self.as_before(what);
+    }
+
+    /// Steps of the move, each when it is due.
+    fn moves(&mut self, input: &mut Input) {
+        self.flush();
+        let turns = 1 + input.byte() % 64;
+        self.trouble(input);
+        for _ in 0..turns {
+            self.tick();
+            let Some(due) = self.service.move_due(self.now) else { break };
+            self.now = self.now.max(due);
+            let clock = self.clock();
+            let faults = self.faults();
+            self.asked();
+            self.known = None;
+            let moved = self.service.move_on(&clock);
+            let hit = self.hit(faults);
+            met(match moved {
+                None => "a step of a move that failed",
+                Some(Moving::More) => "a step of a move",
+                Some(Moving::NoRoom) => "a move without room",
+                Some(Moving::Unread) => "a move held up by what does not read",
+                Some(Moving::Done) => "a part that left",
+            });
+            match moved {
+                None => assert!(hit, "a step of a move failed by itself"),
+                Some(Moving::Unread) => assert!(self.driver.drive.borrow().unread > 0, "every block reads, and some do not"),
+                Some(Moving::Done) => assert!(self.leaving().is_none(), "the move is done and a part still leaves"),
+                Some(Moving::More | Moving::NoRoom) => {}
+            }
+            self.notice_reopen(&[]);
+            if self.service.detached() {
+                break;
+            }
+            self.learn();
+            self.let_go();
+            if moved == Some(Moving::Done) {
+                break;
+            }
+        }
+        self.driver.plan.fail_flush.set(None);
+        if !self.service.detached() {
+            self.as_before("a move");
+        }
     }
 
     fn clock(&self) -> Clock {
@@ -991,8 +1177,8 @@ impl Rig {
             return false;
         };
         let sequence = info.sequence;
-        if let Some((parts, _)) = self.parts() {
-            assert!(!self.joined || parts == 2, "the partition that joined is no part of the pool at {sequence}");
+        if let (Some(known), Some((_, needed))) = (self.known, self.partitions()) {
+            assert_eq!(needed, known, "the partitions the pool needs, at {sequence}");
         }
         // A newer root that is there, with trees that do not read, is named.
         let shown = info.rolled_back_from.unwrap_or(sequence);
@@ -1436,19 +1622,38 @@ impl Rig {
                 assert_eq!((words[0], words[1]), (out.len() as u64, 0), "the volume");
                 self.as_before("VOLUME");
             }
-            // The volume has one partition here, or two, all of them in use, and they stay.
+            // What is lost with the blocks that do not read: of those only, and in a
+            // form that can be read.
+            op::UNREAD => {
+                let unread = self.look(|fs| fs.separation().map_or(0, |separation| separation.unread));
+                assert_eq!(words[0], out.len() as u64, "what is lost");
+                assert!(words[1] <= proto::unread::LAST && (words[1] != proto::unread::LOOKING || out.is_empty()), "what is lost: {words:?}");
+                assert!(unread != Some(0) || (words[1], out.len()) == (proto::unread::LAST, 0), "everything reads, and {words:?}");
+                let mut rest = out.as_slice();
+                while !rest.is_empty() {
+                    rest = proto::take_lost(rest).expect("a line of what is lost").1;
+                }
+                assert_eq!(words[3], self.service.generation(), "UNREAD of another generation");
+                self.as_before("UNREAD");
+            }
+            // The volume has one partition here, or two, and one of them may be leaving.
             op::PARTS => {
                 let (lines, rest) = out.as_slice().as_chunks();
                 let lines: Vec<_> = lines.iter().map(proto::PartLine::decode).collect();
                 assert!(rest.is_empty() && !lines.is_empty(), "the partitions: {} bytes", out.len());
-                let (parts, held) = self.parts().unwrap_or((1, lines.len()));
-                assert_eq!(lines.len(), held, "the partitions");
-                let in_use = nacre_fs::format::PartState::InUse as u64;
-                for (n, (line, blocks)) in lines.iter().zip([self.driver.blocks, SECOND_PART]).enumerate() {
-                    // One that may be a part and is none has no state.
-                    let state = if n < parts { in_use } else { 0 };
-                    assert_eq!((line.blocks, line.left, line.state), (blocks, 0, state), "partition {n}");
+                let (mut held, mut needed) = ([false; 2], [false; 2]);
+                for line in &lines {
+                    let at = usize::from(line.place != Some(0));
+                    let (place, blocks) = [(0, self.driver.blocks), (self.driver.blocks * BLOCK as u64, if DAMAGE { 0 } else { SECOND_PART })][at];
+                    assert_eq!((line.place, line.blocks), (Some(place), blocks), "partition {at}");
+                    assert!(line.state <= PartState::Out as u64 && !held[at], "partition {at}: state {}", line.state);
+                    assert!(line.left == 0 || line.state == PartState::Leaving as u64, "partition {at}: {} blocks to move", line.left);
+                    (held[at], needed[at]) = (true, line.state != 0 && line.state != PartState::Out as u64);
                 }
+                if let Some(now) = self.partitions() {
+                    assert_eq!((held, needed), now, "the partitions");
+                }
+                assert!(self.known.is_none_or(|known| known == needed), "the parts are {needed:?}, and were {:?}", self.known);
                 let blocks: u64 = lines.iter().map(|line| line.blocks).sum();
                 assert_eq!(words[0], out.len() as u64, "the partitions");
                 assert!(words[1] <= words[2] && words[2] < blocks, "{} blocks free, {} for data, of {blocks}", words[1], words[2]);
@@ -1889,7 +2094,7 @@ impl Rig {
         // drive holds an older pool than the service had, and is refused.
         let may_be_older = cut.is_some() && self.service.pool_sequence() > self.durable;
         let lies = self.lies();
-        let answer = self.service.rewire_parts(self.devices(self.beside), flushed);
+        let answer = self.service.rewire_parts(self.devices(self.given), flushed);
         let lied = self.lies() != lies;
         match answer {
             Ok(()) => {}
@@ -1907,6 +2112,7 @@ impl Rig {
         let kept = self.interrupted.take();
         let doubt = kept.as_ref().map_or_else(Vec::new, |k| k.doubt.clone());
         let landed = self.reopened(&doubt, false);
+        self.let_go();
         // As the program does: the group first, then the interrupted request.
         let answered = self.service.resolve_parked();
         self.answered(&answered, true);
@@ -1986,7 +2192,7 @@ impl Rig {
         let lies = self.lies();
         let from = self.driver.drive.borrow().damage.lied.len();
         // And with every partition of the drive: one that is no part is left out.
-        let (fs, opened) = match open_volume(self.devices(true), DAMAGE.then(options)) {
+        let (fs, opened) = match open_volume(self.devices([true, !DAMAGE]), DAMAGE.then(options)) {
             Ok(opened) => opened,
             Err(e) => {
                 assert!(self.lies() != lies, "the pool does not open again: {e}");
@@ -2005,7 +2211,7 @@ impl Rig {
             return;
         }
         self.instance += 1;
-        self.beside = fs.partitions().count() == 2;
+        self.given = [0, 1].map(|at| fs.partitions().any(|(_, device, _)| usize::from(device.from != 0) == at));
         self.service = Service::new(fs, Config::F3).with_instance(self.instance).unwrap();
         self.clients.iter_mut().for_each(|c| *c = None);
         self.parked.clear();
@@ -2013,6 +2219,7 @@ impl Rig {
         // have landed all the same.
         let doubt = self.interrupted.take().map_or_else(Vec::new, |k| k.doubt);
         self.reopened(&doubt, true);
+        self.let_go();
     }
 
     /// Every block as it is held.
@@ -2605,6 +2812,11 @@ fuzz_target!(|data: &[u8]| {
     // Early in every other run, or a short input would hardly ever have one.
     if !DAMAGE && first & 4 == 0 {
         rig.join(&mut input);
+        // And one of them leaves again, in every fourth.
+        if first & 8 == 0 {
+            rig.separate(&mut input);
+            rig.moves(&mut input);
+        }
     }
     let mut steps = 0;
     while !input.0.is_empty() && steps < STEPS && !rig.blind {
@@ -2691,7 +2903,16 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             255 => rig.lost_roots(3 + input.byte() % 6),
-            253 if !DAMAGE => rig.join(&mut input),
+            253 if !DAMAGE => {
+                if input.byte() < 90 {
+                    rig.join(&mut input);
+                } else {
+                    rig.separation(&mut input);
+                }
+                if let Some(ask) = [op::PARTS, op::UNREAD].get(usize::from(input.byte() % 4)) {
+                    rig.request(Call { slot: 0, label: *ask, words: [u64::from(input.byte() % 3), 0, 0, 0], input: Vec::new() }, false);
+                }
+            }
             _ => rig.verify(),
         }
     }
