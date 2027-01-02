@@ -40,7 +40,7 @@ use user::{
 const PATIENCE: u64 = 5_000_000_000;
 /// From the end of one look to the next, while the space is shown.
 const AGAIN: u64 = 3_000_000_000;
-/// How often the beat is counted up: well within `picture::SILENT`.
+/// How often the beat is written: well within `picture::SILENT`.
 const BEAT: u64 = 500_000_000;
 /// How long the console is waited for.
 const CONSOLE_PATIENCE: u64 = 2_000_000_000;
@@ -761,7 +761,7 @@ extern "C" fn drawer(packed: usize) -> ! {
         });
         let now = clock();
         if now >= beat {
-            counter(BEAT_AT).fetch_add(1, Release);
+            counter(BEAT_AT).store(now, Release);
             beat = now.saturating_add(BEAT);
         }
         // One that is refused was late: the face is another by now, and that

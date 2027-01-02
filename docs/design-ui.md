@@ -1187,7 +1187,7 @@ takes when it ends, so panes cost no request.
 be a command. Where there is no memory for the space then, the screen program's still picture stays, and the line says why. That happens on a
 machine with 256 MiB when two programs with windows have just ended: each has 2 MiB and its picture, and keeps them until the shell's next
 command. If the screen program stops answering, the key leads to the space all the same, also where it ended or hung while the text was shown:
-the console then sees at the key that its beat has not moved since.
+its beat is the time it was written, so that the console sees at the key that it is old.
 
 **What is read, and when.** While the space is shown its folders are read when it comes and every 3 s after that, with at most 4 requests (up to
 2048 names) for a folder and 5 s for the whole look. A folder whose names did not come says so. A command that gave up on the file service does

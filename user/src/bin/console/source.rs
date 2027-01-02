@@ -104,16 +104,14 @@ impl Source {
         }
         self.memory = Some(memory);
         (self.width, self.height, self.by) = (width, height, by);
-        self.alive = Alive::new(self.header().map_or(0, |header| header.beat), clock());
         true
     }
 
     /// Whether its program still answers at `now`, for a picture that was not
-    /// shown for a while: its beat moved since it was last looked at, or that
-    /// was a moment ago. The memory alone says nothing: it stays for as long
-    /// as this program has it, also when the other has ended.
-    pub fn answers(&mut self, now: u64) -> bool {
-        self.header().is_some_and(|header| self.alive.seen(header.beat, now))
+    /// shown for a while. That the memory is there says nothing: it stays for
+    /// as long as this program has it, also when the other has ended.
+    pub fn answers(&self, now: u64) -> bool {
+        self.header().is_some_and(|header| picture::is_recent(header.beat, now))
     }
 
     /// Lets the picture go, if there is one.
