@@ -152,11 +152,24 @@ pub enum Step {
     History(u8, u8),
     /// The next of [`World::spare`] becomes a part, if there is one.
     Join,
+    /// One of the parts, by this number, begins to leave, if it may.
+    Separate(u8),
+    /// So many steps of its move, each of so many blocks. Once it has left it
+    /// is a spare partition again.
+    Move(u8, u8),
+    /// It stays, if it still can.
+    Stay,
 }
 
-/// [`step`], with joinings among them.
-pub fn step_or_join() -> impl Strategy<Value = Step> {
-    prop_oneof![12 => step(), 1 => Just(Step::Join)]
+/// [`step`], with joinings and separations among them.
+pub fn step_or_parts() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        30 => step(),
+        3 => Just(Step::Join),
+        5 => any::<u8>().prop_map(Step::Separate),
+        25 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
+        1 => Just(Step::Stay),
+    ]
 }
 
 pub fn step() -> impl Strategy<Value = Step> {
@@ -196,6 +209,9 @@ pub struct World<D: Probe> {
     pub dirty_limit: Option<u64>,
     /// Partitions that no volume is on, for [`Step::Join`].
     pub spare: Vec<D>,
+    /// Identifiers of parts given out so far, and separations done.
+    pub joined: u8,
+    pub left: u32,
 }
 
 pub fn fail(message: String) -> TestCaseError {
@@ -215,6 +231,8 @@ impl<D: Probe> World<D> {
             opened: true,
             dirty_limit: None,
             spare: Vec::new(),
+            joined: 0,
+            left: 0,
         }
     }
 
@@ -246,6 +264,22 @@ impl<D: Probe> World<D> {
             }
         }
         self.saved();
+    }
+
+    /// Checkpoints that a change of the parts made: the first of them may hold
+    /// the head as it was, and the others hold no change.
+    fn caught_up(&mut self) {
+        let sequence = self.fs().info().sequence;
+        if sequence > self.model.seq {
+            let head = self.fs().head();
+            if !self.model.commits.contains_key(&head) {
+                self.model.checkpointed(head);
+            }
+            if sequence > head {
+                self.model.advanced(sequence);
+            }
+            self.saved();
+        }
     }
 
     /// Brings the model up to date after `commit` answered `result` for a
@@ -438,20 +472,64 @@ impl<D: Probe> World<D> {
                 sound(self.fs.as_mut().unwrap()).map_err(fail)?;
             }
             Step::Join => {
+                if self.fs().parts().len() == 4 {
+                    return Ok(());
+                }
                 let Some(device) = self.spare.pop() else { return Ok(()) };
+                self.joined += 1;
+                let id = self.joined;
                 let sequence = self.fs().checkpoint().map_err(|e| fail(format!("checkpoint: {e:?}")))?;
                 self.checkpointed(sequence);
                 let parts = self.fs().parts().len();
                 let before = self.fs().info();
                 let fs = self.fs();
                 fs.set_smallest_part(256);
-                fs.join(device, [parts as u8; 16]).map_err(|e| fail(format!("join: {e:?}")))?;
+                fs.join(device, [id; 16]).map_err(|e| fail(format!("join: {e:?}")))?;
                 let info = self.fs().info();
                 prop_assert_eq!((self.fs().parts().len(), info.sequence), (parts + 1, sequence + 1));
                 prop_assert!(info.data_blocks > before.data_blocks && info.free_blocks > before.free_blocks);
                 self.checkpointed(info.sequence);
                 same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
                 sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+            }
+            Step::Separate(which) => {
+                let parts = self.fs().parts().to_vec();
+                let id = parts[*which as usize % parts.len()].id;
+                let began = self.fs().separate(&id);
+                self.caught_up();
+                prop_assert!(
+                    matches!(began, Ok(()) | Err(Error::NotSeparated(_) | Error::RoomMissing(_) | Error::NoSpace)),
+                    "separate: {:?}",
+                    began
+                );
+                same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
+                sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+            }
+            Step::Move(steps, blocks) => {
+                let slice = Slice { blocks: u64::from(*blocks), pieces: 1 + *blocks as usize / 4 };
+                for _ in 0..*steps {
+                    let leaving = self.fs().separation().is_some();
+                    let moving = self.fs().move_some(slice).map_err(|e| fail(format!("move: {e:?}")))?;
+                    self.caught_up();
+                    if !self.fs().unsaved() {
+                        sound(self.fs.as_mut().unwrap()).map_err(fail)?;
+                    }
+                    prop_assert!(moving != Moving::Unread);
+                    if moving != Moving::More {
+                        if leaving && moving == Moving::Done {
+                            self.left += 1;
+                            let gone = self.fs().take_separated();
+                            prop_assert!(gone.is_some());
+                            self.spare.extend(gone);
+                        }
+                        break;
+                    }
+                }
+            }
+            Step::Stay => {
+                let stays = self.fs().stop_separating();
+                self.caught_up();
+                prop_assert!(matches!(stays, Ok(()) | Err(Error::NotFound | Error::NotSeparated(_) | Error::NoSpace)), "stay: {:?}", stays);
             }
             Step::History(a, b) => {
                 let kept = self.kept();

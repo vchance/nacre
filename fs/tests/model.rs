@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::world::{BLOCKS, Step, World, fail, step, step_or_join};
+use common::world::{BLOCKS, Step, World, fail, step, step_or_parts};
 use common::{fresh, pattern, same, sound, stamp};
 use nacre_fs::model::Op;
 use nacre_fs::*;
@@ -94,12 +94,13 @@ proptest! {
 }
 
 proptest! {
-    /// Partitions join among everything else, and the files know nothing of it.
-    /// The first is so small that it is full before the next one comes.
+    /// Partitions join and leave among everything else, and the files know
+    /// nothing of it. The first is so small that it is full before the next one
+    /// comes.
     #[test]
-    fn a_volume_that_grows_by_partitions_is_the_model(steps in prop::collection::vec(step_or_join(), 1..60)) {
+    fn a_volume_whose_partitions_come_and_go_is_the_model(steps in prop::collection::vec(step_or_parts(), 1..90)) {
         let mut world = World::new(fresh(700));
-        world.spare = [3000, 256, 1500].map(MemDevice::new).into();
+        world.spare = [2000, 256, 3000, 1500].map(MemDevice::new).into();
         finish(world, &steps)?;
     }
 }
