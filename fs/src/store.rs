@@ -310,9 +310,17 @@ pub struct Written {
 
 /// One of the pool's parts, with the partition it is.
 pub(crate) struct PartHere<D> {
-    pub id: PartId,
     pub dev: D,
+    pub label: Label,
     pub geo: Geometry,
+    /// Its place among the devices that the opening was given: what
+    /// `rings::look` found is in that order.
+    pub seat: usize,
+}
+
+/// The parts as the rings are asked about them.
+pub(crate) fn ringed<D>(parts: &mut [PartHere<D>]) -> Vec<Part<'_, D>> {
+    parts.iter_mut().map(|part| Part { id: part.label.part, dev: &mut part.dev, geometry: part.geo }).collect()
 }
 
 impl Written {
