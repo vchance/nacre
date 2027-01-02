@@ -8797,7 +8797,7 @@ def run_shell_strand(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
 
-    def boot(step, script):
+    def boot(step, script, free=SHELL_FREE - 1):
         with open(log, "wb") as out:
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
             try:
@@ -8808,8 +8808,9 @@ def run_shell_strand(machine, name, log, timeout):
         text = log_text(log)
         texts.append(f"===== {step} =====\n{text}")
         found = [problem] if problem else []
-        # Root keeps one range more than with one partition.
-        found += expect_lines(text, ()) + check_places(text, machine["places"][1][0] - 1)
+        # Of the second partition root holds the storage manager's endpoint and
+        # the range at once in the first start, and the range from then on.
+        found += expect_lines(text, ()) + check_places(text, machine["places"][1][0] - 2, free)
         problems.extend(f"{step}: {p}" for p in found + check_memory(text, machine["ram"]))
 
     make_strand(disk)
@@ -8823,7 +8824,7 @@ def run_shell_strand(machine, name, log, timeout):
         problems.append(f"on the host the letter reads {letter.stdout!r}")
     strand_table(disk, here=(True, False))
     before = strand_parts(disk)
-    boot("without the second", NO_FILES_SCRIPT)
+    boot("without the second", NO_FILES_SCRIPT, free=None)
     if strand_parts(disk) != before:
         problems.append("without the second: a partition was written")
     os.remove(disk)
