@@ -1462,11 +1462,19 @@ impl<D: BlockDevice + Clone> Service<D> {
                 self.bound_pool();
                 Joined::Done
             }
-            Err(_) if holds && self.fs.as_ref().is_some_and(|fs| !self.detached && fs.parts().len() > parts) => Joined::Done,
+            // The pool was opened again and has it. That root was only read: it
+            // may be one that the drive gave up with a flush that failed, and
+            // another has to be written before this is said.
+            Err(_) if holds && self.more_parts(parts) && self.make_durable() && self.more_parts(parts) => Joined::Done,
             Err(_) if holds => Joined::Unknown,
             Err(_) if failed => Joined::Failed,
             Err(error) => nacre_fs::join::reason(&error).map_or(Joined::Failed, Joined::Refused),
         }
+    }
+
+    /// Whether the pool is open and has more than `parts` parts.
+    fn more_parts(&self, parts: usize) -> bool {
+        !self.detached && self.fs.as_ref().is_some_and(|fs| fs.parts().len() > parts)
     }
 
     /// A parked request of an opening of the pool that is gone: what it did is
