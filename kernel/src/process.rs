@@ -283,6 +283,7 @@ pub fn run_core(scheduler: &Scheduler, core: usize) {
         since: None,
         budget: NEVER,
         probe: [0; 4],
+        ticks: 0,
     };
     loop {
         // After a direct switch nothing else is looked at: the next thread
@@ -355,6 +356,8 @@ struct Cpu {
     /// PROBE: when the program was entered, what the timer was set for, and
     /// the ends of the budget and of the slice then.
     probe: [u64; 4],
+    /// PROBE: the timer interrupts this core had taken by then.
+    ticks: u64,
 }
 
 /// PROBE: when each core was last told to look at its thread again.
@@ -591,6 +594,7 @@ impl Cpu {
             #[cfg(all(feature = "bench", target_arch = "x86_64"))]
             arch::laptop::entering_program();
             self.probe = [arch::now_ns(), target, self.budget, slice];
+            self.ticks = arch::ticks(core);
             let trap = arch::run(&mut run.context);
             #[cfg(all(feature = "bench", target_arch = "x86_64"))]
             arch::laptop::left_program();
@@ -624,9 +628,10 @@ impl Cpu {
         let kick = if kicked == 0 { 0 } else { trapped.saturating_sub(kicked.max(entered)) };
         if late > 3_000_000 || kick > 3_000_000 {
             scheduler.log(format_args!(
-                "PROBE core {}: interrupted at {} us; timer set for {} us, the budget's end at {} us, the slice's at {} us; kicked at {} us",
+                "PROBE core {}: interrupted at {} us; timer set for {} us, the budget's end at {} us, the slice's at {} us; kicked at {} us; timer interrupts meanwhile {}",
                 self.core, after(trapped), after(target), after(budget), after(slice),
                 if kicked == 0 { -1 } else { after(kicked) },
+                arch::ticks(self.core).wrapping_sub(self.ticks),
             ));
         }
     }

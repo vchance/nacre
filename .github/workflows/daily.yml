@@ -151,7 +151,7 @@ jobs:
           # A part with no machine fails: a green run that tested nothing says
           # nothing. Not where the machines asked for may all be the large job's.
           if [ "$PART" != 1/1 ] || [ "$LARGE" != true ]; then extra+=(--shard "$PART"); fi
-          python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 4 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
+          python3 scripts/test-matrix.py --ci --max-cores 4 --jobs 8 --timeout 300 --repeat "${REPEAT:-1}" "${extra[@]}"
       - name: Logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
