@@ -20194,9 +20194,10 @@ def run_full_undo(machine, name, log, timeout):
 # A file that is copied twice: the stick it comes from has 33 MB, and both are more than the volume had before.
 JOIN_BIG = 20 << 20
 # Writes and reads back twenty files round after round, with one held open from before, until it finds /in/stop; a round's number
-# is in /in/rounds.
+# is in /in/rounds. Small files and a tenth of a second between them, for a run may store no more than half of what is free.
 JOIN_LIVE = (b'local k=assert(io.open("/in/keep","r")) local n=0 '
-             b'while not io.open("/in/stop","r") do n=n+1 local p="/in/l"..(n%20) local s=("r"..n.." "):rep(2000) '
+             b'while not io.open("/in/stop","r") do n=n+1 local p="/in/l"..(n%20) local s=("r"..n.." "):rep(200) '
+             b'local t=os.clock() while os.clock()-t<0.1 do end '
              b'for _,w in ipairs{{p,s},{"/in/rounds","round "..n.."\\n"}} do '
              b'local f=assert(io.open(w[1],"w")) assert(f:write(w[2])) assert(f:close()) '
              b'local g=assert(io.open(w[1],"r")) assert(g:read("a")==w[2]) g:close() end end '
@@ -20303,7 +20304,7 @@ def run_full_join(machine, name, log, timeout):
         for source, target in (("LUA", "lua"), ("LIVE", "live.lua"), ("BEFORE", "before.lua")):
             long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
         undone = run_number(long_line(b, "run --read /before.lua --write /two /lua /before.lua", r"\(run \d+;"))
-        b.serial("run --read /live.lua --write /in --space 2G /lua /live.lua\r")
+        b.serial("run --read /live.lua --write /in --space 14M /lua /live.lua\r")
         b.wait(lambda: said_in("started lua", b.output()), "the program's start")
         time.sleep(2)
         b.serial("\x1d")
