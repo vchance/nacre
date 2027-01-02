@@ -513,6 +513,39 @@ fn commits_to_many_leaves_leave_room_for_their_checkpoint() {
     }
 }
 
+/// What a commit that is not durable costs, where there is room: 4 KiB written
+/// over, each in another place of a large file, and 4 KiB at the end of one.
+/// The best of some rounds, the checkpoints not counted.
+#[test]
+#[ignore = "a measurement"]
+fn what_a_small_commit_costs() {
+    let mut fs = Fs::format(MemDevice::new(40_000), options()).unwrap();
+    let root = fs.root();
+    let mut txn = fs.begin();
+    let file = fs.create_file_with(&mut txn, &root, "long", 12).unwrap();
+    fs.write(&mut txn, &file, 0, &pattern(1, 8000 * BLOCK)).unwrap();
+    fs.commit(txn, Durability::Durable).unwrap();
+    let data = pattern(2, BLOCK);
+    for (what, apart) in [("over", 97), ("at the end", 0)] {
+        let mut best = u128::MAX;
+        for round in 0..12 {
+            let start = std::time::Instant::now();
+            for n in 0..256 {
+                let at = if apart == 0 { fs.stat(None, &file).unwrap().size } else { (n * apart + round) % 8000 * BLOCK as u64 };
+                let mut txn = fs.begin();
+                fs.write(&mut txn, &file, at, &data).unwrap();
+                fs.commit(txn, Durability::Atomic).unwrap();
+            }
+            best = best.min(start.elapsed().as_nanos() / 256);
+            let start = std::time::Instant::now();
+            fs.checkpoint().unwrap();
+            if round == 11 {
+                println!("4 KiB {what}: {best} ns a commit at best; the checkpoint of 256: {} ns", start.elapsed().as_nanos());
+            }
+        }
+    }
+}
+
 /// Removals that are not durable, with a checkpoint now and then: what waits
 /// for it must not take what the checkpoint needs.
 #[test]
