@@ -1092,3 +1092,24 @@ fn the_memory_for_programs_grows_with_what_is_free() {
         assert!(got % 512 == 0 && got >= mib(64) && got <= free / 2 && free - got >= POOL_LEAVES, "{free}");
     }
 }
+
+#[test]
+fn a_join_has_a_name_and_a_number() {
+    let join = |line: &str| match parse(line.as_bytes()) {
+        Ok(Command::Join(name, number)) => Ok((name.to_string(), number)),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error),
+    };
+    for line in ["join NACRE-4F2A 4", "join NACRE-4F2A: 4"] {
+        assert_eq!(join(line), Ok(("NACRE-4F2A".into(), 4)));
+    }
+    for (line, error) in [
+        ("join", ParseError::Missing),
+        ("join 4", ParseError::Missing),
+        ("join NACRE-4F2A x", ParseError::Number),
+        ("join NACRE-4F2A +4", ParseError::Number),
+        ("join NACRE-4F2A 4 5", ParseError::Extra),
+    ] {
+        assert_eq!(join(line), Err(error), "{line}");
+    }
+}

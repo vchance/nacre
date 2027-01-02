@@ -20361,6 +20361,7 @@ def run_full_join_kill(machine, name, log, timeout):
     disk = os.path.join(OUT, name + "-disk.img")
     texts, problems = [], []
     for ends, line, has in (("driver", r"root: ended the storage driver in a join, as the test asks$", False),
+                            ("writing", r"block: ending in a join, as the test asks$", False),
                             ("before", r"files: ending in a join, as the test asks$", False),
                             ("after", r"files: ending in a join, as the test asks$", True)):
         here = "  partition 3   80.0 MiB   in use"

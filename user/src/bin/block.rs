@@ -486,6 +486,15 @@ fn end_if_asked(parts: &[Part]) {
             if first == *b"END.OFF!" {
                 END_AT_SHUTDOWN.store(true, core::sync::atomic::Ordering::Relaxed);
             }
+            // The label of a partition that joins, where the test has the
+            // driver end at it: the part's number lies there.
+            const PART: usize = 32;
+            // SAFETY: as above, and within the same block.
+            let part = unsafe { core::ptr::read_volatile((at + PART) as *const [u8; 8]) };
+            if part == nacre_supervise::off::JOIN_MARK {
+                println!("block: ending in a join, as the test asks");
+                user::exit();
+            }
         }
     }
 }
