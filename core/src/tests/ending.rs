@@ -174,6 +174,32 @@ fn a_destroy_of_ones_own_budget_is_finished_by_the_thread_that_frees_the_domain(
     rig.check();
 }
 
+/// A program destroys the budget above the one it runs on, and ends; its
+/// domain, still being freed, is what that `DESTROY` waits for. Another program
+/// destroys the smaller budget meanwhile, and so takes the domain's last step:
+/// then it finishes the larger `DESTROY` too, which nobody else would.
+#[test]
+fn a_destroy_of_a_smaller_budget_finishes_the_larger_one_its_domain_held_up() {
+    let mut rig = Rig::new(4096);
+    let (boss, top, slot, outer) = boss(&mut rig);
+    let left = rig.left(top);
+    let inner_slot = rig.ok(boss, call::SPLIT, [slot, 200, 0, 0])[1];
+    let inner = rig.object_in(boss, inner_slot).expect("a budget");
+    rig.scheduler.global().table_step = STEP;
+    let p = wide(&mut rig, inner, &[(outer, rights::DESTROY)]);
+    let d = rig.domain(p);
+    assert_eq!(rig.call(p, call::DESTROY, [0, 0, 0, 0]), Outcome::Ended);
+    assert!(ending(&rig, d));
+    assert!(rig.exists(outer) && rig.exists(inner), "they wait for the domain");
+    // No core has taken the thread made to free it from the queue.
+    assert_eq!(rig.call(boss, call::DESTROY, [inner_slot, 0, 0, 0]), Outcome::Reply([0, 0, 0]));
+    assert!(rig.scheduler.global().domains[d].is_none());
+    assert!(!rig.exists(inner));
+    assert!(!rig.exists(outer), "the larger one is finished too");
+    assert_eq!(rig.left(top), left + 300);
+    rig.check();
+}
+
 #[test]
 fn the_end_of_the_run_frees_a_domain_half_freed_in_one_go() {
     let mut rig = Rig::new(4096);
