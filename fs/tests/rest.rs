@@ -220,7 +220,7 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
         let mut fs = Fs::open(device, OpenOptions::default()).unwrap();
         // Where in the log, what was there, and whether it was durable.
         let mut seen = vec![(0, state(&mut fs), true)];
-        let mut refused = 0;
+        let (mut refused, mut made) = (0, false);
         for op in ops {
             let done = match op {
                 Op::Remove(name, durability) => {
@@ -240,11 +240,20 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
                 Op::Checkpoint => fs.checkpoint().map(drop),
                 Op::Pin => {
                     let head = fs.head();
-                    // Without it the run is not the one that is meant.
-                    fs.pin("all", head).unwrap_or_else(|e| panic!("{context}: pin: {e:?}"));
+                    match fs.pin("all", head) {
+                        Ok(()) => made = true,
+                        // Full still: once more has been removed it is made.
+                        Err(Error::NoSpace) => {}
+                        Err(Error::Exists) if made => {}
+                        Err(e) => panic!("{context}: pin: {e:?}"),
+                    }
                     fs.checkpoint().map(drop)
                 }
-                Op::Unpin => fs.unpin("all").and_then(|()| fs.checkpoint()).map(drop),
+                Op::Unpin => {
+                    // Without it the run is not the one that is meant.
+                    assert!(made, "{context}: no pin was made");
+                    fs.unpin("all").and_then(|()| fs.checkpoint()).map(drop)
+                }
             };
             match done {
                 Ok(()) => {}
@@ -307,11 +316,12 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
 }
 
 /// Removals of `names`, some durable, with a checkpoint now and then; with a
-/// pin, made once a few have left room for it, and taken away later.
+/// pin, tried four times from the first fifth on, until it has room, and taken
+/// away later.
 fn removals(names: &[String], pinned: bool) -> Vec<Op> {
     let mut ops = Vec::new();
     for (i, name) in names.iter().enumerate() {
-        if pinned && i == names.len() / 5 {
+        if pinned && (2..6).any(|part| i == names.len() * part / 10) {
             ops.push(Op::Checkpoint);
             ops.push(Op::Pin);
         }
@@ -340,10 +350,12 @@ fn power_cuts_while_a_small_full_pool_empties() {
             n += 1;
         }
         fs.checkpoint().unwrap();
-        let names: Vec<String> = names(&mut fs).into_iter().take(40).collect();
+        let names = names(&mut fs);
         let image = fs.device().image().to_vec();
         for pinned in [false, true] {
-            cut(&format!("{blocks} blocks, pinned {pinned}"), &image, &removals(&names, pinned), pinned);
+            // With a pin those with content first, which make room for it.
+            let order: Vec<String> = if pinned { names.iter().rev().take(40).cloned().collect() } else { names.iter().take(40).cloned().collect() };
+            cut(&format!("{blocks} blocks, pinned {pinned}"), &image, &removals(&order, pinned), pinned);
         }
     }
 }

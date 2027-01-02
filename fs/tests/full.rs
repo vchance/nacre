@@ -804,7 +804,11 @@ fn a_pin_finds_room_where_old_versions_fill_the_volume() {
         // Full to the last block that a write may have.
         let mut small = 0;
         while fs.info().free_blocks > fs.info().reserve_blocks + 24 {
-            put(&mut fs, &format!("s{n}-{small}"), BLOCK).unwrap();
+            match put(&mut fs, &format!("s{n}-{small}"), BLOCK) {
+                Ok(_) => {}
+                Err(Error::NoSpace) => break,
+                Err(e) => panic!("round {round}: {e:?}"),
+            }
             small += 1;
         }
         if !fs.commits().unwrap().iter().any(|c| c.sequence == oldest) {

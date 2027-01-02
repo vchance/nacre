@@ -320,8 +320,13 @@ impl<D: BlockDevice> Fs<D> {
             return Err(Error::Exists);
         }
         self.room_for_item(Some(sequence))?;
+        self.put_pin(&k, sequence)
+    }
+
+    /// The item of a pin. Whether there is room for it is for the caller to ask.
+    pub(crate) fn put_pin(&mut self, k: &[u8], sequence: u64) -> Result<(), Error> {
         self.mutate(|fs| {
-            fs.pool.put(&mut fs.st, &k, sequence.to_le_bytes().to_vec())?;
+            fs.pool.put(&mut fs.st, k, sequence.to_le_bytes().to_vec())?;
             fs.pool_dirty = true;
             Ok(())
         })

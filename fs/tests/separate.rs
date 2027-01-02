@@ -714,7 +714,7 @@ fn removals_from_a_full_volume_during_a_move_never_fail_it() {
 #[test]
 fn a_move_without_room_waits_for_it() {
     const FILES: u64 = 700;
-    let mut fs = fresh(1000);
+    let mut fs = fresh(1400);
     let root = fs.root();
     for some in 0..FILES / 50 {
         with(&mut fs, Durability::Durable, |fs, t| {

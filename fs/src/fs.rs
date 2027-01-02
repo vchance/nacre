@@ -3179,16 +3179,14 @@ mod reclaim_tests {
         let head = fs.head();
         let mut pins = 0;
         let commits = fs.commits().unwrap().len();
-        // Full but for what is kept back, which is taken away below.
-        loop {
-            match fs.pin(&std::format!("{pins:0200}"), head) {
-                Ok(()) => pins += 1,
-                Err(Error::NoSpace) => break,
-                Err(error) => panic!("{error:?}"),
-            }
+        // Nearly full, and with the places left that are taken away below. By
+        // `pin` itself the commits would be given up that are to be here.
+        while fs.info().free_blocks > 200 {
+            let name = key(table::PIN, &[VOLUME], std::format!("{pins:0200}").as_bytes());
+            fs.put_pin(&name, head).unwrap();
             fs.checkpoint().unwrap();
+            pins += 1;
         }
-        assert!(fs.info().free_blocks < 400, "{} free", fs.info().free_blocks);
         // A copy of the pool is asked for a removal and for a file, with less
         // and less free. What was waiting is free once it is taken over, which
         // is more than a pool in use has: the rest is taken away.
