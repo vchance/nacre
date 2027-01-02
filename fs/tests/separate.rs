@@ -557,6 +557,7 @@ fn in_pages<D: BlockDevice>(fs: &mut Fs<D>, all: &[Unread]) -> usize {
         for lost in found {
             *once.entry((lost.commit, file(&lost.path))).or_insert(false) |= lost.now;
         }
+        println!("{} lost, {nodes} nodes in a step: {steps} steps for the last page", once.len());
         assert!(first.get_or_insert_with(|| once.clone()) == &once, "{nodes}: {first:?}, and now {once:?}");
     }
     first.unwrap().len()
@@ -637,6 +638,7 @@ fn what_is_lost_is_named_in_pages() {
             naming.next_page();
         }
         steps += 1;
+        assert!(steps < 100_000, "it does not end: {} found, {} commits", found.len(), fs.commits().unwrap().len());
         if steps % 20 == 0 && fs.commits().unwrap().len() > 3 {
             let old = fs.commits().unwrap()[1].sequence;
             fs.drop_commit(old).unwrap();

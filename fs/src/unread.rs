@@ -222,7 +222,8 @@ impl<D: BlockDevice> Fs<D> {
         }
         let tree = self.commit_record(commit)?.tree;
         let head = self.commit_record(self.vol.head)?.tree;
-        let Naming { bad, key, .. } = naming;
+        let Naming { bad, key, done, .. } = naming;
+        let done = *done;
         let hit = |pointer: &Pointer| {
             let first = bad.partition_point(|&at| at < pointer.address);
             bad.get(first).is_some_and(|&at| at < pointer.address + pointer.blocks())
@@ -232,7 +233,7 @@ impl<D: BlockDevice> Fs<D> {
         let mut of = naming.last.map(|(_, object, _)| object);
         let mut records: Vec<(Pointer, Vec<u8>)> = Vec::new();
         let mut chunks: Vec<(u64, Vec<u8>, Pointer)> = Vec::new();
-        let all = sweep(&mut self.st, &tree, &[], key, naming.done, &mut nodes, &mut |seen| match seen {
+        let all = sweep(&mut self.st, &tree, &[], key, done, &mut nodes, &mut |seen| match seen {
             Seen::Node(pointer, low) => {
                 let hit = hit(pointer);
                 if hit {
@@ -246,7 +247,8 @@ impl<D: BlockDevice> Fs<D> {
             }
             Seen::Item(k, v) => {
                 let (Ok((object, item::CHUNK, _)), Ok(pointer)) = (object_key_parts(k), Pointer::decode(v)) else { return true };
-                if !hit(&pointer) {
+                // A leaf that was written anew has old chunks beside the new one.
+                if pointer.birth <= done || !hit(&pointer) {
                     return true;
                 }
                 if of != Some(object) {
