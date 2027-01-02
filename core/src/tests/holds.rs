@@ -301,8 +301,9 @@ fn the_end_of_a_domain_that_pays_for_a_context() {
 }
 
 /// A step of a `DESTROY` looks at 16 domains, and at the budgets above each,
-/// for the ones that go. To end one looks at every domain besides, three times
-/// for what it asked or paid for, and each hold once for what is unmapped.
+/// for the ones that go: 17 objects each where all are as deep as can be. To end
+/// one looks at every domain besides, three times for what it asked or paid
+/// for, and each hold once for what is unmapped.
 #[test]
 fn a_step_of_a_destroy() {
     let (mut rig, p) = one();
@@ -311,7 +312,7 @@ fn a_step_of_a_destroy() {
     domains(&mut rig, p, sub, 0);
     let did = destroyed(&mut rig, p, sub);
     row("a step of a DESTROY: domains", did.domains, 4 * D + 16);
-    row("a step of a DESTROY: objects", did.objects, 17 * 16 + 8);
+    row("a step of a DESTROY: objects", did.objects, 17 * 16 + 32);
 }
 
 /// The same where nothing runs on the budget: the pass over the domains, then
@@ -325,7 +326,7 @@ fn a_step_of_a_destroy_that_ends_nothing() {
     others_deep_down(&mut rig, p, 0);
     let did = destroyed(&mut rig, p, sub);
     row("a step of a DESTROY that ends nothing: domains", did.domains, 2 * D + 16);
-    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 8);
+    row("a step of a DESTROY that ends nothing: objects", did.objects, 17 * 16 + 32);
 }
 
 /// A domain's end asks who else holds its devices, which it does by reading
