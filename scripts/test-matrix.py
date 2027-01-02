@@ -5838,6 +5838,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                     problems.append("a keyboard plugged into a port that is not named typed")
                 monitor.command("device_del k3")
                 until(r"root: usb: port 8 device \d+: gone$")
+                # The question about it goes too: what is typed before that is
+                # its answer.
+                seen("console: the question is withdrawn")
                 # Pulled with a key and shift down.
                 demo()
                 # QEMU waits the hold time after each press and each release:

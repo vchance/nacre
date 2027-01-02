@@ -334,10 +334,11 @@ impl Model {
             Action::Give { kind, place, connection, say, .. } => {
                 let asked = answer == Some(true) && !say && connection.is_some();
                 let restored = self.awaited.is_some_and(|(p, _)| p == place);
-                if kind == KEYBOARD && say {
-                    if restored {
-                        self.awaited = None;
-                    } else {
+                if kind == KEYBOARD && restored {
+                    // Given back, with or without saying: the wait is over.
+                    self.awaited = None;
+                } else if kind == KEYBOARD && say {
+                    {
                         assert!(!built_in && self.in_use.is_none(), "a second keyboard unasked: {place}");
                         assert!(
                             self.awaited.is_none_or(|(_, until)| self.now >= until),
