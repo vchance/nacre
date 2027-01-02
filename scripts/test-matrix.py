@@ -7869,6 +7869,12 @@ def desk_mouse_machine():
     machine = desk_windows_machine()
     command = [a if a != "qemu-xhci" else "qemu-xhci,id=usb,addr=3" for a in machine["command"]]
     command[command.index("-m") + 1] = "1G"
+    # The IOMMU before the controller, which has its message interrupt only then: without, `xhci` looks every 20 ms.
+    iommu = next(i for i, a in enumerate(command) if a.startswith("intel-iommu"))
+    moved = command[iommu - 1:iommu + 1]
+    del command[iommu - 1:iommu + 1]
+    at = command.index("qemu-xhci,id=usb,addr=3") - 1
+    command[at:at] = moved
     command += ["-device", "usb-kbd,id=k1,bus=usb.0,port=2", "-device", "usb-mouse,id=m1,bus=usb.0,port=3"]
     return dict(machine, command=command, name="x86-full-desk-mouse", kernel="fulldeskusb", runner=run_desk_mouse, ram=1024,
                 note="a USB keyboard and mouse: the arrow, focus by press, swapping windows, marking text, what a program hears, five programs")
@@ -7909,6 +7915,7 @@ class DeskMouse:
 
 def desk_mouse_session(screen):
     monitor = screen.monitor
+    monitor.gap = 0.12
     screen.said("root: usb: port 6: the keyboard types", 0)
     screen.said("root: usb: port 7: the mouse moves the pointer", 0)
     screen.start()
@@ -21832,7 +21839,10 @@ class Monitor:
         self.command(f"sendkey {name} 10")
         # Released before the next goes down, and no more than the keyboard's
         # small buffer waiting on a slow machine.
-        time.sleep(0.04)
+        time.sleep(self.gap)
+
+    # How long after a key before the next: longer for a USB keyboard, whose queue of 16 reports QEMU drops from.
+    gap = 0.04
 
     def picture(self):
         """The screen now, as a PPM picture."""
