@@ -220,8 +220,13 @@ fn alike(one: &Named, other: &Named) -> bool {
 pub enum Found {
     One(usize),
     Unknown,
-    /// The label alone of the one volume that has it.
+    /// A guess, never acted on: the one volume whose name is a mistyping of `typed` (one character wrong, missing or swapped, or only letters and
+    /// digits that look alike: 0 D O, 8 B, 5 S, 1 I, 2 Z). The answer names it.
     Meant(usize),
+    /// The label alone of the one volume that is there with it, and no other volume's label begins so: the short form
+    /// (`docs/design-volumes.md` 4.6). It is resolved anew at each command, and **for reading and ejecting only**: a command that changes
+    /// something or starts a program wants the name with its digits.
+    Short(usize),
     /// Two volumes would have it: each is asked for by eight digits.
     Clash(usize, usize),
     /// Two volumes have the same label and digits, and this is the first: each
@@ -243,11 +248,7 @@ pub fn find(volumes: &[Named], typed: &str) -> Found {
         short || same_text(&form, stem)
     });
     let Some((first, volume)) = hits.next() else {
-        let mut labelled = volumes.iter().enumerate().filter(|(_, v)| v.label.text().eq_ignore_ascii_case(typed));
-        return match (labelled.next(), labelled.next()) {
-            (Some((at, _)), None) => Found::Meant(at),
-            _ => Found::Unknown,
-        };
+        return by_label_or_guess(volumes, typed);
     };
     if let Some((second, _)) = hits.find(|(_, other)| !alike(other, volume)) {
         return Found::Clash(first, second);
@@ -263,6 +264,116 @@ pub fn find(volumes: &[Named], typed: &str) -> Found {
         }
         Some(_) => Found::Unknown,
     }
+}
+
+/// `typed` is no name: the label alone of one volume (`Found::Short`), a label that is also another's or begins another's (`Found::Clash`: both
+/// are named in full), or a mistyping of one volume's name (`Found::Meant`), or nothing.
+fn by_label_or_guess(volumes: &[Named], typed: &str) -> Found {
+    let text = typed.as_bytes();
+    if text.is_empty() {
+        return Found::Unknown;
+    }
+    let mut labelled = volumes.iter().enumerate().filter(|(_, v)| v.label.text().as_bytes().eq_ignore_ascii_case(text));
+    // What has the form of a made name (`LABEL-88D0`, with four or eight digits, and a mark) is a whole name that is not there, never a label:
+    // a stick's label may be `PEARL-88D0`, and whoever types that means the volume of that name.
+    if made_form(text) {
+        return match (labelled.next(), labelled.next()) {
+            (Some((one, _)), None) => Found::Meant(one),
+            _ => guess(volumes, typed),
+        };
+    }
+    match (labelled.next(), labelled.next()) {
+        (Some((one, _)), None) => {
+            let begins = volumes.iter().enumerate().find(|(at, v)| {
+                let label = v.label.text().as_bytes();
+                *at != one && label.len() > text.len() && label[..text.len()].eq_ignore_ascii_case(text)
+            });
+            match begins {
+                Some((other, _)) => Found::Clash(one, other),
+                None => Found::Short(one),
+            }
+        }
+        (Some((one, _)), Some((other, _))) => Found::Clash(one, other),
+        (None, _) => guess(volumes, typed),
+    }
+}
+
+/// Whether `text` ends as a made name does: `-` and four or eight hexadecimal digits, and a mark (`+1`) after them or not.
+fn made_form(text: &[u8]) -> bool {
+    let text = match text.iter().rposition(|&byte| byte == b'+') {
+        Some(at) if text[at + 1..].iter().all(u8::is_ascii_digit) && at + 1 < text.len() => &text[..at],
+        _ => text,
+    };
+    let Some(dash) = text.iter().rposition(|&byte| byte == b'-') else {
+        return false;
+    };
+    let digits = &text[dash + 1..];
+    matches!(digits.len(), 4 | 8) && digits.iter().all(u8::is_ascii_hexdigit)
+}
+
+/// The one volume whose label or name (four digits or eight) `typed` is a near miss of; none, or two, is no guess.
+fn guess(volumes: &[Named], typed: &str) -> Found {
+    let mut found = None;
+    for (at, volume) in volumes.iter().enumerate() {
+        let short = Name { label: volume.label, digest: shown(volume), wide: false, mark: 0 };
+        let wide = Name { wide: true, ..short };
+        let close = near(volume.label.text().as_bytes(), typed.as_bytes()) || [short, wide].iter().any(|name| {
+            let mut held = [0; LABEL_MOST + 16];
+            let mut out = Fill(&mut held, 0);
+            let written = fmt::write(&mut out, format_args!("{name}")).is_ok();
+            let length = out.1;
+            written && near(&held[..length], typed.as_bytes())
+        });
+        if close {
+            if found.is_some_and(|other| !alike(&volumes[other], volume)) {
+                return Found::Unknown;
+            }
+            found = found.or(Some(at));
+        }
+    }
+    found.map_or(Found::Unknown, Found::Meant)
+}
+
+/// Which of the letters and digits a font shows as one: `0 D O`, `8 B`, `5 S`, `1 I`, `2 Z`.
+fn class(byte: u8) -> u8 {
+    match byte.to_ascii_uppercase() {
+        b'D' | b'O' => b'0',
+        b'B' => b'8',
+        b'S' => b'5',
+        b'I' => b'1',
+        b'Z' => b'2',
+        other => other,
+    }
+}
+
+fn like(a: u8, b: u8) -> bool {
+    class(a) == class(b)
+}
+
+/// Whether `b` is a mistyping of `a`: the same but for one character wrong, missing or added, or two next to each other swapped, or for any
+/// characters that look alike. Not with the two the same.
+fn near(a: &[u8], b: &[u8]) -> bool {
+    // No guesses at a name of one or two characters: nearly everything is one edit from it.
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    if a.len() == b.len() {
+        let wrong = a.iter().zip(b).filter(|(x, y)| !like(**x, **y)).count();
+        return match wrong {
+            0 | 1 => true,
+            2 => (0..a.len().saturating_sub(1)).any(|i| {
+                like(a[i], b[i + 1]) && like(a[i + 1], b[i]) && a.iter().zip(b).enumerate().all(|(j, (x, y))| j == i || j == i + 1 || like(*x, *y))
+            }),
+            _ => false,
+        };
+    }
+    if a.len().abs_diff(b.len()) != 1 {
+        return false;
+    }
+    let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
+    (0..long.len()).any(|skip| {
+        long.iter().enumerate().filter(|(i, _)| *i != skip).map(|(_, byte)| *byte).zip(short.iter()).all(|(x, y)| like(x, *y))
+    })
 }
 
 fn same_text(name: &Name, typed: &str) -> bool {
