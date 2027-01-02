@@ -105,6 +105,8 @@ struct Desk {
     frame: u64,
     /// The test's square is drawn over the picture.
     marked: bool,
+    /// The test has the next picture handed in refused.
+    refuses: bool,
 }
 
 impl Desk {
@@ -114,7 +116,8 @@ impl Desk {
 
     /// The content of window `index`.
     fn content(&self, index: usize) -> Rect {
-        let tile = window::outer(self.width, self.height, self.windows.len(), index);
+        let tiles = window::tiles_height(self.width, self.height, console::bar::height(self.width));
+        let tile = window::outer(self.width, tiles, self.windows.len(), index);
         window::content(tile, font::scale(self.width))
     }
 
@@ -254,7 +257,8 @@ impl Desk {
             }
             Some(Ask::Picture { width, height }) => match (number, caps) {
                 (Some(number), [Some(memory), Some(note)])
-                    if self.take(number, width as usize, height as usize, memory, note) =>
+                    if !core::mem::take(&mut self.refuses)
+                        && self.take(number, width as usize, height as usize, memory, note) =>
                 {
                     caps = [None, None];
                     true
@@ -319,6 +323,7 @@ fn run(argument: Argument) -> Result<(), &'static str> {
         damage: Rect::default(),
         frame: 0,
         marked: false,
+        refuses: false,
     };
     desk.whole();
     desk.compose();
@@ -380,8 +385,9 @@ fn run(argument: Argument) -> Result<(), &'static str> {
 /// Does what the test keys that came say: false to end.
 #[cfg(feature = "desk-test")]
 fn test(desk: &mut Desk) -> bool {
-    use user::link::desk::{END, HANG, KEYS, MARK};
+    use user::link::desk::{END, HANG, KEYS, MARK, REFUSE};
     let bits = user::wait_until(KEYS, 0, 0).unwrap_or(0);
+    desk.refuses |= bits & REFUSE != 0;
     if bits & HANG != 0 {
         if let Ok(nap) = user::create_notification(BUDGET) {
             let _ = user::wait_until(nap, 0, NEVER);

@@ -5,17 +5,34 @@
 
 use console::keyboard::Chord;
 use console::protocol::Chunk;
-use console::window::{self, Event, MOST, PAGE, Sender, Windows};
+use console::window::{self, Event, Focus, MOST, PAGE, Sender, Windows};
 use ring::Guarded;
 use user::mapping::Spot;
 use user::stream::Mapped;
-use user::{Error, allocate, delete, map, signal};
+use user::{Error, allocate, delete, guarded, map, signal};
 
 /// From one window's page to the next: the page, and the guard behind it.
 const APART: usize = PAGE + 4096;
 const PAGES_AT: Spot = user::spot!(0x2400_0000, MOST * APART);
+/// A window's answer to a copy, while it is read: a page, and the guard.
+const COPY_AT: Spot = user::spot!(0x2500_0000, APART);
 /// Where this module maps (`mapping::apart`).
-pub const SPOTS: &[Spot] = &[PAGES_AT];
+pub const SPOTS: &[Spot] = &[PAGES_AT, COPY_AT];
+
+/// The first `into.len()` bytes, at most a page, of the memory in `memory`,
+/// which is another program's and is deleted: false if it is not a page or
+/// is gone.
+pub fn copied(memory: u64, into: &mut [u8]) -> bool {
+    let read = map(memory, COPY_AT.part(0, PAGE)).is_ok() && {
+        let len = into.len().min(PAGE);
+        // SAFETY: the page is mapped there, or gone with the program's
+        // memory, which the guarded copy answers; `into` is this program's.
+        unsafe { guarded::copy_in(COPY_AT.here() as *const u8, &mut into[..len]) }.is_ok()
+    };
+    // Deleting what it was mapped through takes the mapping.
+    let _ = delete(memory);
+    read
+}
 
 /// Maps a page of its own behind each window's place, and keeps it: what is
 /// longer than a page is refused (as `make_guards` of the streams).
@@ -24,6 +41,7 @@ pub fn make_guards() -> Result<(), Error> {
     for place in 0..MOST {
         map(guard, PAGES_AT.part(place * APART + PAGE, 4096))?;
     }
+    map(guard, COPY_AT.part(PAGE, 4096))?;
     Ok(())
 }
 
@@ -62,7 +80,7 @@ struct Pane {
 #[derive(Default)]
 pub struct Manager {
     list: Windows<Pane>,
-    focus: Option<u32>,
+    focus: Focus,
 }
 
 impl Manager {
@@ -70,9 +88,16 @@ impl Manager {
         self.list.is_empty()
     }
 
+    pub fn focus(&self) -> Focus {
+        self.focus
+    }
+
     /// The window with the keys: its tile among how many, its name and number.
     pub fn focused(&self) -> Option<(usize, usize, Chunk, u32)> {
-        let index = self.list.index_of(self.focus?)?;
+        let Focus::Window(number) = self.focus else {
+            return None;
+        };
+        let index = self.list.index_of(number)?;
         let window = self.list.at(index)?;
         Some((index, self.list.len(), window.name, window.number))
     }
@@ -83,7 +108,7 @@ impl Manager {
             return false;
         }
         if focus {
-            self.focus = Some(number);
+            self.focus = Focus::Window(number);
         }
         true
     }
@@ -96,6 +121,10 @@ impl Manager {
             events.give_up();
         }
         self.focus = window::focus_without(self.focus, number);
+        // With no window left there is no pane either.
+        if self.list.is_empty() {
+            self.focus = Focus::Nobody;
+        }
         true
     }
 
@@ -146,8 +175,8 @@ impl Manager {
         }
     }
 
-    /// Gives the keys to the next window, or the one before: whether another
-    /// has them.
+    /// Gives the keys to the next window or the shell's pane, or the one
+    /// before: whether another has them.
     pub fn cycle(&mut self, chord: Chord) -> bool {
         let next = self.list.cycled(self.focus, chord == Chord::Before);
         core::mem::replace(&mut self.focus, next) != next
@@ -155,8 +184,8 @@ impl Manager {
 
     /// Writes `event` for the window with the keys.
     pub fn send(&mut self, event: Event) {
-        let focus = self.focus;
-        if let Some(window) = focus.and_then(|number| self.list.get_mut(number))
+        if let Focus::Window(number) = self.focus
+            && let Some(window) = self.list.get_mut(number)
             && let Some(events) = &mut window.own.events
         {
             events.send(event);

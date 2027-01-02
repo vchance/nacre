@@ -1047,6 +1047,51 @@ shell's share, and eight run at once. Its memory is 2 MiB and, unless `--mem` sa
 more (its window is at most that), which comes out of the shell's 16 or 64 MiB: on a large screen few fit, and one
 that cannot have its whole picture takes fewer lines of it.
 
+## 9c. Stage 3 as built: text windows
+
+The code: `user/src/bin/term.rs`; `console/src/clipboard.rs` (pure, host-tested); the shell's pane and the chords in
+`user/src/bin/console{,/desktop,/windows}.rs`; the shell's side in `user/src/bin/shell/desktop.rs`. No kernel ABI,
+kernel limit or disk format changed, and no rule was loosened. The boot is `x86-full-desk-text`, in the daily run.
+
+**What the person does and sees.** `run --term lua` (any program that uses the console) opens it in a window; the
+shell's prompt is there at once. As soon as there is a window, the windows' face has **the shell's pane** at its foot,
+a third of the screen, with the shell's text and prompt. **A program typed there runs in a window of its own**, without
+`--term`, and gets the keys. Alt-Tab goes round the windows and the pane; the strip over the pane is bright while it
+has the keys, and the line says `keys: Nacre`. Colours are the terminal's. Shift-PgUp and PgDn scroll a window or the
+pane back. A window that changes size lays its text out again. When a text program ends, its window stays with
+`[ended: press Enter to close]`. **Alt-C** copies, **Alt-V** pastes.
+
+**Changed from the design, and why:**
+
+| What the text said | What is built | Why |
+|---|---|---|
+| The one shell's prompt is a text pane in the shell's own window, served by the shell itself (5.3) | **The console draws the pane from the text it already keeps** for the text face: the same cells, the last lines of them. The shell is not changed for it | Nothing new holds the person's rights or draws them; the prompt is in the pane also when `desk` or `term` is not well |
+| "A new window opens behind unless started from the space" | A window asked for in the pane takes the keys, if nothing has been typed since its Enter | The person who typed it wants to type into it |
+| `term` restarted by the supervisor (2.7) | Not built: as for `desk` | |
+| Copy: the program answers with up to 64 KiB (2.6) | A text window answers with **the line above its cursor**, the text face and the pane likewise; a drawn window what it will. At most 256 bytes are held | Selecting text needs a pointer. A paste into a window goes through its ring of events |
+| A program with a drawn window gets the text as it was copied (2.6) | **Every paste is filtered**: printable characters on one line | One rule, and a drawn window's paste goes the same way as its keys |
+| A size signal at a resize | Given. The text is laid out anew from the last 32 KiB of output, so lines older than that are gone from the scroll-back after a resize | A terminal of cells cannot be re-wrapped |
+| `term` hands streams of text (a ring) | Refused: a program writes by messages, which its library does by itself | Less code; faster writing can be added |
+
+**Eight programs, counted** (6.2, kernel A with `term`):
+
+| What | Used with eight programs | Of | Fits |
+|---|---|---|---|
+| Domains | root, console, shell, disk driver, files, `desk`, `term` and 8 programs: 15 | 16 | Yes, one free: no ninth helper beside a program that starts one |
+| Threads (the shares) | root 3, console 3, driver 3, files 4, `desk` 3, `term` 2, shell 36, and 4 kept for a restart: 58 | 64 | Yes |
+| `term`'s capability places | about 15 of its own and 5 a window: 55, and a few while a window opens | 62 | **Yes, closely.** A ninth window, or one more capability a window, would not |
+| The shell's memory: text programs | 2 MiB each: 16 MiB | **16 MiB**, which all programs started without `--mem` share, whatever the shell has | **No: seven fit.** The eighth starts with `run --mem 2M`, on a machine where the shell has 64 MiB (512 MiB free at the start); the boot shows both. This is the shell's rule from before; PR #358 changes these numbers |
+| The shell's memory: drawn windows | 2 MiB and a picture of the screen each | 64 MiB | 1280x800: eight. 1920x1080: six. 2560x1600: three. **3840x2400: one** |
+| `term`'s memory | its windows' pictures, together at most a screen's, and 4 MiB | root's | Yes |
+
+**When something is not well.** With `desk` hung, `term` waits up to two seconds for each window it draws, and all
+text windows wait with it; the text console and the shell are not held. With `term` gone its windows stay, empty, and
+keep their places until the next start: the shell cannot tell a `term` that ended from one that is slow. The word
+`copied` in the line goes only at the next chord after the text's ten minutes are over.
+
+What does not fit is the eighth program without `--mem`, and drawn windows on a large screen: the shell sets aside a whole screen for each, though each is
+shown in a tile. Giving it the tile's size, and more when the tile grows, is the cure; it is not built.
+
 ## 10. Questions for the owner
 
 **Answered: the owner accepted the recommended answer to all five on 2027-01-01**, and approved building stages 0 and

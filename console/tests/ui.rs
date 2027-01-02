@@ -6,6 +6,7 @@ mod common;
 
 use common::invariants::picture;
 use console::bar::{COLUMNS, Face, compose, height};
+use console::clipboard::{ANSWER, Clipboard, KEPT, MOST};
 use console::draw::{Canvas, Rect, mark, still};
 use console::picture::{Alive, HEADER, RECTS, READ, SILENT, Header, bytes};
 use font::Layout;
@@ -66,6 +67,38 @@ fn header(count: u32, rects: &[[u32; 4]]) -> [u8; READ] {
         }
     }
     raw
+}
+
+#[test]
+fn what_is_pasted_cannot_run_a_command() {
+    let mut held = Clipboard::new();
+    assert!(held.text(0).is_empty() && !held.is_held());
+    held.hold(b"a\rrm x\n\x1b[2J\x03\x1d\x1c\tb\x7f\xff", 5);
+    assert_eq!(held.text(5), b"a rm x [2J b");
+    assert!(held.text(6 + KEPT).is_empty(), "it is dropped after ten minutes");
+    held.hold(&[b'x'; 2 * MOST], 5);
+    assert_eq!(held.text(5).len(), MOST);
+    // Only the window that was asked answers, once, and in time.
+    assert!(!held.answers(3, 0), "nobody was asked");
+    held.ask(3, 10);
+    assert!(!held.answers(4, 11));
+    assert!(held.answers(3, 11));
+    assert!(!held.answers(3, 12), "once");
+    held.ask(3, 10);
+    assert!(!held.answers(3, 11 + ANSWER));
+    // A copy taken since from the console's own text is not replaced.
+    held.ask(3, 10);
+    held.hold(b"mine", 11);
+    assert!(!held.answers(3, 12));
+}
+
+proptest! {
+    #[test]
+    fn whatever_is_copied_is_printable(text in proptest::collection::vec(any::<u8>(), 0..600)) {
+        let mut held = Clipboard::new();
+        held.hold(&text, 1);
+        prop_assert!(held.text(1).iter().all(|b| (b' '..=b'~').contains(b)));
+    }
 }
 
 #[test]
