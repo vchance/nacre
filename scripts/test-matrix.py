@@ -11462,6 +11462,10 @@ def limits_case(elf, large):
     # A policy's memory counts as asked for once the person said yes to it: on the large machine it is paid from what is kept, as `--mem` is.
     policy = ("[limits]\nmemory = \"16MiB\"\n" + POLICY_REST).encode()
 
+    def nearly_all(name):
+        # Typed from what `stats` said last.
+        return lambda text: f"run --mem {int(re.findall(r'(\d+) MiB free now', text)[-1]) - 3}M /bin/{name}\r"
+
     def script_of(said):
         script = [
             (["nacre shell; type help", "> "], "run /bin/full8 exit 7\r"),
@@ -11493,9 +11497,13 @@ def limits_case(elf, large):
                 (["40000 KiB: got", posix_said(6, "check", 0), "> "], "run --mem 56M /bin/check\r"),
                 # More than half of 1 GiB: more than the shell has.
                 ([posix_said(7, "check", 0), "> "], "run --mem 1G /bin/check\r"),
-                (["no room to start it", "MiB of the shell's memory is free now, of ", "> "], "run --mem 200M /bin/full8\r"),
-                ([posix_said(8, "full8", 0), "> "], "run /bin/check heap 4096\r"),
-                (["4096 KiB: no memory", posix_said(9, "check", 1), "> "], None),
+                (["no room to start it", "MiB of the shell's memory is free now, of ", "> "], "stats\r"),
+                # All but 3 MiB of what is free: a program's file of 8 MiB, held while it starts, does not fit beside that, and a small one does.
+                (["memory for programs: ", "> "], nearly_all("full8")),
+                (["no room to start it", "MiB of the shell's memory is free now, of ", "> "], nearly_all("check")),
+                ([posix_said(8, "check", 0), "> "], "run --mem 200M /bin/full8\r"),
+                ([posix_said(9, "full8", 0), "> "], "run /bin/check heap 4096\r"),
+                (["4096 KiB: no memory", posix_said(10, "check", 1), "> "], None),
             ]
         else:
             script += [

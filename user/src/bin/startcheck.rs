@@ -66,8 +66,8 @@ fn run(start: &Start<'_>, console: &mut Client) -> Result<u32, core::fmt::Error>
             writeln!(console, "startcheck: {} KiB: {}", bytes / 1024, if got { "got" } else { "no memory" })?;
             Ok(u32::from(!got))
         }
-        // As many MiB of memory, every byte of it written and then read back, page by page: how long the kernel took to give
-        // it (cleared) and the program to write it.
+        // As many MiB of memory, every byte of it written and then one byte of each page read back: how long the kernel took
+        // to give it (cleared) and the program to write it.
         b"use" => {
             let bytes = (number.unwrap_or(0) as usize) << 20;
             let from = user::clock();

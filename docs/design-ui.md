@@ -505,7 +505,8 @@ decides whether such a screen gets 60 or 30 frames a second for moving things.
 A program started by the shell has 2 MiB unless `--mem` says more; the shell has 64 MiB for all of them on a machine
 of 1 GiB or more, and one program 56 MiB at most (`docs/filesystem-service.md:700-702`, `console/src/shell.rs:64`)
 **[R]**. Eight programs with windows of 800 by 600 need about 8 × (2 + 1.8 + 1.8) = 45 MiB: it fits, just. Larger
-windows do not (D9).
+windows do not (D9). Since then the shell's memory grows with the computer, to half of what is free, and `--mem` may ask
+for most of it (`docs/filesystem-service.md`, "The shell's memory").
 
 ### 3.3 Which effects fit without a graphics driver
 

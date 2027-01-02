@@ -691,6 +691,11 @@ from the clocks at start. The service holds no entropy capability.
 
 ### The shell's memory
 
+The owner approved on 2027-01-01 both limits that this raises: the shell's
+budget grows to about half of what is free, with at least 384 MiB left to the
+rest of Nacre (beside the file service's 64), and `--mem` may ask for most of
+it. Before, the budget was 16 or 64 MiB and `--mem` 56M at most.
+
 A program's budget comes out of the shell's, and so does the program's file
 while it is read. The shell's budget, its own use included, grows with the
 memory that is free when root starts it (`console::shell::pool_pages`, tested on
