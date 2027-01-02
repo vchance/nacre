@@ -818,7 +818,7 @@ impl Held<'_> {
                 #[cfg(not(feature = "stick-save"))]
                 let puts = false;
                 // The shell's questions (`nacre_stick`): which sticks are there, the way to the one that is served, and an eject.
-                reports.answer_stick(served_as(&one.disk, puts), &which[..which_count], which_more);
+                reports.answer_stick(served_as(&one.disk, puts), &which[..which_count], which_more, &listed.lists.printed[..listed.count]);
                 if let Disk::Running(running) = &mut one.disk
                     && running.pearl.is_some()
                 {

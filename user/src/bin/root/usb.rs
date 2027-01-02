@@ -520,7 +520,13 @@ impl List<'_> {
                     record.verdict,
                     verdict::PORT_NOT_NAMED | verdict::UNNAMED_KEYBOARD | verdict::UNNAMED_MOUSE
                 );
-                if unnamed && self.typing && self.mice {
+                if self.typing && matches!(record.verdict, verdict::UNNAMED_ECM | verdict::UNNAMED_NCM) {
+                    println!(
+                        "root: usb: port {0}: a network adapter on a port that is not named \
+                         (usb-net={0} in the boot options names it)",
+                        record.path()
+                    );
+                } else if unnamed && self.typing && self.mice {
                     // Short, and said last: the strip under the screen is all a person has to read it from.
                     println!(
                         "root: usb: port {0} is not named (usb-mouse={0} or usb-keyboard={0} would name it)",
@@ -566,6 +572,8 @@ fn print(r: &Record) {
         verdict::MOUSE => "mouse, bound",
         verdict::SECOND => "second of its kind, listed only",
         verdict::PART => "part of the adapter",
+        verdict::UNNAMED_ECM => "CDC-ECM adapter, port not named, listed only",
+        verdict::UNNAMED_NCM => "CDC-NCM adapter, port not named, listed only",
         verdict::ADAPTERS_PORT => "kept for a network adapter",
         _ => "unknown verdict",
     };

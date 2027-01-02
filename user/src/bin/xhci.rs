@@ -968,6 +968,8 @@ fn record(bus: &Bus<'_>, wanted: u64, sequence: u64) -> Option<Record> {
                 Outcome::Listed(Why::PortNotNamed) => match info.bindings.and_then(|b| b.unnamed(interface)) {
                     Some(Kind::Keyboard) => verdict::UNNAMED_KEYBOARD,
                     Some(Kind::Mouse) => verdict::UNNAMED_MOUSE,
+                    Some(Kind::Ecm) => verdict::UNNAMED_ECM,
+                    Some(Kind::Ncm) => verdict::UNNAMED_NCM,
                     _ => verdict::PORT_NOT_NAMED,
                 },
                 Outcome::Listed(Why::Second) => verdict::SECOND,

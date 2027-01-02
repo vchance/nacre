@@ -27,7 +27,7 @@
 use nacre_stick::Status;
 #[cfg(feature = "stick-save")]
 use user::link::usb::SUPERVISOR_SAVE;
-use user::link::usb::{SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE};
+use user::link::usb::{SUPERVISOR_STICK, BIT_PEARL, BIT_UNREADABLE, PORT_ASK, PORT_END, PORT_RECORD};
 use user::rights::{ALL, GRANT, READ, RECEIVE, SEND, SIGNAL, WRITE};
 use user::spawn::{Give, DEEP_STACK_PAGES};
 use user::{
@@ -665,7 +665,7 @@ impl Reports {
     /// that is served, and an eject. They are the shell's, with badge 0. It asks nothing of any device; at most [`LOOKS`] calls a time. While
     /// the reader has not said what it holds (`Served::Later`) the list is answered and everything else is told to ask again.
     #[inline(never)]
-    pub(super) fn answer_stick(&mut self, served: Served, sticks: &[nacre_stick::list::Listed], more: bool) {
+    pub(super) fn answer_stick(&mut self, served: Served, sticks: &[nacre_stick::list::Listed], more: bool, records: &[[u64; 4]]) {
         use nacre_stick::{list, op};
         // The first call is taken if it is there; after an answer of the list that is not the last the next is waited for a moment, for the shell
         // asks at once, and a pass that found it gone would answer it only a pass later.
@@ -695,6 +695,18 @@ impl Reports {
                         None => Message::new(list::NONE, [0; 4]),
                     };
                     // A caller that has ended is not there to hear it.
+                    let _ = reply(self.answer, &answer);
+                }
+                // The shell's `usb`: a record of the list that is kept, by its number. Nothing is changed.
+                PORT_ASK if shell => {
+                    let record = usize::try_from(got.message.words[0]).ok().and_then(|at| records.get(at));
+                    let answer = match record {
+                        Some(&words) => {
+                            next = clock().saturating_add(LIST_FOLLOW_NS);
+                            Message::new(PORT_RECORD, words)
+                        }
+                        None => Message::new(PORT_END, [0; 4]),
+                    };
                     let _ = reply(self.answer, &answer);
                 }
                 _ if matches!(served, Served::Later) => {

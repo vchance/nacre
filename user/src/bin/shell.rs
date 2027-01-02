@@ -73,6 +73,8 @@ mod undo;
 mod space;
 #[path = "shell/parts.rs"]
 mod parts;
+#[path = "shell/usb.rs"]
+mod usb;
 use console::space::How;
 use volumes::Place;
 use user::stick::wiring::SHELL as STICK;
@@ -3545,6 +3547,18 @@ impl System for Jobs {
 
     fn has_stick(&self) -> bool {
         self.stick
+    }
+
+    // The stick endpoint is the USB supervisor's, so a kernel with one has USB.
+    fn has_usb(&self) -> bool {
+        self.stick
+    }
+
+    fn usb(&mut self) -> Result<(), Refusal> {
+        if !self.stick {
+            return Err(Refusal::Said("there is no USB here"));
+        }
+        usb::run(STICK, self)
     }
 
     #[cfg(feature = "stick-save")]

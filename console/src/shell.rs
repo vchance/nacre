@@ -136,6 +136,10 @@ date network [on|off]  ask the network for the time, or stop
 date server [A B|default]  the two operators of network time (NTS servers)
 ";
 
+/// And where there is USB.
+const USB_HELP: &str = "usb                  what is on the USB ports, and the option that would name one
+";
+
 /// And where the kernel's lines are kept.
 const LOG_HELP: &str = "log                  the kernel's own messages, a screenful at a time
 ";
@@ -208,6 +212,8 @@ pub enum Command<'a> {
     CopyAll(Sources<'a>, Destination<'a>),
     /// The volumes there are.
     Volumes,
+    /// What is on the USB ports.
+    Usb,
     /// The partitions the pool is made of.
     Parts,
     /// `eject NAME`: the stick of that name is made safe to remove.
@@ -1123,6 +1129,7 @@ pub fn parse(line: &[u8]) -> Result<Command<'_>, ParseError> {
             words.0 = "";
             Command::Stick
         }
+        "usb" => Command::Usb,
         "volumes" => Command::Volumes,
         "parts" => Command::Parts,
         "eject" => {
@@ -1557,6 +1564,14 @@ pub trait System: Write {
     fn parts(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there is no file system"))
     }
+    /// Whether the USB ports can be asked about.
+    fn has_usb(&self) -> bool {
+        false
+    }
+    /// Prints what is on the USB ports. It changes nothing.
+    fn usb(&mut self) -> Result<(), Failure> {
+        Err(Failure::Said("there is no USB here"))
+    }
     /// Prints the volumes there are.
     fn volumes(&mut self) -> Result<(), Failure> {
         Err(Failure::Said("there are no volumes"))
@@ -1614,6 +1629,9 @@ pub fn execute(
                 system.write_str(VOLUMES_HELP)?;
             }
             system.write_str(system.stick_help())?;
+            if system.has_usb() {
+                system.write_str(USB_HELP)?;
+            }
             if system.has_desktop() {
                 system.write_str(DESKTOP_HELP)?;
             }
@@ -1666,6 +1684,10 @@ pub fn execute(
         }
         Ok(Command::Parts) => {
             let done = system.parts();
+            outcome(system, done)
+        }
+        Ok(Command::Usb) => {
+            let done = system.usb();
             outcome(system, done)
         }
         Ok(Command::Volumes) => {

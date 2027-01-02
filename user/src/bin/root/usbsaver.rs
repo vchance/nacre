@@ -200,7 +200,7 @@ impl Reports {
 
     /// Nothing is asked of this program on a stick endpoint (`usbreader.rs`): this kernel has no shell that asks. What is looked at here is
     /// `REPORT`, whose senders are answered while there is no stick.
-    pub(super) fn answer_stick(&mut self, served: Served, _: &[nacre_stick::list::Listed], _: bool) {
+    pub(super) fn answer_stick(&mut self, served: Served, _: &[nacre_stick::list::Listed], _: bool, _: &[[u64; 4]]) {
         if matches!(served, Served::None) {
             self.refuse();
         }

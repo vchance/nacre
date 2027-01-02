@@ -2699,7 +2699,7 @@ def crash_machine():
 USB_LISTED = [
     (1, "SuperSpeed", "46f4:0001", 0, "storage, bound"),
     (6, "high", "0627:0001", 0, "port not named, listed only"),
-    (7, "full", "0525:a4a2", 0, "port not named, listed only"),
+    (7, "full", "0525:a4a2", 0, "CDC-ECM adapter, port not named, listed only"),
     (7, "full", "0525:a4a2", 1, "not served, listed only"),
 ]
 
@@ -5587,6 +5587,7 @@ KBD_TYPES = r"root: usb: port 6: the keyboard types$"
 KBD_LEFT = r"root: usb: port 6: the keyboard left$"
 # Not to the end of its line, which the shell's greeting cuts.
 KBD_NOT_NAMED = r"root: usb: port {}: a keyboard or adapter on a port that is not named"
+ADAPTER_NOT_NAMED = r"root: usb: port {}: a network adapter on a port that is not named"
 KBD_OPTIONS = b"usb-keyboard=6\n"
 # A device's line when it leaves, on a controller's port or a hub's.
 USB_GONE = r"root: usb: port [\d.]+ device \d+: gone$"
@@ -5806,7 +5807,7 @@ def run_usb_keyboard(machine, name, log, timeout):
                 disk_and_network(lambda line: serial(line.replace("\n", "\r")), "serial")
             else:
                 if not crash:
-                    until(KBD_NOT_NAMED.format(7))
+                    until(ADAPTER_NOT_NAMED.format(7))
                 # What is said of the idle controller comes after this: nothing
                 # of the kernel's is printed while the shell is typed at.
                 until(r"xhci idle: .*$")
@@ -16774,6 +16775,11 @@ def usbnet_basic(boot, run):
         b.answered("ping 10.0.2.2", ["4 of 4 answered"])
         b.fetch("one")
         b.fetch("big")
+        # What the owner types to find a port: the keyboard and the adapter, each once.
+        b.answered("help", ["usb                  what is on the USB ports"])
+        said = b.answered("usb", ["port 7  0525:a4a2  full speed  network adapter (CDC-ECM), used", "keyboard, used"])
+        if said.count("port 7  ") != 1:
+            raise OSError(f"'usb' says the adapter more than once: {said!r}")
     return {"one": "one", "big": "big"}
 
 
@@ -16795,7 +16801,8 @@ def usbnet_card(boot, run):
     with run("unnamed", KBD_OPTIONS, KBD + USBNET + card) as b:
         b.up(network=False)
         b.until(r"^vnet: ")
-        b.until(KBD_NOT_NAMED.format(7))
+        b.until(ADAPTER_NOT_NAMED.format(7))
+        b.answered("usb", ["port 7  0525:a4a2  full speed  network adapter (CDC-ECM), not used: usb-net=7 names it"])
         b.fetch("one")
         if b.count(r"the network adapter is offered"):
             raise OSError("an adapter on a port that is not named was bound")

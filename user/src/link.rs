@@ -757,7 +757,20 @@ pub mod usb {
         /// the root task may still be told to use.
         pub const UNNAMED_KEYBOARD: u8 = 12;
         pub const UNNAMED_MOUSE: u8 = 13;
+        /// Listed: a network adapter on a port that is not named.
+        pub const UNNAMED_ECM: u8 = 14;
+        pub const UNNAMED_NCM: u8 = 15;
     }
+
+    /// The shell's `usb`, asked of the USB supervisor on the stick endpoint
+    /// (badge 0): the word is the number of a record of its list, from 0; the
+    /// answer is [`PORT_RECORD`] with that [`Record`]'s words, or
+    /// [`PORT_END`] past the last. It reads the list that is kept and changes
+    /// nothing. The number is apart from `nacre_stick`'s on the endpoint.
+    pub const PORT_ASK: u32 = 17;
+    pub const PORT_RECORD: u32 = 0;
+    /// Apart from every status the endpoint answers with.
+    pub const PORT_END: u32 = 256;
 
     /// One interface of one device. The device's class triple is given, not
     /// the interface's, which the crate `nacre-xhci` does not keep.
