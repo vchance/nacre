@@ -449,14 +449,17 @@ impl<H: Host> Locked<'_, '_, H> {
                     sweep.waiting = true;
                     sweep.at += 1;
                 }
-                // The domain's end held up a `DESTROY` whose caller is gone:
-                // of this budget or of one below it, which this one covers.
-                // (Not of one above: that one came to its caller's domain
-                // only once everything else it paid for was gone, this
-                // budget too.)
+                // The domain's end held up a `DESTROY` whose caller is gone. Of
+                // this budget or of one below it: this one covers it. Of one
+                // above: only this domain was left of what ran on that, so
+                // the rest of it goes now, this budget too, which answers
+                // this `DESTROY`.
                 Freed::Done(Some(other)) => {
-                    debug_assert!(self.g.objects.within(other, root), "a larger DESTROY was held up");
+                    let covered = self.g.objects.within(other, root);
                     self.release(other);
+                    if !covered {
+                        self.finish_teardown(other);
+                    }
                     return Some(Step::More);
                 }
             }
