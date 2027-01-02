@@ -64,6 +64,11 @@ pub const DESK_BADGE: u64 = 3;
 /// send: it moves and presses, and reads nothing.
 pub const MOUSE_BADGE: u64 = 4;
 
+/// The badge of the capability the root task keeps for the USB supervisor
+/// itself, and the only one that may send [`Request::Device`], which is all it
+/// may send: no driver is given it.
+pub const DEVICE_BADGE: u64 = 5;
+
 /// What a mouse did since it last said: how far it moved, in its own counts,
 /// to the right and down, and the buttons that are down now (bit 0 the left, 1
 /// the right, 2 the middle). `gone`: there is no mouse now.

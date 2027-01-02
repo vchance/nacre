@@ -4,8 +4,8 @@
 //! |---|---|
 //! | Hub | always; `xhci` walks it, no program gets it |
 //! | Mass storage, SCSI, bulk-only | on every port but the one named for an adapter |
-//! | Boot keyboard | only on the port the owner named |
-//! | Boot mouse | only on the port the owner named |
+//! | Boot keyboard | only on the port named for it: the owner's, or the one [`crate::ask`] gives |
+//! | Boot mouse | the same |
 //! | CDC network adapter (ECM, NCM) | only on the port the owner named |
 //! | Anything else | never |
 //!

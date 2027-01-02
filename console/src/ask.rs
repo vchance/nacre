@@ -16,8 +16,8 @@ enum Built {
     /// Nobody has asked yet.
     #[default]
     NotAsked,
-    /// The echo is out, until this time.
-    Echo(u64),
+    /// The echo is out, until this time; and whether it is the second.
+    Echo(u64, bool),
     There,
     NotThere,
 }
@@ -57,15 +57,20 @@ impl Question {
             Built::There => (device::THERE, false),
             Built::NotThere => (device::NONE, false),
             Built::NotAsked if controller => {
-                self.built = Built::Echo(now.saturating_add(ECHO_NS));
+                self.built = Built::Echo(now.saturating_add(ECHO_NS), false);
                 (device::PENDING, true)
             }
             Built::NotAsked => {
                 self.built = Built::NotThere;
                 (device::NONE, false)
             }
-            Built::Echo(until) if now < until => (device::PENDING, false),
-            Built::Echo(_) => {
+            Built::Echo(until, _) if now < until => (device::PENDING, false),
+            // One that was lost or is late does not make the keyboard absent.
+            Built::Echo(_, false) => {
+                self.built = Built::Echo(now.saturating_add(ECHO_NS), true);
+                (device::PENDING, true)
+            }
+            Built::Echo(_, true) => {
                 self.built = Built::NotThere;
                 (device::NONE, false)
             }
@@ -209,10 +214,12 @@ mod tests {
         assert_eq!(q.keyboards(true, 12), (device::THERE, false));
         let mut q = Question::default();
         q.keyboards(true, 10);
-        assert_eq!(q.keyboards(true, 10 + ECHO_NS), (device::NONE, false));
+        // A second echo before it is taken for absent.
+        assert_eq!(q.keyboards(true, 10 + ECHO_NS), (device::PENDING, true));
+        assert_eq!(q.keyboards(true, 10 + 2 * ECHO_NS), (device::NONE, false));
         // A key that comes later still says that it is there.
         q.built_in();
-        assert_eq!(q.keyboards(true, 20 + ECHO_NS), (device::THERE, false));
+        assert_eq!(q.keyboards(true, 20 + 2 * ECHO_NS), (device::THERE, false));
         assert_eq!(Question::default().keyboards(false, 0), (device::NONE, false));
     }
 }

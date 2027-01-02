@@ -1252,7 +1252,7 @@ impl State {
             device::POLL => self.question.poll(),
             _ => {
                 if self.question.poll() == device::OPEN {
-                    self.say(b"\r\nconsole: the question is withdrawn: its device has left\r\n");
+                    self.say(b"\r\nconsole: the question is withdrawn\r\n");
                 }
                 self.question.withdraw();
                 device::NONE
@@ -1877,6 +1877,7 @@ fn main(argument: usize) {
         // text of their own.
         if got.badge != console::protocol::KEYS_BADGE
             && got.badge != console::protocol::MOUSE_BADGE
+            && got.badge != console::protocol::DEVICE_BADGE
             && got.badge != DESK_BADGE
             && !is_window(got.badge)
             && got.message.label != STATS

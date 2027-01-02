@@ -8390,7 +8390,7 @@ def desk_usb_ask_session(screen, size, usb):
     if "yes: it is used" in screen.output()[mark:] or "the keyboard types" in screen.output():
         raise OSError("a keyboard that was asked about answered for itself")
     monitor.command("device_del k2")
-    screen.said("console: the question is withdrawn: its device has left", mark)
+    screen.said("console: the question is withdrawn", mark)
     # The lines of the devices that left come first.
     time.sleep(3)
     screen.command("files", "old.txt")
@@ -8410,6 +8410,33 @@ def desk_usb_nokbd_session(screen, size, usb):
     screen.command("files", "old.txt")
     if "type yes" in screen.output():
         raise OSError("a question with no keyboard to answer it")
+
+    def plug(device, question):
+        mark = len(screen.output())
+        monitor.command(f"device_add {device},bus=usb.0")
+        screen.said(question, mark)
+        return mark
+
+    # A second keyboard beside the one typed on is asked about. The one in use is pulled: the question goes, and the one
+    # asked about is not taken.
+    mark = plug("usb-kbd,id=k2,port=4", "a keyboard is on port 8. It can type anything you can. Use it instead of the one in use?")
+    monitor.command("device_del k1")
+    screen.said("console: the question is withdrawn", mark)
+    time.sleep(3)
+    if "the keyboard on port 8 is used" in screen.output():
+        raise OSError("a keyboard seen beside one in use was taken without a yes")
+    # Plugged in again it is the only one.
+    monitor.command("device_del k2")
+    time.sleep(3)
+    mark = plug("usb-kbd,id=k3,port=4", "console: the keyboard on port 8 is used: no other keyboard is in use")
+    screen.said("root: usb: port 8: the keyboard types", mark)
+    # The mouse, pulled and put back.
+    monitor.command("device_del m1")
+    time.sleep(3)
+    mark = plug("usb-mouse,id=m2,port=3", "console: the mouse on port 7 is used: no other mouse is in use")
+    screen.said("root: usb: port 7: the mouse moves the pointer", mark)
+    time.sleep(3)
+    screen.command("files", "old.txt")
     mark = screen.type_line("off")
     screen.said("safe to power off", mark)
 

@@ -5,7 +5,8 @@
 //! off until the keyboard is taken out and put back.
 //!
 //! **What types:** one `usbkbd` at a time, only for the port
-//! `usb-keyboard=` names, only that port's record with a keyboard's verdict.
+//! `usb-keyboard=` names or the one `usbask.rs` gives by the rule for the
+//! others, only that port's record with a keyboard's verdict.
 //! The capability that types is this program's and the running driver's, and
 //! whenever a driver is gone this program tells the console that nothing is
 //! held.
@@ -150,11 +151,6 @@ impl KeyboardPort {
         self.expect
     }
 
-    /// The console's endpoint, for what is said and asked of devices.
-    pub(super) fn console(&self) -> u64 {
-        self.console
-    }
-
     /// Another port from now on (`usbask.rs`): `expect`, the connection it was
     /// given on, for one that is not named. The driver of the one there was is
     /// ended.
@@ -162,6 +158,9 @@ impl KeyboardPort {
         self.end(xhci)?;
         (self.port, self.expect) = (port, expect);
         (self.bind_at, self.again, self.told, self.failed_at) = (0, AGAIN_NS, None, None);
+        // Nothing of the port it had: the controller's faults from here on are
+        // not its driver's.
+        self.typed = false;
         Ok(())
     }
 

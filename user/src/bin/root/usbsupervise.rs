@@ -121,6 +121,8 @@ fn there(records: &[[u64; 4]], place: u32, connection: u32) -> bool {
 /// controller's port with the others, a hub's by its place.
 fn keyboard_off(off: &mut u64, hub_off: &mut Option<u32>, place: u32) {
     match place {
+        // No port: the one served was given, and has been taken back.
+        0 => {}
         1..=64 => *off |= 1 << (place - 1),
         _ => *hub_off = Some(place),
     }
@@ -509,7 +511,7 @@ impl Held<'_> {
         }
         self.choice = Choice::default();
         self.drove = None;
-        self.ask.new_instance(self.keyboard.as_ref());
+        self.ask.new_instance(&self.keyboard, &self.mouse);
         for hid in [&mut self.keyboard, &mut self.mouse].into_iter().flatten() {
             hid.new_instance();
         }
@@ -971,7 +973,7 @@ impl Held<'_> {
                     }
                     // Its keyboard is listed again: `xhci` has turned the port
                     // on, after a new connection.
-                    if self.keyboard.as_ref().is_some_and(|k| k.wanted(records).is_some()) {
+                    if self.keyboard.as_ref().is_some_and(|k| Some(k.port()) == self.hub_off && k.wanted(records).is_some()) {
                         self.hub_off = None;
                     }
                     if let Some(keyboard) = &mut self.keyboard
@@ -979,7 +981,7 @@ impl Held<'_> {
                     {
                         keyboard_off(&mut self.off, &mut self.hub_off, keyboard.port());
                     }
-                    if self.mouse.as_ref().is_some_and(|m| m.wanted(records).is_some()) {
+                    if self.mouse.as_ref().is_some_and(|m| Some(m.port()) == self.mouse_off && m.wanted(records).is_some()) {
                         self.mouse_off = None;
                     }
                     if let Some(mouse) = &mut self.mouse

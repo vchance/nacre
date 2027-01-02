@@ -429,20 +429,28 @@ above for these two kinds; never for sticks or network adapters). In a kernel wi
 - Where no other of its kind is in use, it is used without a question, and the console says so on its own line
   with the kind and the port.
 - Where one is in use, the console asks, and only a whole typed line `yes` from a keyboard already in use means
-  yes: anything else, and Esc, mean no. Never from the serial port, a program or the device asked about. The
+  yes: anything else, and Esc, mean no. Never from the serial port, a program or the device asked about (a device
+  that is a keyboard already in use and also a mouse can answer for its own mouse: it is trusted to type). The
   question is shown, and answered, on the text face only. For a keyboard it says that it can type anything the
   person can. One USB keyboard and one USB mouse are served at a time, so a yes puts the new one in place of the
   one served.
-- One question at a time; a no holds for that port until the next start; at most four questions of each kind in
-  a start, after which a device is listed only. A device that is pulled takes its question with it. Nothing is
-  saved.
+- One question at a time; a port that was said no to is not asked about again until the next start; at most four
+  questions of each kind in a start, after which a device is listed only. A device that is pulled takes its
+  question with it. Nothing is saved.
+- **A question waits only while somebody can answer it.** When no keyboard is in use it is taken off the screen,
+  and keyboards are looked at before mice.
+- **A keyboard plugged in beside one in use is never taken without a yes while it stays plugged in**, asked about
+  or not: also when the one in use drops, or `xhci` restarts. Plugging it in again makes it new. After a restart
+  the keyboard that was in use (and the mouse) is given back first, and for ten seconds nothing else of its kind
+  is looked at.
 - **A mouse is in use** while one is served. **A keyboard is in use** if the built-in one is there, or a key has
   come from the USB keyboard that is served. The built-in one is there if a key has come from it, or it answers
   an echo the console sends after `xhci` has taken the controller over from the firmware; nothing is decided
   about a USB keyboard until the echo is answered or half a second has passed.
 - While no keyboard is in use, a keyboard that appears later takes the place of one that has never typed, and a
   keyboard alone goes before the keyboard interface of a device that is also a mouse: a security key or a gaming
-  mouse found first must not lock the real keyboard out. The named one makes way for nothing unasked.
+  mouse found first must not lock the real keyboard out. The named one makes way for nothing unasked, and has
+  its port back as soon as it is there, whatever was taken while it was away (unless a yes put another there).
 - A device with both is treated by each kind's rule: taking its mouse never opens its keyboard.
 
 The rule is `nacre_usb::ask`, run by the root task (`user/src/bin/root/usbask.rs`); `xhci` is told which port
@@ -452,7 +460,8 @@ is the keyboard's or the mouse's (`GRANT_HID`) and enumerates that device anew.
 other keyboard is in use, and does so too when it is swapped in for the only one. A mouse it poses as, where
 there is no other, can move the keys' focus between windows. **Gaps:** a firmware that still emulates a PS/2
 keyboard (a second USB controller Nacre does not take) could answer the echo, and a built-in keyboard that
-answers no echo and has not been typed on is not seen: in the first case a person with only a USB keyboard is
+answers neither of two echoes and has not been typed on is not seen. A restart of `xhci` knows a device again by
+its port alone, so one swapped there in that moment is taken for the one that was. in the first case a person with only a USB keyboard is
 asked and cannot answer, in the second a USB keyboard is taken unasked. Naming the port in the options works in
 both, as before.
 

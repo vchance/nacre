@@ -1598,6 +1598,7 @@ fn start_adapter_network(boot: &Boot, link: u64, port: u32) -> Result<u64, &'sta
 fn start_usb(
     boot: &Boot,
     keys: u64,
+    ask: u64,
     pointer: Option<u64>,
     network: Option<u64>,
 ) -> Result<(Option<u64>, Option<u64>), &'static str> {
@@ -1644,6 +1645,8 @@ fn start_usb(
     // keyboard it may use: one on the named port, or by the rule for the
     // others (`nacre_usb::ask`), which it also asks the console through.
     gives[count] = give(keys, wire::SUPERVISOR_KEYS, SEND, 0);
+    count += 1;
+    gives[count] = give(ask, wire::SUPERVISOR_ASK, SEND, 0);
     count += 1;
     // And what moves the pointer, in a kernel with a mouse's driver.
     if let Some(pointer) = pointer {
@@ -1693,10 +1696,10 @@ fn start_usb(
 /// The images the USB supervisor is given, where the boot volume has them.
 #[cfg(not(feature = "usb-report"))]
 const SUPERVISOR_IMAGES: [&str; 8] = ["xhci", "usbkbd", "usbmouse", "usbdisk", "usbread", "usbput", "files", "options"];
-/// Room for every capability the supervisor can be given: info, function, bar, stick, save, keys, pointer, the network link, and the
-/// images. Whoever gives it one more adds it here.
+/// Room for every capability the supervisor can be given: info, function, bar, stick, save, keys, what asks of devices, pointer, the
+/// network link, and the images. Whoever gives it one more adds it here.
 #[cfg(not(feature = "usb-report"))]
-const SUPERVISOR_GIVES: usize = 8 + SUPERVISOR_IMAGES.len();
+const SUPERVISOR_GIVES: usize = 9 + SUPERVISOR_IMAGES.len();
 // `start_image_kept` adds the budget and what prints.
 #[cfg(not(feature = "usb-report"))]
 const _: () = assert!(SUPERVISOR_GIVES + 2 <= abi::SLOTS);
@@ -1855,6 +1858,13 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
         let badge = console::protocol::KEYS_BADGE;
         Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability for the keyboard's keys")?)
     };
+    // And the one the USB supervisor asks of devices with (`usbask.rs`).
+    let ask = if keys.is_none() {
+        None
+    } else {
+        let badge = console::protocol::DEVICE_BADGE;
+        Some(derive(console, SEND | GRANT, badge).map_err(|_| "no capability to ask of devices")?)
+    };
     // The same for the pointer, in a kernel with the USB mouse's driver.
     let pointer = if boot.image("usbmouse").is_empty() {
         None
@@ -1910,13 +1920,14 @@ fn interactive(boot: &Boot) -> Result<(), &'static str> {
     #[cfg_attr(feature = "usb-report", allow(unused_mut))]
     let (mut stick, mut save) = (None, None);
     #[cfg(not(feature = "usb-report"))]
-    if let Some(keys) = keys {
+    if let (Some(keys), Some(ask)) = (keys, ask) {
         // Without a network there is nobody at the other end.
-        match start_usb(boot, keys, pointer, link.filter(|_| network.is_some())) {
+        match start_usb(boot, keys, ask, pointer, link.filter(|_| network.is_some())) {
             Ok(grants) => (stick, save) = grants,
             Err(what) => println!("root: no USB: {what}"),
         }
         delete(keys).map_err(|_| "could not delete")?;
+        delete(ask).map_err(|_| "could not delete")?;
         if let Some(pointer) = pointer {
             delete(pointer).map_err(|_| "could not delete")?;
         }
@@ -3166,6 +3177,7 @@ fn main(argument: usize) {
         }
         // Looked at before anything is made that could take the empty slot.
         user::slots::reserve(wire::SUPERVISOR_KEYS);
+        user::slots::reserve(wire::SUPERVISOR_ASK);
         if !boot.image("usbmouse").is_empty() {
             user::slots::reserve(wire::SUPERVISOR_MOUSE);
         }

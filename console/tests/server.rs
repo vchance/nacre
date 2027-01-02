@@ -1,7 +1,7 @@
 //! One console's requests, waiting reads, watch and reset.
 
 use console::protocol::{
-    Chunk, DESK_BADGE, DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size, Then,
+    Chunk, DESK_BADGE, DEVICE_BADGE,DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size, Then,
     WINDOW_BADGE, writes,
 };
 use console::{Console, Gate, Handled, Signal, gate};
@@ -377,15 +377,13 @@ fn every_request_under_every_badge() {
         let pointer = matches!(request, Request::Pointer(_));
         let got = gate(MOUSE_BADGE, &sent);
         assert!(if pointer { matches!(got, Gate::Pointer(_)) } else { is_refused(got) }, "{request:?}");
-        // The keys' badge is the root task's too, which says and asks of
-        // devices with it.
+        // What is said and asked of devices is the root task's own: the
+        // keyboard's driver may not.
         let device = matches!(request, Request::Device(_));
+        let got = gate(DEVICE_BADGE, &sent);
+        assert!(if device { matches!(got, Gate::Device(_)) } else { is_refused(got) }, "{request:?}");
         let got = gate(KEYS_BADGE, &sent);
-        match request {
-            _ if keys => assert!(matches!(got, Gate::Keys(_)), "{request:?}"),
-            _ if device => assert!(matches!(got, Gate::Device(_)), "{request:?}"),
-            _ => assert!(is_refused(got), "{request:?}"),
-        }
+        assert!(if keys { matches!(got, Gate::Keys(_)) } else { is_refused(got) }, "{request:?}");
         let got = gate(DESK_BADGE, &sent);
         assert!(if picture { matches!(got, Gate::Picture { .. }) } else { is_refused(got) }, "{request:?}");
         // The lender and the shell.

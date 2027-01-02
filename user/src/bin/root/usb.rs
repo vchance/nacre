@@ -528,7 +528,7 @@ impl List<'_> {
                     );
                 } else if unnamed && self.typing {
                     println!(
-                        "root: usb: port {0}: a keyboard or adapter on a port that is not named; it types nothing \
+                        "root: usb: port {0}: a keyboard or adapter on a port that is not named \
                          (usb-keyboard={0} in the boot options names a keyboard's port)",
                         record.path()
                     );

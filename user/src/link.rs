@@ -452,6 +452,11 @@ pub mod usb {
     pub const SUPERVISOR_MOUSE: u64 = 32;
     const _: () = assert!(SUPERVISOR_MOUSE != abi::BUDGET_SLOT as u64 && SUPERVISOR_MOUSE != abi::PRINT_SLOT as u64);
 
+    /// The console's capability for what the supervisor itself asks and says
+    /// of devices (`usbask.rs`), where it has what types. No driver gets it.
+    pub const SUPERVISOR_ASK: u64 = 33;
+    const _: () = assert!(SUPERVISOR_ASK != abi::BUDGET_SLOT as u64 && SUPERVISOR_ASK != abi::PRINT_SLOT as u64);
+
     /// The argument is the BAR's size in pages, below this bit; this bit, in
     /// the kernel `usb-restart-test` alone, makes the driver take the
     /// controller for one that does not halt.

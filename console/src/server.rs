@@ -4,7 +4,7 @@
 
 use crate::line::{LineDiscipline, LineEvent, Read};
 use crate::protocol::{
-    Chunk, DESK_BADGE, DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
+    Chunk, DESK_BADGE, DEVICE_BADGE,DecodeError, Device, Error, KEYS_BADGE, MOUSE_BADGE, Message, Mode, Op, Pointer, Reply, Request, Size,
     WINDOW_BADGE,
 };
 
@@ -41,6 +41,7 @@ pub fn is_window(badge: u64) -> bool {
 /// - [`KEYS_BADGE`]: [`Request::Keys`] and nothing else, so it reads nothing;
 /// - [`DESK_BADGE`]: [`Request::Picture`] and nothing else;
 /// - [`MOUSE_BADGE`]: [`Request::Pointer`] and nothing else;
+/// - [`DEVICE_BADGE`]: [`Request::Device`] and nothing else;
 /// - no other badge sends any of those, and only the lender, with no badge,
 ///   says who has the terminal ([`Request::Holder`]).
 pub fn gate(badge: u64, message: &Message) -> Gate {
@@ -64,8 +65,8 @@ pub fn gate(badge: u64, message: &Message) -> Gate {
             Gate::Picture { bytes, width, height }
         }
         Ok(Request::Pointer(pointer)) if badge == MOUSE_BADGE => Gate::Pointer(pointer),
-        Ok(Request::Device(device)) if badge == KEYS_BADGE => Gate::Device(device),
-        _ if badge == KEYS_BADGE || badge == DESK_BADGE || badge == MOUSE_BADGE => refused(),
+        Ok(Request::Device(device)) if badge == DEVICE_BADGE => Gate::Device(device),
+        _ if [KEYS_BADGE, DESK_BADGE, MOUSE_BADGE, DEVICE_BADGE].contains(&badge) => refused(),
         // Whatever is wrong with it, it is not another's to send.
         Err(DecodeError::Protocol) => Gate::Client,
         Ok(Request::Holder(name)) if badge == 0 => Gate::Holder(name),
