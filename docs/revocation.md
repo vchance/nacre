@@ -244,3 +244,137 @@ about, 20 times each, on a loaded machine): 390.1 ns and 390.4 ns.
 ### Not done
 
 Revocation still takes every table (section 4).
+
+## 9. A walk that always ends (proposed 2027-01-02, not built)
+
+**What is wrong.** Section 8 argues that the walk gains because a hold does 16
+actions and each other core gets one call in. It need not. A hold also ends after
+512 unmapped pages, and one `MAP` adds 512, so one call undoes one hold. A message
+copies up to four capabilities, so a few cores can derive more than 16 in a gap.
+Two tests show a `REVOKE` that does not end (branch `revoke-ends`, run
+53258722306). The kernel goes on and no hold is longer, but the caller's `REVOKE`
+does not return.
+
+**The idea.** Two passes. The first goes from the top down and only *closes*:
+nothing can be added to a closed capability. It unmaps nothing, so it is fast. The
+second is today's walk, from the leaves. Nothing can be added any more, so what is
+left only shrinks. A `REVOKE` that fits in its first hold, as most do, closes
+nothing and is as today.
+
+### The mark
+
+- **On a node:** one word of 64 bits: the slot of the revoking thread (16) and a
+  number (48) that goes up with every `REVOKE` that needs a second hold, from any
+  thread. 0 is no mark; a new node has 0.
+- **For each thread slot:** the number of the `REVOKE` it is in, or 0.
+- **A node is closed** if its mark is not 0 and the number in it is the one its
+  thread slot has now: one look at the node, and a second only if there is a mark.
+- **When the revoker stops half way** (its thread is ended, or it answers `GONE`) or
+  is done, its slot's number becomes 0. Every mark of it is void in that moment, with
+  no walk. So point 2 of section 5 stays whole: what remains works as before,
+  mapping and deriving included. For a thread that is ended this happens when it is
+  marked as dying, not when its slot is freed, which may be later.
+- **Wrapping:** 2^48 numbers at one a microsecond last about nine years. With a word of 32
+  bits (23 for the number) an old mark could come alive again after 8 million
+  `REVOKE`s, minutes of work for a program that wants it. Hence 64.
+- **Memory:** 8 bytes a node, now 2 128 nodes, so 17 KB, and 8 bytes a thread
+  slot. It grows with the places for capabilities, as the tree does.
+
+### What a closed capability refuses
+
+What would put something under it or on its rings: `DERIVE`, `DOMAIN_GIVE`, a copy
+in a message, `FAULT_HANDLER`, `REGION_ATTACH` (endpoint and memory), `MAP`,
+`MAP_INTO`, the next hold of a `MAP` in progress, and `DMA_MAP`. The answer is `GONE`, for a message
+what it is today when the capability is revoked while the message waits. All of these hold
+the world lock exclusively, so a mark needs no ordering of its own.
+
+Everything else works until the second pass takes the capability: sending through
+it, reading through its mappings, `DELETE`, and `MOVE`. A move keeps the node, so
+the mark goes along, and the capability stays below the same root.
+
+The revoked capability itself is not closed: it is the caller's. If other threads
+of the caller's own domain go on giving out from it, the second pass closes what
+they made when it meets it, and they can keep their own `REVOKE` going.
+
+### The first pass misses nothing
+
+It visits the nodes below the root in order, each before its children, and keeps
+the last node it visited and whether that node's children are still to come.
+Between two holds the tree changes in these ways only:
+
+| Change | Why nothing is missed |
+|---|---|
+| A child of a closed node | Refused |
+| A child of a node not yet closed | It is below a node still to come, so it is still to come |
+| `MOVE` | Changes no link |
+| A capability is deleted and its children go to its parent | Today they become the parent's *first* children, which the pass may be past. They must take the deleted node's place in the list instead. `remove` walks these children already |
+| The same, a part at a time, at a domain's end (`shed_children`) | The moved ones go directly before the node. A pass that stands on the node, with its children to come, steps back to before the moved ones |
+| The node where the pass stands is deleted | Its mark names the thread, so only that thread's place is looked at and set to the sibling before, or to the parent: constant time, no search through all `REVOKE`s |
+
+The last row fails if an outer `REVOKE` has written its mark over that node. Then
+the place is found to be stale, and the pass begins again at its root.
+
+### Two `REVOKE`s in one tree
+
+Let a pass meet a node with a live mark of another `REVOKE`.
+
+- **The other is the inner one** (this pass's own root does not have the other's
+  mark): it writes its own mark over it. The outer one then depends on nobody below it.
+- **The other is the outer one** (this pass's own root has the other's mark, since an
+  outer pass comes by there first): it leaves the mark. The node is closed.
+- **The same root twice:** neither root is marked, so each writes over the other, each
+  once in a pass.
+
+Left to solve is an outer one that stops half way: its marks are void, and those it
+wrote over are lost to the inner one. So the second pass looks at each node it
+comes to. Finding one that is not closed, it runs the first pass over what is below
+that node, and goes on. This costs a pass for each outer `REVOKE` that is broken off.
+
+The order matters. If the outer one left the inner one's marks, a holder *below* could
+start a `REVOKE` in its own part, break it off, derive once more, and start
+again, and so reopen something for ever. As it is, only a holder of a capability
+*above* the root can reopen anything, by breaking off one `REVOKE` after another.
+Against the one it got its capability from nobody has a promise today either: that
+holder can revoke the root itself.
+
+### The bound
+
+- **Added in a gap:** the lock is a ticket lock, so about one call from each other
+  core; section 8 has the same argument. One call adds at most 8 nodes: four
+  copies in an answer and four in the message it then receives (`REPLY_RECEIVE`).
+- **Closed in a hold:** 16 for each core the kernel runs, and 64 more. That is twice
+  what the other cores can add in one call each, so it still gains at least 64 if each of
+  them gets two calls in.
+- **So** the first pass takes at most 2 128 / 64, or 34 holds, on any number of cores. On 6 cores a hold
+  closes 160. If the revoker is preempted, others get a whole slice, but there are
+  never more than 2 128 nodes to close, and it needs 34 holds in a row, far less than
+  its own slice of 10 ms.
+- **The second pass** has a fixed amount to do, and every hold does some of it.
+- **Work of a hold of the first pass:** for 6 cores at most 160 nodes, each a mark written
+  and a few links read, no shootdown, no thread looked at, nothing freed. It ends early after
+  four links for each node it may close, so that climbing out of a deep branch is
+  counted too. It does not grow with domains or threads. A row in the table of holds
+  (docs/realtime.md section 7) is to show it.
+
+### What a program sees
+
+The call, its answers and the version stay. Point 2 of section 5 stays whole. Point
+1 does not stay whole in one sentence: "a holder may derive more meanwhile; the walk removes that
+too". From when the first pass reaches a capability, deriving and mapping answer `GONE`,
+while the rest of it still works. If the revoker then stops half way, they work again:
+a program can see `GONE` from a capability that is good afterwards.
+
+### Tests to come with the code
+
+The two above; the same with copies in messages, from as many callers as a gap
+allows; a revoker ended, and one answered `GONE`, in each pass, after which deriving
+and mapping work; an inner `REVOKE` in an outer one, either of them broken off; the
+order of children after `remove` and `shed_children` against a plain list; a check
+after every random call that a first pass's place splits the tree in closed
+before it and the rest after. Loom: a `REVOKE` against `MAP`, `DERIVE`, a second
+`REVOKE` and the end of its thread. The fuzzer as now.
+
+### Not shown
+
+One call a core in a gap is an argument from the ticket lock, not a measurement;
+the boot that revokes is to count the holds of the first pass.
