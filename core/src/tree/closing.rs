@@ -223,12 +223,11 @@ impl<const N: usize, const W: usize> Tree<N, W> {
         }
     }
 
-    /// Closes node `n` for thread `t`, unless it is closed by one that this
-    /// one can rely on: `inner` says that this one's own root is closed, so
-    /// any that is further out, or as far in as this one, and so goes on
-    /// while it matters or leaves what the second pass finds; and another of
-    /// the same root. Any other is further in, and a holder below the root
-    /// could break it off.
+    /// Closes node `n` for thread `t`, unless it is closed already by one
+    /// whose mark is to stay: any, if this one's own root is closed (`inner`),
+    /// as then another is further out; and one of the same root. Any other is
+    /// further in, and a holder below the root could break it off. If one
+    /// whose mark stayed is broken off, the second pass finds the node open.
     fn close(&mut self, t: usize, n: u16, inner: bool, steps: &mut Steps) {
         if let Some(other) = self.closer(n)
             && (other == t || inner || self.closers[other].root == self.closers[t].root)
