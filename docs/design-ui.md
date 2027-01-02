@@ -463,8 +463,8 @@ Sizes, which are arithmetic:
 | 3840 by 2160 | 31.6 MiB | 1.9 GiB/s |
 | 3840 by 2400 | 35.2 MiB | 2.1 GiB/s |
 
-Rates as first guessed, **[G]**, from general knowledge of such processors. The first two are now measured above and
-were too low: the copy to the screen is about three times the guess.
+Rates as first guessed, **[G]**, from general knowledge of such processors. Only the copy to the screen is measured
+since: it is about three times the guess, and the others may be low too.
 
 | Work | Assumed rate, one core, no vector code | A frame of 1920 by 1080 | Of 3840 by 2400 |
 |---|---|---|---|

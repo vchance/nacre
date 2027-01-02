@@ -742,10 +742,11 @@ impl State {
                 desktop.tell(number, Event::Pointer { x, y, buttons }, moved);
             }
             Action::Swap(a, b) => {
-                if desktop.swap(a, b) {
-                    notify(DESK_FRAMES, SHOWN);
-                    self.urgent = true;
-                }
+                // The copier is woken whether it was made or not: one that the screen program was too busy for is tried
+                // again at once.
+                desktop.swap(a, b);
+                notify(DESK_FRAMES, SHOWN);
+                self.urgent = true;
             }
             Action::Pane { x, y, buttons, pressed } => self.mark(x, y, buttons, pressed),
         }
