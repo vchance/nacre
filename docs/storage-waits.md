@@ -134,7 +134,7 @@ left. In all, from root taking up the request to its answer:
 |---|---|
 | The `SYNC` (`FINISH_PATIENCE`, and the call that is under way then) | 140 s |
 | The end of the file service (`wait_end`) | 10 s |
-| The driver's `RELEASE` of the service's session (`DRIVER_CALL_WAIT_NS`) | 45 s |
+| The driver's `RELEASE` of the service's sessions, one for each partition: one wait for them all (`DRIVER_CALL_WAIT_NS`) | 45 s |
 | `SHUTDOWN` (`DRIVER_CALL_WAIT_NS`) | 45 s |
 | The end of the driver (`wait_end`, twice) | 20 s |
 | **Sum** | **260 s**, about four and a quarter minutes |

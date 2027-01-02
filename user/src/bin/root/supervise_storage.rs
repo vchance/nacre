@@ -342,6 +342,7 @@ fn start_files_instance(
     boot: &Boot,
     files_ep: u64,
     driver_ep: u64,
+    driver: Option<&Driver>,
     ranges: &Ranges,
     events: u64,
     instance: u32,
@@ -388,7 +389,7 @@ fn start_files_instance(
     let running = FilesInstance { domain, budget, node, driver_node, instance, parts };
     if user::domain_notify(domain, events, ev::FILES_ENDED).is_err() {
         println!("root: could not ask to be told of the end of the file service");
-        end_and_reap(running, Some(driver_ep), pending);
+        end_and_reap(running, running_driver(driver, driver_ep), pending);
         return None;
     }
     Some(running)
@@ -397,12 +398,18 @@ fn start_files_instance(
 /// A call to the driver's endpoint badged as the supervisor, for `RELEASE`
 /// and `SHUTDOWN`: `true` when the driver answered `OK`.
 fn supervisor_call(driver_ep: u64, label: u32, words: [u64; 4]) -> bool {
+    supervisor_asks(driver_ep, label, words, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS)) == Some(true)
+}
+
+/// The same with an answer by `until`; `None` if there was none.
+fn supervisor_asks(driver_ep: u64, label: u32, words: [u64; 4], until: u64) -> Option<bool> {
     let Ok(sender) = derive(driver_ep, SEND, nacre_blk::SHUTDOWN_BADGE) else {
-        return false;
+        // Nothing was asked, which says nothing of the driver.
+        return Some(false);
     };
-    let answer = call(sender, &Message::new(label, words), 0, clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS));
+    let answer = call(sender, &Message::new(label, words), 0, until);
     let _ = delete(sender);
-    matches!(answer, Ok(a) if a.label == answer::OK)
+    answer.ok().map(|a| a.label == answer::OK)
 }
 
 /// Binds the session of the file service's `badge` at the driver to the partition (`op::PIN`), before that service is
@@ -434,18 +441,27 @@ fn pin_parts(st: &State<'_>, client: u64) -> bool {
     })
 }
 
-/// Releases the sessions, and the bindings, of the file service `client` with
-/// `parts` partitions. What cannot be released now is kept in `pending`, and tried
-/// again before the next start. Whether all were.
+/// Releases every session in `pending`, with one wait for them all however
+/// many they are. What is not released is kept there, and tried again before the
+/// next start. Returns how many are left.
+fn release_pending(driver_ep: u64, pending: &mut Pending) -> usize {
+    let until = clock().saturating_add(nacre_blk::DRIVER_CALL_WAIT_NS);
+    pending.retry(|badge| supervisor_asks(driver_ep, op::RELEASE, [badge, 0, 0, 0], until))
+}
+
+/// Keeps the sessions, and the bindings, of the file service `client` with
+/// `parts` partitions in `pending`, and releases what is there. Whether all were.
 fn release_parts(driver_ep: u64, client: u64, parts: usize, pending: &mut Pending) -> bool {
-    let mut all = true;
-    for badge in (0..parts as u32).map(|part| nacre_blk::part_badge(client, part)) {
-        if !release_session(driver_ep, badge) {
-            pending.push(badge);
-            all = false;
-        }
+    for part in 0..parts as u32 {
+        pending.push(nacre_blk::part_badge(client, part));
     }
-    all
+    release_pending(driver_ep, pending) == 0
+}
+
+/// The driver's endpoint, if the driver runs: one that has ended answers
+/// nothing, and its sessions went with it.
+fn running_driver(driver: Option<&Driver>, driver_ep: u64) -> Option<u64> {
+    driver.filter(|driver| !ended(driver.domain)).map(|_| driver_ep)
 }
 
 /// Steps 3 and 4 of a restart, for an instance that has ended. With the driver
@@ -649,9 +665,9 @@ pub fn run(
         let _ = domain_end(client);
         let _ = delete(client);
     }
-    let alive = st.driver.as_ref().map(|d| d.domain);
     if let Some(running) = st.files.take() {
-        end_and_reap(running, alive.map(|_| driver_ep), &mut st.pending);
+        let alive = running_driver(st.driver.as_ref(), driver_ep);
+        end_and_reap(running, alive, &mut st.pending);
     }
     let _ = delete(st.events);
     if let Some(sender) = st.range_sender.take() {
@@ -693,10 +709,10 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
     // here. The file service's instances are clients of their own badges.
     let first_parts = (1..st.ranges.count as u32).map(|part| nacre_blk::part_badge(nacre_blk::FIRST_FILES_BADGE, part));
     for badge in nacre_blk::FIRST_START_BADGES.into_iter().chain(first_parts) {
-        if !release_session(driver_ep, badge) {
-            println!("root: the driver did not release the first start's session; it is tried again before each start");
-            st.pending.push(badge);
-        }
+        st.pending.push(badge);
+    }
+    if release_pending(driver_ep, &mut st.pending) != 0 {
+        println!("root: the driver did not release the first start's session; it is tried again before each start");
     }
     // Whether the first instance takes writes: a refusal is sticky for the
     // boot, and no answer counts as a refusal (the latch fails closed).
@@ -896,8 +912,8 @@ fn supervise(st: &mut State<'_>, grants: u64, terminal: &Cell<Option<Terminal>>)
 /// new instance's `OPEN` `FULL`.
 fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
     let driver_ep = st.driver_ep;
-    if st.driver.is_some() && !st.pending.is_empty() {
-        let left = st.pending.retry(|badge| release_session(driver_ep, badge));
+    if !st.pending.is_empty() && let Some(driver_ep) = running_driver(st.driver.as_ref(), driver_ep) {
+        let left = release_pending(driver_ep, &mut st.pending);
         if left != 0 {
             println!("root: {left} sessions at the driver are still not released");
         }
@@ -905,13 +921,13 @@ fn start_files(st: &mut State<'_>, instance: u32) -> Option<FilesInstance> {
     // The partitions it may read and write, whichever is less of the partition's and what the driver and the boot allow.
     let client = nacre_blk::client_badge(instance);
     let started = if pin_parts(st, client) {
-        start_files_instance(st.boot, st.files_ep, st.driver_ep, &st.ranges, st.events, instance, &mut st.pending)
+        start_files_instance(st.boot, st.files_ep, st.driver_ep, st.driver.as_ref(), &st.ranges, st.events, instance, &mut st.pending)
     } else {
         None
     };
     // A pin whose start did not happen (or whose answer was late) is taken back, so that failed starts do not fill the
     // driver's table; what cannot be released now is tried again before the next start.
-    if started.is_none() {
+    if started.is_none() && let Some(driver_ep) = running_driver(st.driver.as_ref(), driver_ep) {
         release_parts(driver_ep, client, st.ranges.count, &mut st.pending);
     }
     started
@@ -977,7 +993,8 @@ fn files_died(st: &mut State<'_>, policy: &mut Supervisor<2>, restarts: &mut u32
     }
     let Some(dead) = st.files.take() else { return true };
     let how = domain_info(dead.domain).map(|info| info.how).unwrap_or(0);
-    reap_files_instance(dead, Some(st.driver_ep), &mut st.pending);
+    let alive = running_driver(st.driver.as_ref(), st.driver_ep);
+    reap_files_instance(dead, alive, &mut st.pending);
     let action = policy.died(1, clock())[1];
     restart_files(st, policy, action, Cause::Own(how), restarts, given_up);
     true
@@ -1238,7 +1255,12 @@ fn driver_died(
                     *slot = u64::from(user::NO_SLOT);
                     match fresh_range(st.range_sender, *extent, st.latch.write_right(extent.write)) {
                         Ok(range) => *slot = range,
-                        Err(why) => fresh = Err(why),
+                        // One is as bad as all, and the others would be
+                        // waited for as long.
+                        Err(why) => {
+                            fresh = Err(why);
+                            break;
+                        }
                     }
                 }
                 match fresh {
@@ -1272,7 +1294,8 @@ fn driver_died(
                         // waiting is a failed rewire; the cascade's restart, uncounted.
                         println!("root: the file service ended while it waited for the new driver; restarting it, as the cascade does");
                         if let Some(dead) = st.files.take() {
-                            reap_files_instance(dead, Some(st.driver_ep), &mut st.pending);
+                            let alive = running_driver(st.driver.as_ref(), st.driver_ep);
+                            reap_files_instance(dead, alive, &mut st.pending);
                         }
                         let action = policy.rewire_failed(FILES, clock())[FILES];
                         restart_files(st, policy, action, Cause::Driver, restarts, given_up);
@@ -1285,7 +1308,8 @@ fn driver_died(
                     }
                     println!("root: the file service did not take the new driver; ending it, as the cascade does");
                     if let Some(running) = st.files.take() {
-                        end_and_reap(running, Some(st.driver_ep), &mut st.pending);
+                        let alive = running_driver(st.driver.as_ref(), st.driver_ep);
+                        end_and_reap(running, alive, &mut st.pending);
                     }
                     let action = policy.rewire_failed(FILES, clock())[FILES];
                     restart_files(st, policy, action, Cause::Driver, restarts, given_up);
