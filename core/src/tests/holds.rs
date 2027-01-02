@@ -400,8 +400,42 @@ fn a_call_while_a_fault_waits() {
     let did = longest(|| {
         rig.call(p, call::CONTEXT_INFO, [40, 0, 0, 0]);
     });
+    println!("count: a fault waits: {did:?}");
     row("a fault waits: places", did.places, D * S + 8);
     row("a fault waits: threads", did.threads, (D - 2) * S * T + 24 * T);
+}
+
+/// The same with a fault in every other domain, each of which only the next
+/// domain can answer, and the last one the caller: all are good, and the
+/// search has to go through every domain to find it.
+#[test]
+fn a_call_while_a_chain_of_faults_waits() {
+    let (mut rig, p) = one();
+    let mut handler = made(&mut rig, p, B, kind::ENDPOINT, 0);
+    let mut threads = Vec::new();
+    for k in 0..D - 1 {
+        let child = rig.ok(p, call::DOMAIN_CREATE, [B, 0, 0, 0])[1];
+        let (cap, t) = worker(&mut rig, p, child);
+        rig.ok(p, call::FAULT_HANDLER, [child, handler, 0, 0]);
+        // What it alone receives from is the next one's handler.
+        let next = made(&mut rig, p, B, kind::ENDPOINT, 0);
+        rig.ok(p, call::DOMAIN_GIVE, [child, next, 9, rights::RECEIVE]);
+        if k > 0 {
+            rig.ok(p, call::DELETE, [handler, 0, 0, 0]);
+        }
+        rig.ok(p, call::DELETE, [cap, 0, 0, 0]);
+        rig.ok(p, call::DELETE, [child, 0, 0, 0]);
+        threads.push(t);
+        handler = next;
+    }
+    for &t in &threads {
+        assert_eq!(rig.fault(t), Outcome::Blocked);
+    }
+    let did = longest(|| {
+        rig.call(p, call::CONTEXT_INFO, [40, 0, 0, 0]);
+    });
+    println!("count: a chain of faults: {did:?}");
+    assert!(threads.iter().all(|&t| rig.alive(t)), "each can be answered");
 }
 
 /// The end of a domain that has every thread there is, each of them waiting:
@@ -454,6 +488,7 @@ fn many_faults_lose_their_handler_at_once() {
         assert_eq!(rig.fault(t), Outcome::Blocked);
     }
     let did = destroyed(&mut rig, p, sub);
+    println!("count: faults lose their handler: {did:?}");
     row("faults lose their handler: places", did.places, 2 * T * D * S);
 }
 

@@ -1,5 +1,6 @@
-//! The search for answerable faults against the one it replaced, which swept
-//! the tables for each thread in each pass. A child of `scheduler::faults`, so
+//! The search for answerable faults against the first one there was, which
+//! swept the tables for each thread in each pass, and so rests on nothing that
+//! is kept (`scheduler::answerers`). A child of `scheduler::faults`, so
 //! both are at hand. Every search of every test is compared (`check_search`);
 //! the tests here put it over states no run of calls would easily reach.
 
@@ -12,22 +13,34 @@ use crate::cap::Capability;
 use crate::tests::harness::Rig;
 
 std::thread_local! {
-    /// How often this thread's searches have swept the tables.
-    static SWEEPS: Cell<usize> = const { Cell::new(0) };
+    /// How many searches this thread has made.
+    static SEARCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Search {
+    /// The faulted threads whose faults can still be answered, a bit each.
+    fn hopeful(&self) -> u64 {
+        let good = self.good();
+        bits(self.faulted)
+            .filter(|&t| self.answerers[t] & good != 0)
+            .fold(0, |all, t| all | 1 << t)
+    }
 }
 
 impl<H: Host> Locked<'_, '_, H> {
     /// Panics unless `search`, which was just read, decides as the old search
-    /// does, for every question `deliver` and `settle` can put to it.
+    /// does, for every question `deliver` and `settle` can put to it: with the
+    /// domains that are able, and with those that are good.
     pub(super) fn check_search(&self, search: &Search, asked: Option<Slot>) {
         let _aside = crate::tally::Aside::new();
-        SWEEPS.set(SWEEPS.get() + 1);
-        let good = self.old_hopeful();
-        assert_eq!(search.hopeful(), good, "the hopeful threads");
-        for good in [0, good] {
+        SEARCHES.set(SEARCHES.get() + 1);
+        let hopeful = self.old_hopeful();
+        assert_eq!(search.hopeful(), hopeful, "the hopeful threads");
+        for (domains, good) in [(search.able, 0), (search.good(), hopeful)] {
             if let Some(slot) = asked {
                 let old = self.old_answerable(slot, Kind::Endpoint, good);
-                assert_eq!(search.answerable(search.asked, good), old, "endpoint {slot}");
+                let new = self.g.answerers.receivers(slot) & domains != 0;
+                assert_eq!(new, old, "endpoint {slot}");
             }
             for t in bits(self.s.faulted.load(Relaxed)) {
                 let Some(wait) = self.s.threads.wait(t) else {
@@ -39,7 +52,7 @@ impl<H: Host> Locked<'_, '_, H> {
                     _ => continue,
                 };
                 let old = self.old_answerable(wait.slot, kind, good);
-                assert_eq!(search.answerable(search.holders[t], good), old, "thread {t}");
+                assert_eq!(search.answerers[t] & domains != 0, old, "thread {t}");
             }
         }
     }
@@ -234,6 +247,10 @@ fn fabricate_with(mut rig: Rig, threads: &[ThreadState], held: &[Held]) -> Rig {
     let mut lock = s.lock_slow(None);
     let locked = lock.view();
     for (i, h) in held.iter().enumerate() {
+        // Two domains never have the same reply object.
+        if h.kind == Kind::Reply && !h.deleting && locked.g.answerers.holder(h.object) != 0 {
+            continue;
+        }
         let table = &mut locked.tables[h.domain];
         let capability = Capability {
             object: cap::DEAD,
@@ -243,10 +260,16 @@ fn fabricate_with(mut rig: Rig, threads: &[ThreadState], held: &[Held]) -> Rig {
             kind: h.kind,
             slot: h.object,
         };
-        if table.insert_at(h.slot, capability).is_ok() && h.deleting {
+        if table.insert_at(h.slot, capability).is_err() {
+            continue;
+        }
+        if h.deleting {
             table.set_deleting(h.slot);
+        } else {
+            locked.g.answerers.gains(h.domain, &capability);
         }
     }
+    locked.check_answerers();
     for (t, state) in threads.iter().enumerate() {
         {
             let mut thread = s.thread(t);
@@ -290,16 +313,12 @@ fn compare(rig: &Rig, asked: &[u16]) {
     let locked = lock.view();
     locked.check_lost(locked.lost_fault());
     for &slot in asked {
-        // `search` itself compares, and here the answers are compared again,
-        // so that the test does not rest on that call staying there.
-        let search = locked.search(Some(slot));
-        assert_eq!(search.hopeful(), locked.old_hopeful());
-        for good in [0, search.hopeful()] {
-            assert_eq!(
-                search.answerable(search.asked, good),
-                locked.old_answerable(slot, Kind::Endpoint, good)
-            );
-        }
+        locked.check_search(&locked.search(), Some(slot));
+        let hopeful = locked.old_hopeful();
+        assert_eq!(
+            locked.could_be_received(slot),
+            locked.old_answerable(slot, Kind::Endpoint, hopeful)
+        );
     }
 }
 
@@ -383,7 +402,7 @@ fn chain(end: usize, replies: u64) -> (Vec<ThreadState>, Vec<Held>) {
 
 fn hopeful_of(rig: &Rig) -> u64 {
     let mut lock = rig.scheduler.lock_slow(None);
-    lock.view().search(None).hopeful()
+    lock.view().search().hopeful()
 }
 
 #[test]
@@ -415,9 +434,9 @@ fn a_chain_through_every_domain() {
     }
 }
 
-/// One sweep, however long the chain: the passes read the masks alone.
+/// One search, however long the chain, and no slot of a table read for it.
 #[test]
-fn a_search_sweeps_the_tables_once() {
+fn a_long_chain_takes_one_search_and_reads_no_table() {
     // The whole chain can be answered, but only the fixpoint shows it: what
     // `settle` then does is nothing, after one search.
     let (threads, held) = chain(0, 0);
@@ -440,24 +459,39 @@ fn a_search_sweeps_the_tables_once() {
         wait: Wait::No,
     });
     let rig = fabricate(&threads, &held);
-    let before = SWEEPS.get();
-    rig.scheduler.lock_slow(None).view().settle();
-    assert_eq!(SWEEPS.get() - before, 1);
+    let before = SEARCHES.get();
+    let (did, _) = crate::tally::watch(|| rig.scheduler.lock_slow(None).view().settle());
+    assert_eq!(SEARCHES.get() - before, 1);
+    assert_eq!(did.places, 0);
 }
 
 #[test]
-fn with_no_fault_queued_no_table_is_read() {
+fn with_no_fault_queued_there_is_no_search() {
     let (mut threads, held) = chain(0, u64::MAX);
     threads[0].faulted = false;
     // Every fault of the chain is bound to a reply object: none is queued.
     let rig = fabricate(&threads, &held);
-    let before = SWEEPS.get();
+    let before = SEARCHES.get();
     rig.scheduler.lock_slow(None).view().settle();
-    assert_eq!(SWEEPS.get() - before, 0);
+    assert_eq!(SEARCHES.get() - before, 0);
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(if cfg!(miri) { 2 } else { 2048 }))]
+
+    /// The square of bits turned round, against the same bit by bit.
+    #[test]
+    fn a_square_is_turned_as_bit_by_bit(rows in prop::collection::vec(any::<u64>(), MAX_DOMAINS)) {
+        let rows: [Domains; MAX_DOMAINS] = core::array::from_fn(|a| rows[a] & ALL);
+        let mut turned = rows;
+        turn(&mut turned);
+        for a in 0..MAX_DOMAINS {
+            for b in 0..MAX_DOMAINS {
+                prop_assert_eq!(turned[b] >> a & 1, rows[a] >> b & 1, "row {}, bit {}", a, b);
+            }
+            prop_assert_eq!(turned[a] & !ALL, 0);
+        }
+    }
 
     #[test]
     fn any_state_is_decided_as_before(

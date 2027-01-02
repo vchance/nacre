@@ -83,6 +83,20 @@ impl Answerers {
         }
     }
 
+    /// The domains that can receive at the endpoint in `slot`, a bit each.
+    pub(super) fn receivers(&self, slot: Slot) -> u64 {
+        self.receive[usize::from(slot)].load(Relaxed)
+    }
+
+    /// The domain that holds the reply object in `slot`, as a mask: no bit if
+    /// none does.
+    pub(super) fn holder(&self, slot: Slot) -> u64 {
+        match self.holder[usize::from(slot)].load(Relaxed) {
+            NOBODY => 0,
+            d => 1 << d,
+        }
+    }
+
     /// The slot of an IPC object goes back to its pool: nobody may be left who
     /// counts for the object that gets it next.
     pub(super) fn check_unused(&self, kind: Kind, slot: Slot) {
