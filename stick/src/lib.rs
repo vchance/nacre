@@ -108,6 +108,7 @@
 extern crate alloc;
 
 pub mod client;
+pub mod list;
 #[cfg(feature = "server")]
 pub mod pearl;
 #[cfg(feature = "server")]

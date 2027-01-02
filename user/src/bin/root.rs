@@ -1436,6 +1436,15 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
         argument |= user::link::shell::WITH_STICK;
         count += 1;
     }
+    // The question which sticks are there: a capability to send, that no program is given.
+    #[cfg(not(feature = "usb-report"))]
+    let list = LIST_CAP.swap(u64::MAX, Relaxed);
+    #[cfg(feature = "usb-report")]
+    let list = u64::MAX;
+    if terminal.stick.is_some() && list != u64::MAX {
+        capabilities[count] = give(list, user::stick::wiring::SHELL_LIST, SEND, 0);
+        count += 1;
+    }
     #[cfg(feature = "stick-save")]
     if let Some(save) = terminal.save {
         capabilities[count] = give(save, user::stick::wiring::SHELL_SAVE, SEND | GRANT, 0);
@@ -1456,6 +1465,9 @@ fn start_shell(boot: &Boot, terminal: Terminal, files: Option<u64>, off: Option<
     let (desk, term) = ((desk != 0).then_some(desk), (term != 0).then_some(term));
     for held in [Some(terminal.console), terminal.network, terminal.stick, terminal.save, terminal.clock, terminal.entropy, desk, term].into_iter().flatten() {
         delete(held).map_err(|_| "could not delete")?;
+    }
+    if list != u64::MAX {
+        delete(list).map_err(|_| "could not delete")?;
     }
     // `log`, `tls` and `time` are the shell's alone from here.
     forget_images(boot, &["shell", "demo", "startcheck", "crash", "log", "tls", "time"])?;
@@ -1600,8 +1612,12 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     };
     #[cfg(not(feature = "stick-save"))]
     let save = None;
+    // The shell's question which sticks are there has an endpoint of its own, which only the USB supervisor receives on. Without it the shell
+    // says what it knows and no more.
+    let list_endpoint = create_endpoint(BUDGET).ok();
+    let list = list_endpoint.and_then(|made| derive(made, SEND, 0).ok());
     // info, function, bar, stick, save, keys, network link, and the seven images (xhci, usbkbd, usbdisk, usbread, usbput, files, options).
-    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 14];
+    let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 15];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
     gives[2] = give(memory, wire::SUPERVISOR_BAR, READ | user::rights::WRITE, 0);
     gives[3] = give(endpoint, wire::SUPERVISOR_STICK, user::rights::RECEIVE, 0);
@@ -1609,6 +1625,10 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     #[cfg(feature = "stick-save")]
     {
         gives[count] = give(save_endpoint, wire::SUPERVISOR_SAVE, user::rights::RECEIVE, 0);
+        count += 1;
+    }
+    if let (Some(made), Some(_)) = (list_endpoint, list) {
+        gives[count] = give(made, wire::SUPERVISOR_LIST, user::rights::RECEIVE, 0);
         count += 1;
     }
     // What types at the shell is given only where a keyboard is named.
@@ -1638,9 +1658,15 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     }
     #[cfg(feature = "stick-save")]
     delete(save_endpoint).map_err(|_| "could not delete")?;
+    if let Some(made) = list_endpoint {
+        delete(made).map_err(|_| "could not delete")?;
+    }
     let Some((child, budget)) = started else {
         if let Some(save) = save {
             delete(save).map_err(|_| "could not delete")?;
+        }
+        if let Some(list) = list {
+            delete(list).map_err(|_| "could not delete")?;
         }
         delete(stick).map_err(|_| "could not delete")?;
         return Err("the USB supervisor did not start");
@@ -1648,8 +1674,14 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     for held in [child, budget] {
         delete(held).map_err(|_| "could not delete")?;
     }
+    // The shell's capability to the list endpoint is kept for the shell, if there is one.
+    LIST_CAP.store(list.unwrap_or(u64::MAX), core::sync::atomic::Ordering::SeqCst);
     Ok((Some(stick), save))
 }
+
+/// The shell's capability to ask which sticks are there, if the USB supervisor has an endpoint for it; `u64::MAX`: none.
+#[cfg(not(feature = "usb-report"))]
+static LIST_CAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// Its own memory (1,024 pages), `xhci`'s budget (2,560), `usbkbd`'s (256),
 /// `usbdisk`'s (1,024), 2,048 in `usbread`'s place (`usbput`'s where files are saved, the file service of a stick's

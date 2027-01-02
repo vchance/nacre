@@ -8786,7 +8786,7 @@ def run_pearl_eject(machine, name, log, timeout):
             time.sleep(8)
             if len(lines_found(served, whole())) != 1:
                 raise OSError("the stick was served again before it was pulled")
-            answered("volumes", [], absent=("Pearl, USB stick",))
+            answered("volumes", ["USB port 1: turned off until it was empty"], absent=("Pearl, USB stick",))
             answered(f"files {volume}", ["no volume"])
             # Pulled: the port was already off, so the pull is not waited for by a line; the port must be empty for a few seconds.
             monitor.command("device_del pearl")
@@ -8795,6 +8795,16 @@ def run_pearl_eject(machine, name, log, timeout):
             plug("one", 2)
             volume = volume_of()
             said = volume.rstrip(":")
+            # A second stick plugged in while this one is served waits, and `volumes` says so, with what to do (it does not read it).
+            said_second = monitor.command("device_add usb-storage,id=second,drive=two,bus=usb.0,port=3,removable=on")
+            if "Error" in said_second:
+                raise OSError(f"the second stick was not plugged: {said_second!r}")
+            until(r"root: usb: port [\d.]+: a second stick; it waits until the first is taken out$")
+            time.sleep(2)
+            answered("volumes", [f"take {said} out (eject it first)", "USB port 3: a stick (", ") waits: one stick at a time"])
+            monitor.command("device_del second")
+            time.sleep(2)
+            answered("volumes", [], absent=("waits:",))
             answered(f"eject {said}", [f"safe to remove {said}"], absent=("NOT", "lost"))
             monitor.command("device_del pearl")
             time.sleep(4)

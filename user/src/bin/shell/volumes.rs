@@ -27,6 +27,8 @@ pub struct Sources {
     /// `off` was typed: nothing more is asked of the files.
     pub off: bool,
     pub stick: Option<u64>,
+    /// The capability to ask which sticks are there (`nacre_stick::list`); `None` where there is no USB supervisor.
+    pub list: Option<u64>,
     /// What the shell was started with.
     pub argument: u64,
 }
@@ -821,6 +823,8 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
     stopped(interrupt)?;
     let asked = look(endpoint);
     stopped(interrupt)?;
+    // The stick that is served, and whether it is a Pearl stick: what a stick that waits is told to take out.
+    let mut in_use: Option<(alloc::string::String, bool)> = None;
     match asked {
         Ok(session) => {
             let (facts, port) = (session.facts(), session.port());
@@ -839,6 +843,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                 (false, _) => "read-only: it has no NACRE.RPT",
             };
             say(out, called, format_args!("FAT32, USB port {}", Port(port)), state, default)?;
+            in_use = Some((called.to_string(), false));
             say_label(out, label, &named)?;
             say_alias(out, held, &named)?;
             if !named.identity.known() {
@@ -874,6 +879,7 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
                     "read and write"
                 };
                 say(out, called, format_args!("Pearl, USB stick"), state, default)?;
+                in_use = Some((called.to_string(), true));
                 say_label(out, &volume.label[..volume.length], &volume.named)?;
                 if twin(&known, at) {
                     writeln!(out, "    its identifier is the same as another volume's: no alias is used for it")?;
@@ -902,8 +908,44 @@ pub fn run(sources: Sources, held: &mut Held, usual: Option<&Chosen>, interrupt:
             }
         }
     }
+    // The sticks that are there and are not the served one: said, with what is known of each without reading any more. Where the supervisor does not
+    // answer, nothing more is known and nothing more is said.
+    if let Some(list) = sources.list {
+        stopped(interrupt)?;
+        waiting(out, &user::stick::which(list), in_use.as_ref())?;
+    }
     if known.is_empty() && !any {
         writeln!(out, "there are no volumes")?;
+    }
+    Ok(())
+}
+
+/// One line for each stick that is there and is not served (`docs/design-volumes.md` 4.7), from the supervisor's answer.
+fn waiting(out: &mut impl Write, found: &[nacre_stick::list::Listed], in_use: Option<&(alloc::string::String, bool)>) -> core::fmt::Result {
+    use nacre_stick::list::{state, why};
+    for one in found {
+        let (port, maker) = (Port(one.place), format_args!("{:04X}:{:04X}", one.vendor, one.product));
+        match one.state {
+            state::WAITS => match in_use {
+                Some((used, true)) => writeln!(out, "USB port {port}: a stick ({maker}) waits: one stick at a time; take {used} out (eject it first)")?,
+                Some((used, false)) => writeln!(out, "USB port {port}: a stick ({maker}) waits: one stick at a time; take {used} out when nothing is being copied")?,
+                None => writeln!(out, "USB port {port}: a stick ({maker}) waits: one stick at a time; the one in use is taken out first")?,
+            },
+            state::REFUSED => {
+                let because = match one.why {
+                    why::NOT_NAMED => "it is on a port that is not named: this kernel serves the stick of the port the boot options name",
+                    why::KEYBOARD_PORT => "it is on the keyboard's port",
+                    why::NO_DRIVER => "this kernel serves no stick",
+                    _ => "the reason is not known",
+                };
+                writeln!(out, "USB port {port}: a stick ({maker}) is not used: {because}")?;
+            }
+            state::PORT_OFF => {
+                writeln!(out, "USB port {port}: turned off until it was empty (after an eject or faults): take out what is in it, wait a few seconds, put the stick in again")?;
+            }
+            state::PENDING => writeln!(out, "USB port {port}: a stick ({maker}) is not served yet")?,
+            _ => {}
+        }
     }
     Ok(())
 }

@@ -430,6 +430,8 @@ pub mod usb {
     /// The save endpoint, to receive on, in a kernel with `usbput`
     /// (`docs/design-stick-write.md` 1).
     pub const SUPERVISOR_SAVE: u64 = 5;
+    /// The list endpoint, to receive on: the shell asks on it which sticks are there (`nacre_stick::list`). Only the USB supervisor receives on it.
+    pub const SUPERVISOR_LIST: u64 = 31;
     const _: () = assert!((SUPERVISOR_SAVE as usize) < abi::boot::IMAGE_SLOTS);
     /// The link to the network's supervisor, to receive on, where the network
     /// is a USB adapter (`docs/design-one-kernel.md` 10).

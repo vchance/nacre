@@ -81,6 +81,9 @@ pub mod wiring {
     /// not see the file (`docs/design-stick-write.md` 1).
     pub const SHELL_SAVE: u64 = 5;
     const _: () = assert!((SHELL_SAVE as usize) < abi::boot::IMAGE_SLOTS);
+    /// The shell's capability to ask the USB supervisor which sticks are there (`nacre_stick::list`), to send only; no program is given one.
+    pub const SHELL_LIST: u64 = 38;
+    const _: () = assert!(SHELL_LIST as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES);
 }
 
 /// Where the buffer is mapped: a program has one session at a time.
@@ -94,6 +97,30 @@ pub struct Shared {
 
 /// An open session.
 pub type Session = Client<Shared>;
+
+/// Which sticks are there, asked of the USB supervisor on `endpoint` (`nacre_stick::list`): one call for each, at most [`nacre_stick::list::MOST`],
+/// each for a moment. What it says, and nothing where it does not answer; every answer is checked.
+pub fn which(endpoint: u64) -> alloc::vec::Vec<nacre_stick::list::Listed> {
+    use nacre_stick::list;
+    let mut found = alloc::vec::Vec::new();
+    for index in 0..list::MOST {
+        let asked = Message::new(list::WHICH, [index as u64, 0, 0, 0]);
+        let Ok(answer) = call(endpoint, &asked, 0, clock().saturating_add(list::WAIT_NS)) else {
+            break;
+        };
+        let Some((count, at, one)) = (answer.label == list::OK).then(|| list::decode(answer.words)).flatten() else {
+            break;
+        };
+        if at != index {
+            break;
+        }
+        found.push(one);
+        if found.len() >= count {
+            break;
+        }
+    }
+    found
+}
 
 /// The endpoint alone, for a call that needs no buffer.
 struct Bare(u64);
