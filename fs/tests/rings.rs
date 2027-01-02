@@ -965,7 +965,10 @@ fn many_openings_with_cuts_and_failures() {
 fn the_long_runs_find_every_wrong_take_over() {
     println!("cuts alone: {}", long_runs(Way::OwnSlot, 0..400, false).expect_err("the first draft was not found out"));
     let mut missed = Vec::new();
-    for way in [Way::OwnSlot, Way::NotNewestAlone, Way::NoFirstFlush, Way::NoZeros, Way::NextZeroAlone, Way::OneFlush] {
+    // The last two take thousands of runs to find; the first of them has a test
+    // of its own besides.
+    let ways = [Way::OwnSlot, Way::NoFirstFlush, Way::NoZeros, Way::OneFlush, Way::NotNewestAlone, Way::NextZeroAlone];
+    for &way in &ways[..if common::short() { 4 } else { 6 }] {
         match long_runs(way, 0..20_000, true) {
             Err(lost) => println!("{way:?}: {lost}"),
             Ok(openings) => missed.push((way, openings)),
