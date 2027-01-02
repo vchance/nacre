@@ -503,6 +503,7 @@ fn pager_deleting_the_last_receive_closes_the_pagers_a_batch_a_hold() {
 #[test]
 fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
     let mut c = Client::new();
+    c.rig.whole_pass();
     let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
     let endpoint = c
         .rig
@@ -536,6 +537,7 @@ fn pager_destroying_an_endpoint_takes_a_step_for_each_batch_of_pagers() {
 #[test]
 fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
     let mut c = Client::new();
+    c.rig.whole_pass();
     let budget = c.rig.ok(c.p, call::SPLIT, [B, 8, 0, 0])[1];
     let endpoint = c
         .rig
@@ -589,6 +591,7 @@ fn pager_an_endpoint_closed_in_steps_can_be_derived_between_them() {
 #[test]
 fn pager_an_endpoint_whose_destroy_was_abandoned_keeps_nobody_waiting() {
     let mut c = Client::new();
+    c.rig.whole_pass();
     let top = c.rig.budget(300);
     let boss = c.rig.spawn(&[], top);
     let budget = c.rig.ok(boss, call::SPLIT, [B, 8, 0, 0])[1];

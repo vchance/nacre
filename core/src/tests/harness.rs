@@ -187,10 +187,14 @@ impl Rig {
         let world = World::with_pool(frames, pool);
         let before = world.free_count();
         let kernel_before = world.kernel_free_count();
+        let scheduler = Rc::new(Scheduler::new());
+        // So that a `DESTROY` leaves its pass over them part way, and other
+        // calls come in between.
+        scheduler.global().sweep_step = (3, 7);
         Rig {
             world,
             kernel_before,
-            scheduler: Rc::new(Scheduler::new()),
+            scheduler,
             before,
             budgets: Vec::new(),
             kernel_frames: 0,
@@ -203,6 +207,12 @@ impl Rig {
             waits: false,
             placed: [None; MAX_THREADS],
         }
+    }
+
+    /// A `DESTROY` looks at as many domains and threads a hold as in a kernel,
+    /// which here is all there are: for a test that counts its other steps.
+    pub fn whole_pass(&self) {
+        self.scheduler.global().sweep_step = crate::scheduler::SWEEP_STEP;
     }
 
     /// An object the kernel made and keeps a reference to, so it outlives the
