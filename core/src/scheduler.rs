@@ -1030,6 +1030,22 @@ impl<H: Host> Global<H> {
 type Derivations = Tree<PLACES, { PLACES.div_ceil(64) }>;
 
 impl<H: Host> Global<H> {
+    /// The capability at `place`, just put in a table and in the tree, names
+    /// `object`: it is one of its holders. Nothing for a dead one.
+    fn join_holders(&self, place: usize, object: ObjectId) {
+        if let Some(list) = self.objects.holders(object) {
+            self.tree.join(list, place);
+        }
+    }
+
+    /// The capability at `place` is about to leave its table and the tree, or
+    /// to name `object` no more.
+    fn leave_holders(&mut self, place: usize, object: ObjectId) {
+        if let Some(list) = self.objects.holders(object) {
+            self.tree.leave(list, place);
+        }
+    }
+
     /// Counts `capability`, just put in a table, against its object.
     fn count_capability(&self, capability: &Capability) {
         self.objects
@@ -3379,6 +3395,19 @@ impl<H: Host> Locked<'_, '_, H> {
                 controls += u32::from(c.rights & rights::CONTROL != 0);
             }
             assert_eq!(self.g.objects.held(id), (held, controls), "{id:?}");
+            // And its list of holders is every place that names it, those
+            // being deleted among them.
+            #[cfg(any(test, feature = "fake"))]
+            {
+                let list = self.g.objects.holders(id).expect("named, so there");
+                let mut listed = self.g.tree.holders(list);
+                listed.sort_unstable();
+                let tables = self.tables.iter().enumerate();
+                let swept = tables.flat_map(|(d, table)| {
+                    table.iter_all().filter(|(_, c)| c.object == id).map(move |(slot, _)| slot_place(d, slot))
+                });
+                assert_eq!(listed, swept.collect::<Vec<_>>(), "the holders of {id:?}");
+            }
         };
         // Every object something names, in a table or not.
         for place in 0..PLACES {
@@ -3502,6 +3531,7 @@ impl<H: Host> Locked<'_, '_, H> {
         self.tables[d].insert_at(slot, capability).map_err(status_of)?;
         self.g.count_capability(&capability);
         self.g.tree.insert(slot_place(d, slot), parent);
+        self.g.join_holders(slot_place(d, slot), capability.object);
         Ok(())
     }
 
@@ -4888,9 +4918,11 @@ impl<H: Host> Locked<'_, '_, H> {
                 self.g.count_capability(&capability);
             }
             if moving {
+                // Its node moves with it, and stays among the holders.
                 self.g.tree.relocate(here, slot_place(to, slot));
             } else {
                 self.g.tree.insert(slot_place(to, slot), Some(here));
+                self.g.join_holders(slot_place(to, slot), capability.object);
             }
             self.note_ports(to, capability.kind);
             landed[k] = Some(slot as u64);

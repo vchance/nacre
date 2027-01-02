@@ -185,7 +185,28 @@ fn destroying_one_object() {
     let (sub, _) = split(&mut rig, p, 20);
     made(&mut rig, p, sub, kind::REPLY, 0);
     let did = destroyed(&mut rig, p, sub);
-    row("destroying one object: places", did.places, D * S + 8);
+    // One holder: what it names, and the budget's own.
+    assert!(did.places <= 8, "destroying one object: {} places", did.places);
+}
+
+/// An object that every table is full of capabilities to: a batch a hold.
+#[test]
+fn destroying_an_object_everybody_holds() {
+    let (mut rig, p) = one();
+    let (sub, _) = split(&mut rig, p, 20);
+    let object = made(&mut rig, p, sub, kind::NOTIFICATION, 0);
+    let others = domains(&mut rig, p, B, 0);
+    let mine = rig.domain(p);
+    for &d in &others {
+        for _ in 0..S {
+            rig.scheduler.give(mine, object, d, rights::SIGNAL);
+        }
+    }
+    let id = rig.object_in(p, object).expect("made");
+    let did = destroyed(&mut rig, p, sub);
+    assert!(!rig.exists(id));
+    row("destroying an object everybody holds: places", did.places, 68);
+    rig.check();
 }
 
 /// What was derived from a deleted capability is handed to its parent, all of

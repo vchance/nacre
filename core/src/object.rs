@@ -150,6 +150,7 @@ use crate::scheduler::ThreadId;
 use crate::sync::atomic::Ordering::{AcqRel, Release};
 use crate::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, fence};
 use crate::sync::{Guard, SpinLock, rank};
+use crate::tree::Holders;
 
 /// Objects in one chunk. Fewer under loom, whose atomics are larger.
 pub const PER_CHUNK: usize = if cfg!(loom) { 8 } else { 48 };
@@ -681,6 +682,10 @@ struct Chunk<A: Arch> {
     /// Under its lock.
     next: AtomicU32,
     previous: AtomicU32,
+    /// Per place: the capabilities in tables that name the object there, those
+    /// being deleted among them (`Objects::holders`). Beside the entries, where
+    /// the page has room for it and an entry has not.
+    holders: [Holders; PER_CHUNK],
     places: [UnsafeCell<MaybeUninit<Entry<A>>>; PER_CHUNK],
 }
 
@@ -1032,6 +1037,14 @@ impl<A: Arch> Objects<A> {
         let entry = self.entry(id).expect("no such object: a stale or dead id");
         assert!(entry.references.load(Acquire) > 0, "no reference to give back");
         Handle::new(id)
+    }
+
+    /// The list of the capabilities in tables that name `id` (`Tree::join`),
+    /// being deleted or not; `None` if it is gone or dead. What the kernel
+    /// itself holds, a fault handler or a pager, is not on it.
+    pub fn holders(&self, id: ObjectId) -> Option<&Holders> {
+        self.entry(id)?;
+        Some(&self.chunk(id.index() / PER_CHUNK)?.holders[id.index() % PER_CHUNK])
     }
 
     /// How many capabilities and mappings refer to the object; 0 if it is
@@ -1918,6 +1931,8 @@ impl<A: Arch> Objects<A> {
         // SAFETY: the place is empty (its bit is clear), so nobody reads it,
         // and only a holder of the owner's lock, as the caller is, writes it.
         unsafe { (*chunk.places[slot].get()).write(entry) };
+        // Before anything can name it. The last object here left none.
+        chunk.holders[slot].clear();
         chunk.occupied.fetch_or(1 << slot, AcqRel);
         Ok(ObjectId::new(number * PER_CHUNK + slot, generation))
     }
@@ -1961,6 +1976,7 @@ impl<A: Arch> Objects<A> {
             (&raw mut (*at).owner).write(owner.unwrap_or(NO_OWNER));
             (&raw mut (*at).next).write(AtomicU32::new(NO_CHUNK));
             (&raw mut (*at).previous).write(AtomicU32::new(NO_CHUNK));
+            (&raw mut (*at).holders).write([const { Holders::new() }; PER_CHUNK]);
         }
         pool.tag(number);
         // The frame has no `Drop`; the tag holds it now.
