@@ -754,25 +754,33 @@ fn a_move_without_room_waits_for_it() {
 /// runs out of blocks, however little is free.
 #[test]
 fn chunks_in_many_leaves_and_removals_beside_a_move() {
-    let (mut steps, mut refused) = (0, 0);
-    for spare in if common::short() { vec![60, 200] } else { (20..420).step_by(40).collect() } {
-        let mut fs = fresh(4096);
-        let root = fs.root();
-        let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, "long", 12)).unwrap();
-        for at in (0..2400).step_by(50) {
-            with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(at, 50 * BLOCK))).unwrap();
-        }
-        for n in 0..40 {
-            put(&mut fs, &format!("s{n}"), &pattern(n, 3 * BLOCK)).unwrap();
-        }
-        // As large as what moves to it needs, and `spare` blocks.
+    let mut fs = fresh(4096);
+    let root = fs.root();
+    let file = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_with(t, &root, "long", 12)).unwrap();
+    for at in (0..2400).step_by(50) {
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &file, at * BLOCK as u64, &pattern(at, 50 * BLOCK))).unwrap();
+    }
+    for n in 0..40 {
+        put(&mut fs, &format!("s{n}"), &pattern(n, 3 * BLOCK)).unwrap();
+    }
+    let image = fs.into_devices().remove(0).image().to_vec();
+    let begin = |blocks: u64| {
+        let mut fs = Fs::open(MemDevice::from_image(image.clone()), OpenOptions::default()).unwrap();
         let id = fs.parts()[0].id;
-        join(&mut fs, MemDevice::new(3400 + spare), 2);
-        match fs.separate(&id) {
-            Ok(()) => {}
-            Err(Error::RoomMissing(_)) => continue,
-            Err(error) => panic!("{spare}: {error:?}"),
-        }
+        join(&mut fs, MemDevice::new(blocks), 2);
+        let begun = fs.separate(&id);
+        (fs, begun)
+    };
+    // The smallest partition that it can go to.
+    let mut least = 2000;
+    while let Err(error) = begin(least).1 {
+        let Error::RoomMissing(missing) = error else { panic!("{least}: {error:?}") };
+        least += missing;
+    }
+    let (mut steps, mut refused) = (0, 0);
+    for spare in if common::short() { vec![0, 200] } else { (0..800).step_by(40).collect::<Vec<u64>>() } {
+        let (mut fs, begun) = begin(least + spare);
+        begun.unwrap();
         let mut next = 0;
         for n in 0..40 {
             let context = format!("{spare} to spare, round {n}, {:?}, {:?}", fs.separation(), fs.info());
