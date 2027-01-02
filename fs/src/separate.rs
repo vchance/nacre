@@ -296,9 +296,9 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(moving);
         }
         // What a program changed was let in only because its checkpoint fits,
-        // with the nodes that its chunks change. Asked again when some of it is placed, the
-        // estimate may say no: so that checkpoint is made, and the step is
-        // judged by itself.
+        // with the nodes that its chunks change. Asked again when some of it is
+        // placed, the estimate may say no: so that checkpoint is made, and the
+        // step is judged by itself.
         self.checkpoint()?;
         self.one_step(slice)
     }
@@ -818,6 +818,12 @@ mod tests {
     /// A part with 4,800 blocks to move, and another whose free space is mostly
     /// single blocks, 6,000 of them: the free table has many leaves.
     fn scattered() -> Vec<Vec<u8>> {
+        scattered_on(22_000)
+    }
+
+    /// The same with a second part of `blocks`. What it has past about 18,700 is
+    /// free in one piece.
+    fn scattered_on(blocks: u64) -> Vec<Vec<u8>> {
         let mut fs = Fs::format(MemDevice::new(6800),FormatOptions { retention: Retention::NONE, ..FormatOptions::default() }).unwrap();
         let root = fs.root();
         let chunks = |fs: &mut Fs<MemDevice>, name: &str, chunks: &mut dyn Iterator<Item = u64>, byte: u8| {
@@ -843,7 +849,7 @@ mod tests {
         fs.commit(txn, Durability::Durable).unwrap();
         chunks(&mut fs, "left", &mut (0..4800), 1);
         fs.set_smallest_part(256);
-        fs.join(MemDevice::new(22000), [2; 16]).unwrap();
+        fs.join(MemDevice::new(blocks), [2; 16]).unwrap();
         chunks(&mut fs, "holes", &mut (0..12000), 2);
         chunks(&mut fs, "holes", &mut (0..12000).step_by(2), 3);
         fs.mature().unwrap();
@@ -857,7 +863,8 @@ mod tests {
     /// that runs out part of the way fails the pool.
     #[test]
     fn what_a_move_has_taken_is_asked_for_with_every_change() {
-        any_room_is_enough(&scattered(), 0..60);
+        // What moves has to go to single blocks: no large piece is free.
+        any_room_is_enough(&scattered_on(19_200), 0..60);
     }
 
     /// The same where what moves was moved here before, block by block, and now
@@ -960,7 +967,8 @@ mod tests {
             let (root, id) = (fs.root(), fs.parts()[0].id);
             fs.separate(&id).unwrap();
             while fs.leaving.pieces < 3500 {
-                assert_eq!(fs.move_some(Slice { blocks: 64, pieces: 64 }), Ok(Moving::More));
+                let before = fs.leaving.pieces;
+                assert_eq!(fs.move_some(Slice { blocks: 64, pieces: 64 }), Ok(Moving::More), "after {before} pieces");
             }
             assert!(fs.leaving.nodes > 12, "{} leaves", fs.leaving.nodes);
             // So many places for nodes and no more, if that is enough for the

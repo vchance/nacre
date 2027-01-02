@@ -44,6 +44,9 @@ pub(crate) struct Space {
     /// The entries [`Self::defer`] has added to those to be written, since
     /// the tables were last written.
     deferred: usize,
+    /// Places for a node that [`Self::alloc`] has taken, for the tests.
+    #[cfg(test)]
+    pub node_places_taken: u64,
 }
 
 impl Space {
@@ -178,6 +181,10 @@ impl Space {
         }
         self.cursor = start + count;
         self.free_blocks -= count;
+        #[cfg(test)]
+        {
+            self.node_places_taken += length / NODE_BLOCKS - (length - count) / NODE_BLOCKS;
+        }
         Some(start)
     }
 
@@ -227,6 +234,37 @@ impl Space {
             }
         }
         found >= want
+    }
+
+    /// The same, with `want` places left over after runs shorter than `size`
+    /// were taken first, or between: `blocks` in all, which take at most `most`
+    /// places away.
+    ///
+    /// They take the front of a free run. So the first place of one goes with
+    /// the block after what is no whole place, and each other place of it with
+    /// `size` blocks more: where the free space is in long runs they take
+    /// hardly more places than they fill, and where each run is one place,
+    /// perhaps one each. It is enough that the first so many runs hold it.
+    pub fn slots_beside(&self, size: u64, want: u64, blocks: u64, most: u64) -> bool {
+        let (mut found, mut spare) = (0, 0);
+        let size = size.max(1);
+        // Where there is plenty no run is looked at: each leaves less than a
+        // place unused, so there are at least so many places.
+        let unused = (self.free.len() as u64).saturating_mul(size - 1);
+        if self.open_free().saturating_sub(unused) / size >= want + most {
+            return true;
+        }
+        for (_, length) in self.from_cursor() {
+            if length < size {
+                continue;
+            }
+            found += length / size;
+            spare += size - 1 - length % size;
+            if found >= want + most.min((blocks + spare) / size) {
+                return true;
+            }
+        }
+        want + most == 0
     }
 
     /// Makes blocks free now. For blocks nothing was written to, and for
@@ -1220,5 +1258,46 @@ mod space_tests {
         }
         space.mature(6).unwrap();
         assert!(space.free.iter().eq([(10, 7), (19, 2)]));
+    }
+
+    /// Where it says there is room, every order of the short runs and the long
+    /// ones finds its places: in free runs of one place and a little more, and
+    /// in long ones.
+    #[test]
+    fn places_beside_shorter_runs_are_there_in_any_order() {
+        let mut seed = 1u64;
+        let mut dice = |sides: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % sides
+        };
+        let (mut held, mut full) = (0, 0);
+        for round in 0..30_000u64 {
+            let size = [4, 5, 8, 32][dice(4) as usize];
+            let longest = [size + 2, 2 * size, 6 * size][dice(3) as usize];
+            let mut space = Space::new(vec![0..4096]);
+            let mut at = 0;
+            for _ in 0..1 + dice(12) {
+                let length = 1 + dice(longest);
+                space.release(at, length).unwrap();
+                at += length + 1;
+            }
+            space.cursor = dice(at);
+            let long = dice(6);
+            let mut runs: Vec<u64> = (0..dice(20)).map(|_| 1 + dice(size.min(4))).collect();
+            if !space.slots_beside(size, 2 * long, runs.iter().sum(), runs.len() as u64) {
+                full += 1;
+                continue;
+            }
+            held += 1;
+            for _ in 0..long {
+                runs.insert(dice(runs.len() as u64 + 1) as usize, size);
+            }
+            for (n, &count) in runs.iter().enumerate() {
+                assert!(space.alloc(count).is_some(), "round {round}, size {size}: run {n} of {runs:?}");
+            }
+        }
+        assert!(held > 1000 && full > 1000, "{held} held, {full} did not");
     }
 }
