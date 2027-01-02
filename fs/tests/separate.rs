@@ -519,6 +519,143 @@ impl BlockDevice for Bad {
     }
 }
 
+/// What is named in steps and in pages is what the walk over everything found,
+/// whatever the steps read: each file and version of it is in the list of one
+/// that is no newer, and what is there today is said to be. The name of a file is
+/// its own here, in whatever folder it was.
+fn in_pages<D: BlockDevice>(fs: &mut Fs<D>, all: &[Unread]) -> usize {
+    use nacre_fs::unread::{Lost, Naming, PAGE};
+    let head = fs.head();
+    let file = |path: &Option<String>| path.as_ref().map(|path| path.rsplit('/').next().unwrap().to_string());
+    let mut first: Option<std::collections::BTreeMap<(u64, Option<String>), bool>> = None;
+    for nodes in [1, 2, 7, 100_000] {
+        let (mut naming, mut found, mut steps) = (Naming::default(), Vec::new(), 0);
+        loop {
+            while !fs.name_unread(&mut naming, nodes).unwrap() {
+                steps += 1;
+                assert!(naming.page().count() == 0 && steps < 1_000_000);
+            }
+            let page: Vec<Lost> = naming.page().cloned().collect();
+            assert!(page.len() <= PAGE + 1 && (page.len() >= PAGE || naming.is_last()), "{}", page.len());
+            found.extend(page);
+            if naming.is_last() {
+                break;
+            }
+            naming.next_page();
+        }
+        for lost in &found {
+            let seen = Unread { commit: if lost.now { head } else { lost.commit }, path: lost.path.clone() };
+            assert!(all.contains(&seen) && lost.path.as_ref().is_none_or(|path| !path.contains("...")), "{nodes}: {lost:?} is not lost");
+            assert!(all.iter().any(|unread| unread.commit == lost.commit && file(&unread.path) == file(&lost.path)), "{nodes}: {lost:?}");
+        }
+        for unread in all {
+            let is = |lost: &&Lost| lost.commit <= unread.commit && file(&lost.path) == file(&unread.path) && (lost.now || unread.commit != head);
+            assert!(found.iter().any(|lost| is(&lost)), "{nodes}: {unread:?} is not named");
+        }
+        // Two blocks of one file may be on two pages, and then it is named twice.
+        let mut once = std::collections::BTreeMap::new();
+        for lost in found {
+            *once.entry((lost.commit, file(&lost.path))).or_insert(false) |= lost.now;
+        }
+        println!("{} lost, {nodes} nodes in a step: {steps} steps for the last page", once.len());
+        assert!(first.get_or_insert_with(|| once.clone()) == &once, "{nodes}: {first:?}, and now {once:?}");
+    }
+    first.unwrap().len()
+}
+
+/// Many files in folders, with old versions, some moved since, and one that
+/// keeps no history. A quarter of what one part has does not read. While the names
+/// are asked for, a version goes: the search goes on.
+#[test]
+fn what_is_lost_is_named_in_pages() {
+    const FILES: u64 = 240;
+    let mut fs = fresh(3000);
+    let root = fs.root();
+    let path = |n: u64| format!("d{}/e/x{n}", n / 40);
+    with(&mut fs, Durability::Durable, |fs, t| {
+        fs.create_dir(t, &root, "moved")?;
+        for n in 0..FILES.div_ceil(40) {
+            let dir = fs.create_dir(t, &root, &format!("d{n}"))?;
+            fs.create_dir(t, &dir, "e")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    for some in 0..FILES / 40 {
+        with(&mut fs, Durability::Durable, |fs, t| {
+            let dir = fs.lookup(Some(t), &root, &format!("d{some}/e"))?;
+            (some * 40..(some + 1) * 40).try_for_each(|n| {
+                let file = fs.create_file(t, &dir, &format!("x{n}"))?;
+                fs.write(t, &file, 0, &pattern(n, 9000))
+            })
+        })
+        .unwrap();
+    }
+    let kept = with(&mut fs, Durability::Durable, |fs, t| fs.create_file_flagged(t, &root, "now", 12, FileFlags::NO_HISTORY)).unwrap();
+    for round in 0..4 {
+        with(&mut fs, Durability::Durable, |fs, t| fs.write(t, &kept, 0, &pattern(round, 20_000))).unwrap();
+        with(&mut fs, Durability::Durable, |fs, t| {
+            (round..FILES).step_by(9).try_for_each(|n| {
+                let file = fs.lookup(Some(t), &root, &path(n))?;
+                fs.write(t, &file, 0, &pattern(n + round, 9000))
+            })
+        })
+        .unwrap();
+    }
+    with(&mut fs, Durability::Durable, |fs, t| {
+        let to = fs.lookup(Some(t), &root, "moved")?;
+        (0..FILES).step_by(5).try_for_each(|n| {
+            let from = fs.lookup(Some(t), &root, &format!("d{}/e", n / 40))?;
+            fs.rename(t, &from, &format!("x{n}"), &to, &format!("x{n}"))
+        })
+    })
+    .unwrap();
+    join(&mut fs, MemDevice::new(4000), 2);
+    let runs = fs.live_runs().unwrap();
+    let chunks: Vec<_> = runs.iter().filter(|run| run.what == "chunk").collect();
+    let places: Vec<u64> = chunks.iter().step_by(4).map(|run| fs.places(run.address, run.blocks).unwrap()[0]).filter(|at| at.0 == 0).map(|at| at.1).collect();
+    assert!(places.len() > 60, "{}", places.len());
+    let id = fs.parts()[0].id;
+    fs.separate(&id).unwrap();
+    let mut devices: Vec<Bad> = fs.into_devices().into_iter().map(|inner| Bad { inner, bad: Default::default() }).collect();
+    devices[0].bad.extend(&places);
+    let mut fs = Fs::open_parts(devices, OpenOptions::default()).unwrap();
+    while fs.move_some(Slice::default()).unwrap() == Moving::More {}
+    assert_eq!(fs.separation().unwrap().unread, places.len() as u64);
+    let named = fs.unread_files().unwrap();
+    let count = in_pages(&mut fs, &named);
+    assert!(count > 3 * nacre_fs::unread::PAGE, "{count}");
+
+    // A version goes in the middle, and the newest is another one. The service
+    // asks for 16 nodes a step; here a step has a quarter of that, and the version
+    // that goes is the one that is being read, again and again.
+    let mut naming = nacre_fs::unread::Naming::default();
+    let (mut steps, mut found) = (0, Vec::new());
+    loop {
+        if fs.name_unread(&mut naming, 4).unwrap() {
+            found.extend(naming.page().cloned());
+            if naming.is_last() {
+                break;
+            }
+            naming.next_page();
+        }
+        steps += 1;
+        assert!(steps < 100_000, "it does not end: {} found, {} commits", found.len(), fs.commits().unwrap().len());
+        if steps % 40 == 0 && fs.commits().unwrap().len() > 3 {
+            let old = fs.commits().unwrap()[1].sequence;
+            fs.drop_commit(old).unwrap();
+            put(&mut fs, "other", &pattern(steps, 100)).unwrap();
+            fs.checkpoint().unwrap();
+        }
+    }
+    println!("with versions going: {} named, {steps} steps", found.len());
+    // What is there today is named all the same.
+    let head = fs.head();
+    for unread in fs.unread_files().unwrap().iter().filter(|unread| unread.commit == head) {
+        assert!(found.iter().any(|lost| lost.now && lost.path == unread.path), "{unread:?}");
+    }
+}
+
 /// Blocks that do not read are passed by, and named by the files that have them.
 /// The part leaves once those are removed, or given up, and then they read as
 /// an error and never as anything else.
@@ -560,6 +697,7 @@ fn blocks_that_do_not_read() {
             let named = fs.unread_files().unwrap();
             assert!(!named.is_empty() && named.iter().all(|unread| unread.path.as_ref().is_some_and(|path| path.starts_with('f'))), "{named:?}");
             assert!(places.iter().all(|place| named.iter().any(|unread| unread.commit == place.1)), "{places:?}, {named:?}");
+            in_pages(&mut fs, &named);
             if give_up {
                 fs.give_up_unread().unwrap();
             } else {
@@ -986,6 +1124,7 @@ fn records_that_do_not_read() {
         assert_eq!(end(&mut fs), Moving::Unread);
         let named = fs.unread_files().unwrap();
         assert!(named.contains(&Unread { commit: node.commit, path: None }) && !named.iter().any(|unread| unread.commit == head), "{named:?}");
+        in_pages(&mut fs, &named);
         if give_up {
             fs.give_up_unread().unwrap();
         } else {
