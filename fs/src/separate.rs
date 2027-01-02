@@ -274,10 +274,9 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(moving);
         }
         // What a program changed was let in only because its checkpoint fits,
-        // with the nodes that its chunks change. Asked again when some of it
-        // is placed, the estimate may say no: so that checkpoint is made, and
-        // the step is
-        // judged by itself.
+        // with the nodes that its chunks change. Asked again when some of it is
+        // placed, the estimate may say no: so that checkpoint is made, and the
+        // step is judged by itself.
         self.checkpoint()?;
         self.one_step(slice)
     }

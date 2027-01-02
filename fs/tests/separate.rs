@@ -726,7 +726,11 @@ fn a_move_without_room_waits_for_it() {
     fs.separate(&id).unwrap();
     let mut waits = 0;
     for n in 0..300 {
-        fs.pin(&format!("p{n}"), fs.head()).unwrap();
+        match fs.pin(&format!("p{n}"), fs.head()) {
+            // A pin adds, so it may not use what is kept back.
+            Ok(()) | Err(Error::NoSpace) => {}
+            Err(e) => panic!("{n}: {e:?}"),
+        }
         match with(&mut fs, Durability::Durable, |fs, t| fs.remove(t, &root, &format!("i{}", n * 7 % 300))) {
             Ok(()) | Err(Error::NoSpace) => {}
             Err(e) => panic!("{n}: {e:?}"),

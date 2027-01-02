@@ -576,6 +576,11 @@ impl Short {
         Self { whole: self.whole - other.whole, small: self.small - other.small, small_blocks: self.small_blocks - other.small_blocks }
     }
 
+    /// The blocks they take, at most.
+    const fn blocks(self) -> u64 {
+        self.whole * NODE_BLOCKS + self.small_blocks
+    }
+
     /// The most places of `size` blocks they take, in whatever order they come.
     /// Never more than there are runs.
     ///
@@ -587,8 +592,7 @@ impl Short {
         if size <= NODE_BLOCKS {
             return self.whole + self.small.min(self.whole + 1 + self.small_blocks.div_ceil(Self::WHOLE));
         }
-        let blocks = self.whole * NODE_BLOCKS + self.small_blocks;
-        (self.whole + self.small).min(1 + blocks.div_ceil(size + 1 - NODE_BLOCKS))
+        (self.whole + self.small).min(1 + self.blocks().div_ceil(size + 1 - NODE_BLOCKS))
     }
 }
 
@@ -1974,7 +1978,8 @@ impl<D: BlockDevice> Fs<D> {
     /// most one away. The allocator goes forward from where it last took, so
     /// short runs fill a place as far as they fit ([`Short::places`]) before
     /// they start on the next, and are set back to a new place at most once for
-    /// each long run between them.
+    /// each long run between them. Where the free space is in long runs they
+    /// take fewer ([`crate::store::Space::slots_beside`]).
     fn enough(&self, needs: &Needs, extra: u64) -> bool {
         let space = &self.st.space;
         let biggest = needs.biggest.max(self.dirty_biggest);
@@ -1982,14 +1987,17 @@ impl<D: BlockDevice> Fs<D> {
         let pool_runs = needs.pool_runs + self.pending_nodes();
         let unwritten = self.unwritten_blocks();
         let short = needs.short.and(self.unwritten_short());
+        let all_short = short.and(Short::nodes(pool_runs));
         space.open_free() >= needs.blocks + unwritten + extra + needs.kept_back
-            && space.slots(biggest, 2 * long + short.and(Short::nodes(pool_runs)).places(biggest) + 2)
+            && space.slots_beside(biggest, 2 * long + 2, all_short.blocks(), all_short.places(biggest))
             // What is kept back must be where nodes fit, or it is of no use
             // to the removal it is kept for.
             && (extra == 0
-                || space.slots(
+                || space.slots_beside(
                     NODE_BLOCKS,
-                    needs.long_places + self.dirty_long_places + short.places(NODE_BLOCKS) + extra.div_ceil(NODE_BLOCKS),
+                    extra.div_ceil(NODE_BLOCKS),
+                    needs.blocks + unwritten,
+                    needs.long_places + self.dirty_long_places + short.places(NODE_BLOCKS),
                 ))
     }
 
@@ -2792,8 +2800,9 @@ impl<D: BlockDevice> Fs<D> {
         }
         let nodes = self.pool_runs()? + self.pending_nodes();
         let biggest = self.dirty_biggest.max(NODE_BLOCKS);
-        let places = 2 * self.dirty_long + self.unwritten_short().and(Short::nodes(nodes)).places(biggest);
-        Ok(self.st.space.open_free() >= self.unwritten_blocks() && self.st.space.slots(biggest, places))
+        let short = self.unwritten_short().and(Short::nodes(nodes));
+        let space = &self.st.space;
+        Ok(space.open_free() >= self.unwritten_blocks() && space.slots_beside(biggest, 2 * self.dirty_long, short.blocks(), short.places(biggest)))
     }
 
     /// The node places a checkpoint may need for the pool's own tree. With no
@@ -3161,12 +3170,16 @@ mod reclaim_tests {
         let head = fs.head();
         let mut pins = 0;
         let commits = fs.commits().unwrap().len();
-        // Nearly full, and with the places left that are taken away below.
-        while fs.info().free_blocks > 200 {
-            fs.pin(&std::format!("{pins:0200}"), head).unwrap();
+        // Full but for what is kept back, which is taken away below.
+        loop {
+            match fs.pin(&std::format!("{pins:0200}"), head) {
+                Ok(()) => pins += 1,
+                Err(Error::NoSpace) => break,
+                Err(error) => panic!("{error:?}"),
+            }
             fs.checkpoint().unwrap();
-            pins += 1;
         }
+        assert!(fs.info().free_blocks < 400, "{} free", fs.info().free_blocks);
         // A copy of the pool is asked for a removal and for a file, with less
         // and less free. What was waiting is free once it is taken over, which
         // is more than a pool in use has: the rest is taken away.

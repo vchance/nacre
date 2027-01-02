@@ -666,7 +666,7 @@ fn gaps_in_a_full_pool(blocks: u64, gaps: u64, small: u64) -> Fs<MemDevice> {
 fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
     const SMALL: u64 = 128;
     let full = gaps_in_a_full_pool(4200, 400, SMALL);
-    let (mut all, mut refused) = (0, 0);
+    let (mut all, mut refused, mut early) = (0, 0, 0);
     for gone in (20..=400).step_by(if common::short() { 20 } else { 4 }) {
         let mut fs = again(&full);
         for n in 0..gone {
@@ -679,6 +679,7 @@ fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
         fs.checkpoint().unwrap();
         let context = format!("{gone} gaps, {} free", fs.info().free_blocks);
         let root = fs.root();
+        let before = fs.info().sequence;
         let mut done = 0;
         for n in 0..SMALL {
             let mut txn = fs.begin();
@@ -690,6 +691,7 @@ fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
                 Err(error) => panic!("{context}: after {done}: {error:?}"),
             }
         }
+        early += u64::from(fs.info().sequence != before);
         fs.checkpoint().unwrap_or_else(|e| panic!("{context}: the checkpoint of {done} changes: {e:?}"));
         let mut fs = again(&fs);
         let root = fs.root();
@@ -701,8 +703,10 @@ fn small_runs_in_small_places_leave_room_for_their_checkpoint() {
         all += u64::from(done == SMALL);
         refused += u64::from(done < SMALL);
     }
-    println!("{all} took all changes, {refused} refused one");
-    assert!(all > 0 && refused > 0, "{all} took all changes, {refused} refused one");
+    // Where the room does not hold them all, a checkpoint between two of them
+    // makes what the first ones replaced free, or one is refused.
+    println!("{all} took all changes, {refused} refused one, {early} made a checkpoint before the last");
+    assert!(all > early && early + refused > 0, "{all} took all changes, {refused} refused one, {early} early");
 }
 
 /// Pins, pins removed and the retention set, on a pool with hardly any room and

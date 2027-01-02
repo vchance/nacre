@@ -240,7 +240,9 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
                 Op::Checkpoint => fs.checkpoint().map(drop),
                 Op::Pin => {
                     let head = fs.head();
-                    fs.pin("all", head).and_then(|()| fs.checkpoint()).map(drop)
+                    // Without it the run is not the one that is meant.
+                    fs.pin("all", head).unwrap_or_else(|e| panic!("{context}: pin: {e:?}"));
+                    fs.checkpoint().map(drop)
                 }
                 Op::Unpin => fs.unpin("all").and_then(|()| fs.checkpoint()).map(drop),
             };
@@ -305,14 +307,15 @@ fn cut(context: &str, image: &[u8], ops: &[Op], pinned: bool) {
 }
 
 /// Removals of `names`, some durable, with a checkpoint now and then; with a
-/// pin, taken away half way.
+/// pin, made once a few have left room for it, and taken away later.
 fn removals(names: &[String], pinned: bool) -> Vec<Op> {
     let mut ops = Vec::new();
-    if pinned {
-        ops.push(Op::Pin);
-    }
     for (i, name) in names.iter().enumerate() {
-        if pinned && i == names.len() / 2 {
+        if pinned && i == names.len() / 5 {
+            ops.push(Op::Checkpoint);
+            ops.push(Op::Pin);
+        }
+        if pinned && i == names.len() * 7 / 10 {
             ops.push(Op::Unpin);
         }
         let durability = if i % 3 == 0 { Durability::Durable } else { Durability::Atomic };
