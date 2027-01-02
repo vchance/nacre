@@ -411,7 +411,7 @@ impl<H: Host> Locked<'_, '_, H> {
             let held = self.tables[d].get(mapping.slot).map(|c| c.id) == Ok(mapping.id);
             let going = self.g.domains[e].as_ref().is_none_or(|domain| domain.ending)
                 || self.refuse_dying(e).is_err()
-                || self.g.objects.owner(record.object).is_some_and(|paid| self.g.objects.doomed(paid));
+                || self.refuse_doomed(record.object).is_err();
             let step = if held && !going {
                 self.map_pages(mapping.record, mapping.kind, self.g.map_step)
             } else {

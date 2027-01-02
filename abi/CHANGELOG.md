@@ -50,6 +50,15 @@ take away, answer `GONE`, as `SEND` and `CALL` do. Before, the thread waited unt
 ever, if the thread doing it had ended and nobody called it again. A
 `REPLY_RECEIVE` refused so has not answered its caller; `REPLY` does.
 
+**Correction, 2027-01-02** (no new version; read as a correction: no status
+changes its meaning). While a budget is being destroyed, `MAP` and `MAP_INTO` of
+memory it paid for answer `GONE`. The same now holds for `MAP` and `MAP_INTO` of
+the registers of a device that one of its domains claimed, `DMA_MAP` of its
+memory, `DMA_ATTACH` with its space or function, `REGION_ATTACH` with its memory
+or endpoint, and `FAULT_HANDLER` with its endpoint. Before, who shared such an
+object could add to it again between any two steps and, with the first four, keep
+the `DESTROY` from ever ending.
+
 ## 6.0 (2026-12-31): printing needs a capability
 
 **Approved by the owner 2026-12-31:** "Printing through the kernel needs a

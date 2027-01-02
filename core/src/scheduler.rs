@@ -4525,6 +4525,23 @@ impl<H: Host> Locked<'_, '_, H> {
         }
     }
 
+    /// `GONE` if the budget that `object` goes with is being destroyed: nothing
+    /// is added to the object, no mapping, window or attachment. A step of
+    /// the `DESTROY` takes some of those away and the object only once there
+    /// are none, so whoever could add one between two steps could keep it
+    /// going for ever. A device's object sits in the kernel's memory; it goes
+    /// with the budget of the domain that made it.
+    fn refuse_doomed(&self, object: ObjectId) -> Result<(), u64> {
+        let goes_with = self.g.objects.owner(object).or_else(|| {
+            let mut devices = self.g.device_objects.iter().flatten();
+            devices.find(|(device, _)| *device == object).map(|&(_, owner)| owner)
+        });
+        match goes_with {
+            Some(budget) if self.g.objects.doomed(budget) => Err(status::GONE),
+            _ => Ok(()),
+        }
+    }
+
     /// The slot of the domain the capability in `slot` of domain `d` names, if
     /// that domain can still be changed: `GONE` if it is ending or has ended.
     ///
@@ -5095,10 +5112,7 @@ impl<H: Host> Locked<'_, '_, H> {
                 .objects
                 .get(capability.object)
                 .ok_or(status::NO_CAPABILITY)?;
-            let paid = self.g.objects.owner(capability.object);
-            if paid.is_some_and(|paid| self.g.objects.doomed(paid)) {
-                return Err(status::GONE);
-            }
+            self.refuse_doomed(capability.object)?;
             self.refuse_dying(e)?;
             let pages = object.page_count();
             let address = usize::try_from(address).map_err(|_| status::BAD_ADDRESS)?;
