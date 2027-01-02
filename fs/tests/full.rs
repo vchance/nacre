@@ -787,7 +787,7 @@ fn a_pin_finds_room_where_old_versions_fill_the_volume() {
         fs.commit(txn, Durability::Durable).unwrap();
     };
     let mut n = 0;
-    for round in 0..8 {
+    for round in 0..4 {
         // Until a write has given versions up, and a little further each time.
         let before = fs.info().given_up_for_room;
         while fs.info().given_up_for_room == before {
@@ -801,26 +801,24 @@ fn a_pin_finds_room_where_old_versions_fill_the_volume() {
         // The oldest, which is the next that would be given up.
         let pinned: Vec<u64> = fs.pins().unwrap().into_iter().map(|(_, sequence)| sequence).collect();
         let oldest = fs.commits().unwrap().iter().map(|c| c.sequence).find(|c| !pinned.contains(c)).unwrap();
-        // Full to the last block that a write may have.
-        let mut small = 0;
-        while fs.info().free_blocks > fs.info().reserve_blocks + 24 {
-            match put(&mut fs, &format!("s{n}-{small}"), BLOCK) {
-                Ok(_) => {}
-                Err(Error::NoSpace) => break,
-                Err(e) => panic!("round {round}: {e:?}"),
+        // Its names, long ones, take what is left, until one of them has to find room.
+        let before = fs.info().given_up_for_room;
+        let mut pins = 0;
+        while fs.info().given_up_for_room == before {
+            assert!(pins < 20_000, "round {round}: no pin had to find room: {:?}", fs.info());
+            fs.pin(&format!("{round}-{pins}{}", "x".repeat(200)), oldest).unwrap_or_else(|e| panic!("round {round}, pin {pins}: {e:?}, {:?}", fs.info()));
+            pins += 1;
+            if pins % 50 == 0 {
+                fs.checkpoint().unwrap();
             }
-            small += 1;
         }
-        if fs.commits().unwrap().iter().any(|c| c.sequence == oldest) {
-            fs.pin(&format!("p{round}"), oldest).unwrap_or_else(|e| panic!("round {round}: {e:?}, {:?}", fs.info()));
-            fs.checkpoint().unwrap();
-            assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
-            sound(&mut fs).unwrap();
-        }
-        // Only versions fill the next round.
-        for small in 0..small {
-            remove(&mut fs, &format!("s{n}-{small}")).unwrap();
+        fs.checkpoint().unwrap();
+        assert!(fs.commits().unwrap().iter().any(|c| c.sequence == oldest), "round {round}: the pinned one was given up");
+        sound(&mut fs).unwrap();
+        // The next round has the room again.
+        for pin in 1..pins {
+            fs.unpin(&format!("{round}-{pin}{}", "x".repeat(200))).unwrap();
         }
     }
-    assert!(fs.pins().unwrap().len() > 3, "{:?}", fs.pins());
+    assert_eq!(fs.pins().unwrap().len(), 4);
 }

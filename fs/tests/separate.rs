@@ -733,6 +733,10 @@ fn a_move_without_room_waits_for_it() {
     let missing = fs.room_to_separate(&id).unwrap().missing;
     join(&mut fs, MemDevice::new(missing + 180), 2);
     fs.separate(&id).unwrap();
+    // The leaves are on the other partition by then, and little is kept back.
+    while fs.separation().unwrap().left > 20 {
+        assert_eq!(fs.move_some(Slice { blocks: 4, pieces: 4 }).unwrap(), Moving::More);
+    }
     let mut waits = 0;
     for n in 0..FILES {
         match fs.pin(&format!("p{n}"), fs.head()) {
