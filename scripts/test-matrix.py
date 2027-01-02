@@ -7385,6 +7385,12 @@ def save_png(picture, path):
                 + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
 
+def expected_aside(text):
+    """`text` without the shell's words for a start that a desktop's test made fail on purpose, which `PANIC` takes
+    for a machine that did not come up."""
+    return text.replace("could not start it", "")
+
+
 class DeskScreen:
     """One boot of a desktop as its tests see it: typed at on the screen's keyboard, read from the serial port and from
     screen dumps. Everything raises OSError at the first thing not seen."""
@@ -7401,7 +7407,7 @@ class DeskScreen:
             found = ready()
             if found:
                 return found
-            if PANIC.search(self.output()) or self.process.poll() is not None or time.monotonic() > until:
+            if PANIC.search(expected_aside(self.output())) or self.process.poll() is not None or time.monotonic() > until:
                 raise OSError(f"no {what}")
             time.sleep(0.1)
 
@@ -7533,8 +7539,8 @@ def run_desk_windows(machine, name, log, timeout, session=None):
             process.kill()
             process.wait()
     text = log_text(log)
-    if PANIC.search(text):
-        problems.append(f"saw '{PANIC.search(text).group(0)}'")
+    if PANIC.search(expected_aside(text)):
+        problems.append(f"saw '{PANIC.search(expected_aside(text)).group(0)}'")
     if "WRONG" in text:
         problems.append("saw 'WRONG'")
     problems += [f"on the host: {p}" for p in host_check(disk)]
