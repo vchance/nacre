@@ -297,7 +297,8 @@ out one by one, before the tables grow. These are counts of steps, not times.
 | A step of a `DESTROY` that finishes a larger one, whose caller ended, 16 budgets in all | turns over threads | 14T + 24, however many budgets | 913 |
 | | turns over domains (before the mark, one more for each budget that goes: 18D + 1, 289) | D + 1 | 17 |
 | | objects looked up | 740, whatever D | 729 |
-| Every thread's own fault handler goes at once; the domain's does not receive | places | 2T x D x S | 129 025 |
+| Every thread's own fault handler goes at once; the domain's does not receive | places (before K3: 2T x D x S, 129 025) | 2, whatever D | 1 |
+| | turns over threads (before: 80 374) | 11T x T + 50T | 48 244 |
 | Any such call while a fault waits at a handler that does not receive, every table full of capabilities to receive | places (before K3: D x S + 8, 1 025) | 1 | 1 |
 | | turns over threads (before: (D - 2) x S x T + 24T, 57 928) | 7T + 6 | 454 |
 | The same with a fault in every other domain, each of which only the next domain can answer | places | 1 | 1 |

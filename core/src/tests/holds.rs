@@ -490,8 +490,10 @@ fn many_faults_lose_their_handler_at_once() {
         assert_eq!(rig.fault(t), Outcome::Blocked);
     }
     let did = destroyed(&mut rig, p, sub);
-    row("faults lose their handler: places", did.places, 1);
-    row("faults lose their handler: threads", did.threads, 12 * T * T);
+    // Those of the step of the `DESTROY` alone: the searches read none.
+    println!("hold: faults lose their handler: places: {}, at most 2", did.places);
+    assert!(did.places <= 2, "{} places", did.places);
+    row("faults lose their handler: threads", did.threads, 11 * T * T + 50 * T);
 }
 
 /// Everybody who waits on a notification is woken in the hold that destroys it.
