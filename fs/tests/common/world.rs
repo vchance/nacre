@@ -154,6 +154,8 @@ pub enum Step {
     Join,
     /// One of the parts, by this number, begins to leave, if it may.
     Separate(u8),
+    /// The same, and a change that nobody waits for comes before its first step.
+    SeparateAnd(u8, Vec<Guided>),
     /// So many steps of its move, each of so many blocks. Once it has left it
     /// is a spare partition again.
     Move(u8, u8),
@@ -166,7 +168,8 @@ pub fn step_or_parts() -> impl Strategy<Value = Step> {
     prop_oneof![
         30 => step(),
         3 => Just(Step::Join),
-        5 => any::<u8>().prop_map(Step::Separate),
+        3 => any::<u8>().prop_map(Step::Separate),
+        4 => (any::<u8>(), prop::collection::vec(any::<Guided>(), 1..5)).prop_map(|(which, ops)| Step::SeparateAnd(which, ops)),
         // Mostly a few, so that programs' changes come between any two.
         25 => (1u8..4, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
         8 => (1u8..80, 1u8..80).prop_map(|(steps, blocks)| Step::Move(steps, blocks)),
@@ -502,6 +505,11 @@ impl<D: Probe> World<D> {
                     same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
                     sound(self.fs.as_mut().unwrap()).map_err(fail)?;
                 }
+            }
+            Step::SeparateAnd(which, ops) => {
+                self.run(&Step::Separate(*which))?;
+                self.run(&Step::Busy(ops.clone(), End::Atomic))?;
+                self.run(&Step::Move(3, 20))?;
             }
             Step::Move(steps, blocks) => {
                 let slice = Slice { blocks: u64::from(*blocks), pieces: 1 + *blocks as usize / 4 };

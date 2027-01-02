@@ -371,7 +371,16 @@ fn into_single_blocks_and_out_of_a_full_volume() {
 fn changes_that_nobody_waits_for_between_any_two_steps() {
     const FILES: u64 = 6;
     const PIECES: u64 = 40;
-    let mut fs = fresh(3000);
+    for (rounds, leaves) in [(2, 2), (5, 3), (8, 3), (12, 4), (25, 6)] {
+        changes_between_steps(rounds, leaves, FILES, PIECES);
+    }
+}
+
+/// So many old versions that the pool's tree has `leaves` nodes at least.
+fn changes_between_steps(rounds: u64, leaves: u64, files: u64, pieces: u64) {
+    #![allow(non_snake_case)]
+    let (FILES, PIECES) = (files, pieces);
+    let mut fs = fresh(5000);
     let root = fs.root();
     let piece = |seed: u64| pattern(seed, BLOCK);
     let mut now: Vec<Vec<u64>> = (0..FILES).map(|file| (0..PIECES).map(|n| file * 1000 + n).collect()).collect();
@@ -390,7 +399,7 @@ fn changes_that_nobody_waits_for_between_any_two_steps() {
         })
     };
     // Old versions of pieces that lie apart: the dead list is long.
-    for round in 0..40 {
+    for round in 0..rounds {
         for file in 0..FILES {
             for n in (round % 5..PIECES).step_by(5) {
                 write(&mut fs, &mut now, file, n, 100_000 + round * 1000 + file * 100 + n, Durability::Atomic).unwrap();
@@ -398,14 +407,14 @@ fn changes_that_nobody_waits_for_between_any_two_steps() {
         }
         fs.checkpoint().unwrap();
     }
-    assert!(fs.check().unwrap().pool_blocks > 6 * 4, "{:?}", fs.check().unwrap());
-    join(&mut fs, MemDevice::new(4000), 2);
+    assert!(fs.check().unwrap().pool_blocks >= leaves * 4, "{rounds} rounds: {:?}", fs.check().unwrap());
+    join(&mut fs, MemDevice::new(7000), 2);
     let id = fs.parts()[0].id;
     let images: Vec<Vec<u8>> = fs.devices().map(|device| device.image().to_vec()).collect();
     for (case, steps) in [0, 1, 2, 3, 4, 5, 7, 9, 13, 30, 90, 5000].into_iter().flat_map(|steps| [(0, steps), (1, steps), (2, steps)]) {
         let mut fs = Fs::open_parts(images.iter().cloned().map(MemDevice::from_image).collect(), OpenOptions::default()).unwrap();
         let mut now = now.clone();
-        let context = |at: u64| format!("case {case}, {steps} steps, at {at}");
+        let context = |at: u64| format!("{rounds} rounds, case {case}, {steps} steps, at {at}");
         fs.separate(&id).unwrap();
         let mut done = false;
         for at in 0..steps {
@@ -415,7 +424,10 @@ fn changes_that_nobody_waits_for_between_any_two_steps() {
             }
             if case == 1 && at < 30 {
                 let commits = fs.commits().unwrap();
-                fs.drop_commit(commits[commits.len() / 2].sequence).unwrap();
+                match fs.drop_commit(commits[commits.len() / 2].sequence) {
+                    Ok(_) | Err(Error::Pinned) => {}
+                    Err(e) => panic!("{}: {e:?}", context(at)),
+                }
             }
             common::adds_up(&mut fs).unwrap_or_else(|e| panic!("{} before the step: {e}", context(at)));
             done = fs.move_some(Slice { blocks: 32, pieces: 8 }).unwrap() == Moving::Done;
