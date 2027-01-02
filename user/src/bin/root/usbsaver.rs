@@ -197,6 +197,15 @@ impl Reports {
 
     pub(super) fn answer_refused(&mut self, _: nacre_stick::Status) {}
 
+    /// Nothing is asked of this program about which sticks are there: the shell's question is the reader's (`usbreader.rs`), and this kernel
+    /// has no shell that asks it.
+    pub(super) fn answer_list(&mut self, _: &[nacre_stick::list::Listed]) {}
+
+    /// And so it is not looked at.
+    pub(super) fn list_wake(&self) -> u64 {
+        NEVER
+    }
+
     /// Answers the senders that are waiting, while no `usbfat` runs.
     pub(super) fn refuse(&mut self) {
         for _ in 0..LOOKS {

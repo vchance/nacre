@@ -1617,7 +1617,7 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
     let list_endpoint = create_endpoint(BUDGET).ok();
     let list = list_endpoint.and_then(|made| derive(made, SEND, 0).ok());
     // info, function, bar, stick, save, keys, network link, and the seven images (xhci, usbkbd, usbdisk, usbread, usbput, files, options).
-    // Room for every capability that can be given (info, function, bar, stick, save, list, keys, link and the seven images: 16) and four more:
+    // Room for every capability that can be given (info, function, bar, stick, save, list, keys, link and the seven images: 15) and four more:
     // whoever adds one adds to the count of this comment and to the array.
     let mut gives = [give(INFO_SLOT as u64, INFO_SLOT as u64, READ, 0); 20];
     gives[1] = give(function, wire::SUPERVISOR_FUNCTION, CONTROL, 0);
@@ -1688,8 +1688,9 @@ fn start_usb(boot: &Boot, keys: u64, network: Option<u64>) -> Result<(Option<u64
 }
 
 /// The USB supervisor has the list endpoint (`wire::SUPERVISOR_LISTS`): set at its start.
-#[cfg(not(feature = "usb-report"))]
-static LISTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+// The look of `usb-report` names it too (through `usbreader.rs`), and never sets it.
+#[allow(dead_code)]
+static LIST_ENDPOINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The shell's capability to ask which sticks are there, if the USB supervisor has an endpoint for it; `u64::MAX`: none.
 #[cfg(not(feature = "usb-report"))]
@@ -3138,7 +3139,7 @@ fn main(argument: usize) {
         // The list endpoint is this program's only where it was given: that slot is reserved, and answered on, only then.
         if argument as u64 & wire::SUPERVISOR_LISTS != 0 {
             user::slots::reserve(wire::SUPERVISOR_LIST);
-            LISTS.store(true, Relaxed);
+            LIST_ENDPOINT.store(true, Relaxed);
         }
         // Looked at before anything is made that could take the empty slot.
         if usb::keyboard_named(&boot) {

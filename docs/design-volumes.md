@@ -178,14 +178,14 @@ supervisor's own list (`nacre_stick::list`, `docs/plan-more-programs.md` 5.2):
 |---|---|
 | Waits for the one in use | `USB port 3: a stick (0781:5581) waits: one stick at a time; take PEARL-88D0 out (eject it first)`; for a FAT stick in use: `... take NACRE-4F2A out when nothing is being copied` |
 | Not used, with the reason if it is known | `... is not used: it is on a port that is not named`, `... on the keyboard's port`, `... this kernel serves no stick` |
-| Port turned off until it was empty (after an eject or faults) | `USB port 1: turned off until it was empty (after an eject or faults): take out what is in it, wait a few seconds, put the stick in again` |
+| Port turned off until it was empty (after an eject or faults) | `USB port 1: turned off until it was empty (after an eject or faults): take out what was in it, wait a few seconds, put the stick in again` |
 | Not served yet | `USB port 3: a stick (0781:5581) is not served yet` |
 
 What a line holds is what the USB supervisor already has of the device: its port, and the maker's and the product's numbers the device says of itself. **No volume
 name, label, identity or size is given for a stick that waits: none was read** (nothing is bound or opened for it, beyond today's rules), so nothing on a
 stick that waits can reach the screen or a name. The question is **one read-only call on an endpoint of the supervisor's own** (not the stick endpoint,
 which `usbread` receives on, so that it is answered while one serves), for the **shell alone** (a capability to send that no program is given), bounded at
-eight sticks and 0.3 s for each answer. Every answer is checked by the shell (`nacre_stick::list::decode`); when the supervisor does not answer (its `xhci` is
+eight sticks, 2 s for the first answer and 0.3 s for each after it. Every answer is checked by the shell (`nacre_stick::list::decode`); when the supervisor does not answer (its `xhci` is
 being started again, or there is none), `volumes` says what it knows and no more.
 
 ## 5. Aliases

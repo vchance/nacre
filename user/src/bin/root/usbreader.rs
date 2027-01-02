@@ -712,7 +712,7 @@ impl Reports {
     /// question with badge 0 is answered that there is none.
     pub(super) fn answer_list(&mut self, sticks: &[nacre_stick::list::Listed]) {
         use nacre_stick::list;
-        if !super::super::LISTS.load(core::sync::atomic::Ordering::Relaxed) {
+        if !super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) {
             return;
         }
         // The first question is taken if it is there; after an answer that is not the last the next is waited for a moment, for the shell asks at
@@ -746,7 +746,7 @@ impl Reports {
 
     /// When the list endpoint is looked at again: it is asked rarely, and by one program.
     pub(super) fn list_wake(&self) -> u64 {
-        if super::super::LISTS.load(core::sync::atomic::Ordering::Relaxed) { clock().saturating_add(LIST_LOOK_NS) } else { NEVER }
+        if super::super::LIST_ENDPOINT.load(core::sync::atomic::Ordering::Relaxed) { clock().saturating_add(LIST_LOOK_NS) } else { NEVER }
     }
 
     /// When the root task has to look again. `reader`: whether one runs.

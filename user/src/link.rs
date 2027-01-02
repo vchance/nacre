@@ -432,7 +432,12 @@ pub mod usb {
     pub const SUPERVISOR_SAVE: u64 = 5;
     /// The list endpoint, to receive on: the shell asks on it which sticks are there (`nacre_stick::list`). Only the USB supervisor receives on it.
     pub const SUPERVISOR_LIST: u64 = 40;
-    const _: () = assert!(SUPERVISOR_LIST as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES && SUPERVISOR_LIST != SUPERVISOR_NET_LINK);
+    const _: () = assert!(
+        SUPERVISOR_LIST as usize > abi::boot::IMAGE_SLOTS + abi::boot::MAX_IMAGES
+            && SUPERVISOR_LIST != SUPERVISOR_NET_LINK
+            && SUPERVISOR_LIST as usize != abi::BUDGET_SLOT
+            && SUPERVISOR_LIST as usize != abi::PRINT_SLOT
+    );
     /// In the supervisor's argument: the list endpoint is there, in [`SUPERVISOR_LIST`]. Where it is not, that slot is an ordinary one.
     pub const SUPERVISOR_LISTS: u64 = 1 << 61;
     const _: () = assert!((SUPERVISOR_SAVE as usize) < abi::boot::IMAGE_SLOTS);
