@@ -36,8 +36,8 @@ fn grown() -> Vec<u8> {
 /// Changes a field of a label block and hashes it again.
 fn relabel(block: &mut [u8], at: usize, value: &[u8]) {
     block[at..at + value.len()].copy_from_slice(value);
-    let hash: [u8; 32] = nacre_fs::blake3::hash(&block[..224]).into();
-    block[224..256].copy_from_slice(&hash);
+    let hash: [u8; 32] = nacre_fs::blake3::hash(&block[..4064]).into();
+    block[4064..].copy_from_slice(&hash);
 }
 
 /// The partition grew and the first label is gone: the second one is inside the
@@ -61,7 +61,8 @@ fn the_second_label_is_found_on_a_device_larger_than_the_pool() {
 fn content_that_looks_like_a_label_is_not_taken_for_one() {
     let mut image = grown();
     let mut made = image[1023 * BLOCK..1024 * BLOCK].to_vec();
-    relabel(&mut made, 56, &2501u64.to_le_bytes());
+    relabel(&mut made, 48, &2501u64.to_le_bytes());
+    assert_eq!(nacre_fs::format::Label::decode(&made).unwrap().blocks, 2501);
     image[2500 * BLOCK..2501 * BLOCK].copy_from_slice(&made);
     let fs = Fs::open(MemDevice::from_image(image), searching()).unwrap();
     assert_eq!(fs.info().blocks, 1024);

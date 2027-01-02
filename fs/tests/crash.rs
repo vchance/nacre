@@ -758,10 +758,12 @@ fn block_fates() -> Vec<Fate> {
 /// may have in flight together: every pair of fates of the two.
 #[test]
 fn both_root_records_in_flight_with_every_pair_of_fates() {
-    let size = formatted(512).len() as u64 / BLOCK as u64;
+    // In its own slot: a take-over writes a spare copy to another.
+    let geometry = nacre_fs::format::Geometry::new(formatted(512).len() as u64 / BLOCK as u64).unwrap();
     let is_root = |e: &Event| {
-        matches!(e, Event::Write { block, data, .. }
-            if data.len() == BLOCK && ((1..65).contains(block) || (size - 65..size - 1).contains(block)))
+        let Event::Write { block, data, .. } = e else { return false };
+        let record = nacre_fs::format::RootRecord::decode(data, true).ok().flatten();
+        record.is_some_and(|r| (0..2).any(|ring| geometry.slot(ring, r.sequence % nacre_fs::format::SLOTS) == *block))
     };
     let mut pairs = 0;
     for (name, steps) in [("everyday", everyday()), ("history", history())] {
@@ -956,6 +958,9 @@ struct Flaky {
     root_cached: bool,
     /// A write with `fua` is on the medium when it returns.
     fua: bool,
+    /// A root record written to another slot than its own goes nowhere, and
+    /// the drive says that it was done.
+    no_spare: bool,
 }
 
 impl Flaky {
@@ -1034,6 +1039,12 @@ impl BlockDevice for Flaky {
         }
         let reset = self.reset.filter(|r| r.0 == self.ops);
         self.ops += 1;
+        if let (true, Ok(Some(root))) = (self.no_spare, nacre_fs::format::RootRecord::decode(data, true)) {
+            let geometry = nacre_fs::format::Geometry::new((self.stable.len() / BLOCK) as u64).unwrap();
+            if (0..2).all(|ring| geometry.slot(ring, root.sequence % nacre_fs::format::SLOTS) != block) {
+                return Ok(());
+            }
+        }
         if reset.is_none_or(|r| r.1) {
             for (n, part) in data.chunks(BLOCK).enumerate() {
                 self.given_up.remove(&(block + n as u64));
@@ -1199,8 +1210,145 @@ impl Lineage {
     }
 }
 
-/// Six roots and more lost in a row, by restarts and rewires mixed: the root
-/// each instance writes for its opening, or its commit's own. Then one more
+/// How an instance ends: the drive is reset at an operation, which is a write
+/// or a flush.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    /// The write was not done; the flush failed, and nothing was given up.
+    Not,
+    /// The write was done; the flush failed and gave up all.
+    Done,
+    /// As `Done`, and some of what a flush had was given up.
+    Some,
+    /// As `Done`, and then the power went: some of what was not flushed is on
+    /// the medium.
+    Power,
+}
+
+/// Every two instances in a row, each ended at each of its operations (each
+/// `step`-th, and others for each way to end), in every way of [`Ending`]. After
+/// them, and after a third that says that what it found is durable, the power
+/// goes. `files` is what the two of them write, 0 for a `SYNC`. The first ends
+/// at each `first.1`-th operation from `first.0` on. Answers how many pairs
+/// there were.
+fn pairs(base: &Lineage, files: [u64; 2], first: (u64, u64), step: u64) -> Result<u64, String> {
+    let ended = |from: &Lineage, files: u64, at: u64, end: Ending| -> Result<Lineage, String> {
+        let mut run = from.clone();
+        let dice = mix(at ^ files << 32 ^ 0xe4d);
+        let (done, mask) = match end {
+            Ending::Not => (false, 0),
+            Ending::Done => (true, u64::MAX),
+            Ending::Some | Ending::Power => (true, dice),
+        };
+        run.instance(false, files, |drive| drive.reset = Some((at, done, mask)))?;
+        if matches!(end, Ending::Power) {
+            run.after_power_cut(dice | 4)?;
+            run.drive.stable = run.drive.power_cut(dice | 4);
+            run.drive.cache.clear();
+            run.drive.given_up.clear();
+        }
+        Ok(run)
+    };
+    let ends = [Ending::Not, Ending::Done, Ending::Some, Ending::Power];
+    let mut count = 0;
+    for (n, end) in (0..).zip(ends) {
+        for at in (first.0 + n % step..).step_by(first.1 as usize) {
+            let one = ended(base, files[0], at, end).map_err(|e| format!("the first, {end:?} at {at}: {e}"))?;
+            for (m, then) in (0..).zip(ends) {
+                for second in ((at + m) % step..).step_by(step as usize) {
+                    let context = |e| format!("{end:?} at {at}, {then:?} at {second}: {e}");
+                    let two = ended(&one, files[1], second, then).map_err(context)?;
+                    two.after_power_cut(1).map_err(context)?;
+                    two.after_power_cut(mix(second) | 4).map_err(context)?;
+                    let mut three = two.clone();
+                    three.instance(false, 0, |_| {}).map_err(context)?;
+                    three.after_power_cut(1).map_err(context)?;
+                    three.instance(false, 31, |_| {}).map_err(context)?;
+                    three.after_power_cut(1).map_err(context)?;
+                    count += 1;
+                    if !two.drive.gone {
+                        break;
+                    }
+                }
+            }
+            if !one.drive.gone {
+                break;
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// The engine's own run of the format note's 7.5: what `tests/rings.rs` does
+/// with root records alone, over small trees whose freed blocks are used
+/// again, and with what the files hold compared with what was confirmed.
+///
+/// `NACRE_FS_CRASH=full` takes every one. That is long, so there is a test for
+/// each case, and `NACRE_FS_PART=k/n` takes of the first openings' ends each
+/// `n`-th from `k` on: the parts from 0 to `n - 1` are together all.
+fn two_openings(doubtful: bool, fua: bool, files: [u64; 2]) {
+    let step = if Depth::chosen().random > Depth::QUICK.random {
+        1
+    } else if common::short() {
+        17
+    } else {
+        7
+    };
+    let part = std::env::var("NACRE_FS_PART").ok().map(|part| {
+        let (k, n) = part.split_once('/').expect("NACRE_FS_PART is k/n");
+        (k.parse().unwrap(), n.parse().unwrap())
+    });
+    let (k, n): (u64, u64) = part.unwrap_or((0, 1));
+    assert!(k < n, "NACRE_FS_PART is {k}/{n}");
+    let mut base = Lineage::new();
+    base.drive.fua = fua;
+    if doubtful {
+        // After an instance whose own root was given up by the drive, and is
+        // shown all the same.
+        base.instance(false, 5, |drive| drive.lose_root = Some(1)).unwrap();
+    }
+    let count = pairs(&base, files, (k * step, n * step), step).unwrap();
+    println!("{count} pairs of openings: doubtful {doubtful}, FUA {fua}, files {files:?}, part {k}/{n}");
+    assert!(count > 20, "{count}");
+}
+
+macro_rules! two_openings_in_a_row_cut_anywhere {
+    ($($name:ident: $files:expr;)*) => {
+        mod two_openings_in_a_row_cut_anywhere {
+            $(mod $name {
+                #[test]
+                fn clean() { super::super::two_openings(false, false, $files); }
+                #[test]
+                fn clean_fua() { super::super::two_openings(false, true, $files); }
+                #[test]
+                fn doubtful() { super::super::two_openings(true, false, $files); }
+                #[test]
+                fn doubtful_fua() { super::super::two_openings(true, true, $files); }
+            })*
+        }
+    };
+}
+two_openings_in_a_row_cut_anywhere! {
+    sync_sync: [0, 0];
+    sync_write: [0, 3];
+    write_sync: [9, 0];
+    write_write: [3, 31];
+}
+
+/// The same finds out a take-over that makes no spare copy: on this drive it
+/// says that it did, and nothing is there.
+#[test]
+fn a_take_over_without_its_spare_copy_is_found_out() {
+    let mut base = Lineage::new();
+    base.instance(false, 5, |drive| drive.lose_root = Some(1)).unwrap();
+    base.drive.no_spare = true;
+    let found = pairs(&base, [0, 0], (0, 1), 1);
+    println!("{found:?}");
+    assert!(found.is_err());
+}
+
+/// Six roots and more lost in a row, by restarts and rewires mixed: the spare
+/// copy each instance writes for its opening, or its commit's own. Then one more
 /// instance is reset at every write and flush in turn, and the power goes,
 /// with cached writes kept, dropped or torn.
 #[test]
@@ -1258,22 +1406,17 @@ fn roots_lost_in_a_row() {
     println!("{seeds} runs, {lost} instances lost, {cuts} power cuts");
 }
 
-/// More roots lost in a row than a ring has slots: the next one is written
-/// over the slot of the newest root on the medium. It goes to one ring, is
-/// flushed, and then to the other, so a power cut in the middle of it, or
-/// anywhere before, leaves that root or the new one.
+/// Take-overs in a row that each lose the spare copy they wrote, until every
+/// slot for one shows a copy that is not on the medium, and a few more.
 #[test]
-fn more_roots_lost_than_a_ring_holds() {
+fn more_spare_copies_lost_than_there_are_slots_for() {
     for fua in [false, true] {
         let mut run = Lineage::new();
         run.drive.fua = fua;
-        // With FUA a root that was written is on the medium, and only the
+        // With FUA a copy that was written is on the medium, and only the
         // flushes around it can be lost.
-        for n in 0..70 {
+        for n in 0..12 {
             run.instance(false, 1, |drive| drive.lose_root = Some(0)).unwrap_or_else(|e| panic!("FUA {fua}, {n}: {e}"));
-            if n < 56 {
-                continue;
-            }
             for at in 0.. {
                 let mut last = run.clone();
                 last.instance(false, 3, |drive| drive.reset = Some((at, true, 0)))

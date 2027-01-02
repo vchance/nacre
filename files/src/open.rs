@@ -50,6 +50,7 @@ impl core::fmt::Display for Refusal {
             Self::NotBlank => f.write_str("it holds data and no Nacre label"),
             Self::Unread(error) => write!(f, "it could not be read: {error:?}"),
             Self::Pool(Error::Version(version)) => write!(f, "the pool on it is of format version {version}, which this service does not serve"),
+            Self::Pool(Error::Parts) => f.write_str("the pool on it has, or had, more parts than this partition, which this service does not serve yet"),
             Self::Pool(error) => write!(f, "the pool on it does not open: {error:?}"),
         }
     }
@@ -62,6 +63,9 @@ pub enum Opened {
     Existing,
     /// Only an older root reads: opened without writing anything.
     OlderRoot,
+    /// Its rings do not say which root counts: opened without writing
+    /// anything.
+    Unsure,
     /// There was none, and the partition was blank.
     Formatted,
 }
@@ -157,6 +161,9 @@ pub enum Holds {
     /// A label without a root record, as a format that was cut leaves it, or
     /// a root record without its label.
     Traces,
+    /// A volume of a version not known here: it cannot be opened, and one that
+    /// can goes before it.
+    Unknown,
     /// A label, and a root record of the same volume.
     Volume,
 }
@@ -164,9 +171,9 @@ pub enum Holds {
 /// Looks for a volume where one of this size has its labels and its root
 /// rings. It reads them and nothing else, decides nothing about whether the
 /// volume opens, and never writes. A label or a root of a version not known
-/// here counts too: it is somebody's volume. A ring with one block that does
-/// not read counts as unread, so a volume with one in each ring shows only
-/// [`Holds::Traces`].
+/// here is somebody's volume, and is told apart. A ring with one block that
+/// does not read counts as unread, so a volume with one in each ring shows
+/// only [`Holds::Traces`].
 pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
     let Some(mut geometry) = Geometry::new(device.info().blocks) else {
         return Holds::Nothing;
@@ -174,6 +181,7 @@ pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
     let mut unread = false;
     let mut label = None;
     let mut labelled = false;
+    let mut unknown = false;
     let mut block = vec![0u8; BLOCK];
     for at in geometry.labels() {
         if device.read(at, &mut block).is_err() {
@@ -182,7 +190,8 @@ pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
         }
         match Label::decode(&block) {
             Ok(found) if label.is_none() && found.blocks <= geometry.blocks => label = Some(found),
-            Ok(_) | Err(Error::Version(_)) => labelled = true,
+            Ok(_) => labelled = true,
+            Err(Error::Version(_)) => unknown = true,
             Err(_) => {}
         }
     }
@@ -198,14 +207,19 @@ pub fn holds<D: BlockDevice>(device: &mut D) -> Holds {
             unread = true;
             continue;
         }
-        rooted |= slots.chunks_exact(BLOCK).any(|slot| match RootRecord::decode(slot, true) {
-            Ok(Some(root)) => label.is_none_or(|label| label.pool == root.pool),
-            Err(Error::Version(_)) => true,
-            _ => false,
-        });
-        if rooted {
-            break;
+        for slot in slots.chunks_exact(BLOCK) {
+            match RootRecord::decode(slot, true) {
+                Ok(Some(root)) => rooted |= label.is_none_or(|label| label.pool == root.pool),
+                // Of another version, or whole and not allowed: `Fs::open`
+                // refuses either.
+                Err(_) => unknown = true,
+                Ok(None) => {}
+            }
         }
+    }
+    // One record of such a version is enough for the volume not to open.
+    if unknown {
+        return Holds::Unknown;
     }
     match (labelled, rooted) {
         (true, true) => Holds::Volume,
@@ -240,7 +254,7 @@ enum Plan {
 fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result<Plan, Refusal> {
     match Fs::open(&mut *device, options()).map(drop) {
         Ok(()) => Ok(Plan::Open),
-        Err(Error::OlderRoot { .. }) => Ok(Plan::OpenReadOnly),
+        Err(Error::OlderRoot { .. } | Error::Unsure(_)) => Ok(Plan::OpenReadOnly),
         Err(Error::NotFormatted) => {
             may_format(format.is_some(), device)?;
             format.map(Plan::Format).ok_or(Refusal::NotOurs)
@@ -252,14 +266,16 @@ fn plan<D: BlockDevice>(device: &mut D, format: Option<FormatOptions>) -> Result
 /// Opens the pool on `device`, or formats it when [`may_format`] allows it.
 /// `format` is `None` when this way to the partition never formats.
 ///
-/// A pool whose newest root does not read is opened read-only at the newest
-/// one that does.
+/// A pool whose newest root does not read, or whose rings do not say which root
+/// counts, is opened read-only at the newest one that reads.
 pub fn open_pool<D: BlockDevice>(mut device: D, format: Option<FormatOptions>) -> Result<(Fs<D>, Opened), Refusal> {
     let (made, how) = match plan(&mut device, format)? {
         Plan::Open => (Fs::open(device, options()), Opened::Existing),
         Plan::OpenReadOnly => {
             let read_only = OpenOptions { read_only: true, ..options() };
-            (Fs::open(device, read_only), Opened::OlderRoot)
+            let made = Fs::open(device, read_only);
+            let unsure = made.as_ref().is_ok_and(|fs| fs.info().unsure.is_some());
+            (made, if unsure { Opened::Unsure } else { Opened::OlderRoot })
         }
         Plan::Format(options) => (Fs::format(device, options), Opened::Formatted),
     };

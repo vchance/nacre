@@ -438,7 +438,7 @@ impl<D: BlockDevice> Fs<D> {
     /// away. The cost is that of the difference between the commit and the
     /// commit after it, and of looking up each file that differs.
     pub(crate) fn holds_never_purge(&mut self, sequence: u64) -> Result<bool, Error> {
-        if self.features[2] & crate::format::FEATURE_FILE_FLAGS == 0 {
+        if self.vol.flags & crate::format::VOLUME_MARKED == 0 {
             return Ok(false);
         }
         let Some(&after) = self.commits.range(sequence + 1..).next() else {
@@ -500,6 +500,8 @@ impl<D: BlockDevice> Fs<D> {
         }
         let commit = key(table::COMMIT, &[VOLUME, sequence], &[]);
         going.push((commit.clone(), [&commit[..], &[0]].concat()));
+        // What is due is free only after this.
+        self.take_over()?;
         self.room_to_drop(going)?;
         self.mutate(|fs| {
             let k = fs.next();

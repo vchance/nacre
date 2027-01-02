@@ -210,6 +210,9 @@ pub struct DirEntry {
 /// The most bytes one `read` answers.
 pub const READ_MAX: usize = 16 << 20;
 
+/// What is said of a hole in a file whose record says that it has none.
+pub(crate) const LOST: &str = "a file lacks a piece of its content";
+
 fn utf8(bytes: &[u8]) -> Result<String, Error> {
     core::str::from_utf8(bytes)
         .map(Into::into)
@@ -336,6 +339,7 @@ impl<D: BlockDevice> Fs<D> {
             created: self.next(),
             changed: self.next(),
             parent: if kind == Kind::Dir { dir.object } else { 0 },
+            stored: 0,
         };
         let txn = src.txn()?;
         txn.flagged |= flags != FileFlags::NONE;
@@ -586,6 +590,17 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Whether the file has no holes, so that a chunk it lacks is damage
+    /// (format note, 6.1). Its record says so, but not to a transaction that
+    /// has changed it: the count is made anew when that commits.
+    fn whole(src: &Src<'_>, object: u64, record: &ObjectRecord) -> bool {
+        let changed = match src {
+            Src::Txn(txn) => txn.get(&object_key(object, item::RECORD, &[])).is_some(),
+            _ => false,
+        };
+        !changed && !record.inline() && record.stored == record.size
+    }
+
     fn write_at(&mut self, src: &mut Src<'_>, object: u64, record: &mut ObjectRecord, offset: u64, data: &[u8]) -> Result<(), Error> {
         let end = offset
             .checked_add(data.len() as u64)
@@ -595,6 +610,7 @@ impl<D: BlockDevice> Fs<D> {
             return Ok(());
         }
         let size = record.size.max(end);
+        let whole = Self::whole(src, object, record);
         // A file without history is never inline: its content would stay in
         // the tree nodes of older commits.
         if (record.inline() || record.size == 0) && size <= INLINE_MAX as u64 && !record.no_history() {
@@ -621,7 +637,11 @@ impl<D: BlockDevice> Fs<D> {
                 let bytes = if within == 0 && take == chunk as usize {
                     rest[..take].to_vec()
                 } else {
-                    let mut bytes = self.chunk(src, object, base, chunk)?.unwrap_or_default();
+                    let old = self.chunk(src, object, base, chunk)?;
+                    if old.is_none() && whole && base < record.size {
+                        return Err(Error::Corrupt(LOST));
+                    }
+                    let mut bytes = old.unwrap_or_default();
                     if bytes.len() > chunk as usize {
                         return Err(Error::Corrupt("a chunk is larger than its file allows"));
                     }
@@ -723,8 +743,13 @@ impl<D: BlockDevice> Fs<D> {
                         bytes.truncate((size - base) as usize);
                         src.txn()?.data(chunk_key(object, base), bytes);
                     }
+                } else if Self::whole(&src, object, &record) {
+                    return Err(Error::Corrupt(LOST));
                 }
             }
+            // The commit sets what it really is. Until then it is a number
+            // that a record of this size can have.
+            record.stored = record.stored.min(size);
         } else if record.size == 0 && size <= INLINE_MAX as u64 && !record.no_history() {
             src.txn()?.put(object_key(object, item::INLINE, &[]), alloc::vec![0; size as usize]);
             record.flags |= OBJECT_INLINE;
@@ -856,9 +881,14 @@ impl<D: BlockDevice> Fs<D> {
         let mut out = alloc::vec![0; length as usize];
         let chunk = record.chunk_size();
         let reading = Reading { chunk, end, size: record.size };
+        let whole = Self::whole(&src, file.object, &record);
         let mut base = offset / chunk * chunk;
         while base < end {
-            if let Some(bytes) = self.chunk_bytes(&mut src, file.object, base, reading)? {
+            let found = self.chunk_bytes(&mut src, file.object, base, reading)?;
+            if found.is_none() && whole {
+                return Err(Error::Corrupt(LOST));
+            }
+            if let Some(bytes) = found {
                 // The part of the stored bytes that falls in [offset, end).
                 let from = offset.max(base);
                 let to = end.min(base + bytes.len() as u64);

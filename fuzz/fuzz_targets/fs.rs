@@ -11,9 +11,13 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use nacre_fs::device::BLOCK;
-use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, VolumeRecord};
+use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, UNIT, VolumeRecord};
 use nacre_fs::model::observe;
 use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, OpenOptions, Retention, Stamp, WallClock};
+
+/// The bytes of a root record with anything in them, to the end of the first
+/// four entries of its table of parts.
+const ROOT_USED: usize = 1280;
 
 struct Base {
     image: Vec<u8>,
@@ -178,6 +182,17 @@ fuzz_target!(|data: &[u8]| {
         let n = rest.len().min(node.len());
         node[..n].copy_from_slice(&rest[..n]);
         codecs(&node);
+        // And as a label and a root record with the right hash.
+        for magic in [format::LABEL_MAGIC, *b"PearlRT\0"] {
+            let mut block = vec![0u8; BLOCK];
+            let n = rest.len().min(4052);
+            block[12..12 + n].copy_from_slice(&rest[..n]);
+            block[..8].copy_from_slice(&magic);
+            block[8..12].copy_from_slice(&format::VERSION.to_le_bytes());
+            let hash = nacre_fs::blake3::hash(&block[..4064]);
+            block[4064..].copy_from_slice(&hash);
+            codecs(&block);
+        }
         return;
     }
     // Patches: where (a kind of place, which one, an offset in it), how many
@@ -191,12 +206,12 @@ fuzz_target!(|data: &[u8]| {
         rest = tail;
         let offset = usize::from(*at_low) | usize::from(*at_high) << 8;
         let (start, span) = match place % 8 {
-            0 => (if which & 1 == 0 { 0 } else { image.len() - BLOCK }, 256),
-            1 => (base.roots[usize::from(which & 1)], 512),
+            0 => (if which & 1 == 0 { 0 } else { image.len() - BLOCK }, 128),
+            1 => (base.roots[usize::from(which & 1)], ROOT_USED),
             2 => {
                 // Both copies of the newest root alike.
-                let at = offset % 512;
-                let n = bytes.len().min(512 - at);
+                let at = offset % ROOT_USED;
+                let n = bytes.len().min(ROOT_USED - at);
                 for root in base.roots {
                     image[root + at..root + at + n].copy_from_slice(&bytes[..n]);
                 }
@@ -213,7 +228,7 @@ fuzz_target!(|data: &[u8]| {
                     base.runs.get(usize::from(*which) % base.runs.len())
                 };
                 let run = run.unwrap();
-                ((DATA_FIRST + run.address) as usize * BLOCK, run.bytes as usize)
+                ((DATA_FIRST + run.address - UNIT) as usize * BLOCK, run.bytes as usize)
             }
         };
         let at = offset % span;

@@ -392,6 +392,10 @@ enum Way {
     NextZeroAlone,
     /// The spare and the zeros under one flush.
     OneFlush,
+    /// What format version 1 did, on one part: no take-over, but a root of the
+    /// instance's own under the next number, ring A first and then ring B
+    /// (`docs/filesystem-format.md` at `2002ee88`, section 7).
+    Version1,
 }
 
 fn take_over(way: Way, parts: &mut [Part<'_, Drive>], found: &Look<Root>, at: usize) -> Result<(), DeviceError> {
@@ -431,6 +435,7 @@ fn take_over(way: Way, parts: &mut [Part<'_, Drive>], found: &Look<Root>, at: us
         }
         Way::NoFirstFlush => {}
         Way::NoZeros | Way::NextZeroAlone | Way::OneFlush => flush(parts)?,
+        Way::Version1 => unreachable!("it has no take-over"),
     }
     write(parts, &both, &[spare], Held::Root(root))?;
     if way != Way::OneFlush {
@@ -526,13 +531,29 @@ impl World {
         if root != self.told && root.sequence <= self.told.sequence {
             return Err(Lost::Told { told: self.told, found: root });
         }
-        if root.sequence > self.told.sequence + 1 {
+        // Version 1 may lose any number of roots in a row, and says so.
+        if root.sequence > self.told.sequence + 1 && way != Way::Version1 {
             return Err(Lost::Ahead { told: self.told, found: root });
         }
         if self.harmed.contains(&root) {
             return Err(Lost::Harmed(root));
         }
-        if take_over(way, &mut parts, &found, at).is_err() {
+        if way == Way::Version1 {
+            // The trees of its own first root are written before that root is,
+            // where the one it opened at says free.
+            if parts[0].dev.flush().is_err() {
+                return Ok(false);
+            }
+            self.harmed.extend(self.made.iter().filter(|other| other.sequence > root.sequence));
+            root = self.next_root(root, root.parts);
+            for ring in 0..2 {
+                let block = geometry.slot(ring, root.sequence % SLOTS);
+                let written = parts[0].dev.write(block, &root.block(), false).and_then(|()| parts[0].dev.flush());
+                if written.is_err() {
+                    return Ok(false);
+                }
+            }
+        } else if take_over(way, &mut parts, &found, at).is_err() {
             return Ok(false);
         }
         self.told = root;
@@ -559,18 +580,24 @@ impl World {
                     return Ok(true);
                 }
             }
-            let sequence = root.sequence + 1;
-            // Unlike every other one of this number that is left anywhere.
-            let others = self.made.iter().filter(|other| other.sequence == sequence);
-            let which = others.map(|other| other.which + 1).max().unwrap_or(0);
-            root = Root { sequence, which, parts: named };
-            self.made.insert(root);
+            root = self.next_root(root, named);
             if rings::write_root(&mut parts, &root, &root.block()).is_err() {
                 return Ok(true);
             }
             self.told = root;
         }
         Ok(true)
+    }
+
+    /// A root after `root`, unlike every other one of its number that is left
+    /// anywhere.
+    fn next_root(&mut self, root: Root, parts: u8) -> Root {
+        let sequence = root.sequence + 1;
+        let others = self.made.iter().filter(|other| other.sequence == sequence);
+        let which = others.map(|other| other.which + 1).max().unwrap_or(0);
+        let next = Root { sequence, which, parts };
+        self.made.insert(next);
+        next
     }
 
     /// What is still of interest, so that worlds that will go the same way are
@@ -979,6 +1006,54 @@ fn the_long_runs_find_every_wrong_take_over() {
         }
     }
     assert!(missed.is_empty(), "not found out: {missed:?}");
+}
+
+/// Format version 1, which the volumes in use when this was written have. Does
+/// it lose a confirmed root, and to what? Three questions, one part: to power
+/// cuts alone; to flushes that fail while reads go on showing what was written,
+/// which is what its document assumes; and to those after which reads show
+/// something else for a while, which it does not speak of.
+#[test]
+fn what_version_1_loses() {
+    let runs = |failures: &'static [Shows], seeds: u64| -> Result<u64, String> {
+        let mut openings = 0;
+        for number in NUMBERS {
+            let reach = Reach { stops: if common::short() { 2 } else { 3 }, failures, most: 81 };
+            openings += search(Way::Version1, whole(1, number), &[Act::Root], reach)?;
+        }
+        for seed in 0..seeds {
+            let mut state = mix(seed);
+            let mut roll = |below: u64| {
+                state = mix(state);
+                state % below
+            };
+            let mut world = whole(1, 1 + roll(130));
+            // More in a row than a ring has slots.
+            for turn in 0..90 {
+                let how = match roll(5) {
+                    0 => None,
+                    1..=3 if !failures.is_empty() => Some(How::Fail(failures[roll(failures.len() as u64) as usize])),
+                    _ => Some(How::Cut),
+                };
+                let stop = how.map(|how| Stop { at: roll(5) as usize, how });
+                openings += 1;
+                world.run(Way::Version1, &[Act::Root][..roll(2) as usize], stop).map_err(|lost| format!("seed {seed}, opening {turn}: {lost:?}"))?;
+                if how == Some(How::Cut) {
+                    world.cut_once(roll(u64::MAX));
+                }
+                world.trim();
+            }
+        }
+        Ok(openings)
+    };
+    let seeds = if common::short() { 100 } else { 10_000 };
+    let cuts = runs(&[], seeds);
+    println!("version 1, power cuts alone: {cuts:?}");
+    let shown = runs(&[Shows(0)], seeds);
+    println!("version 1, failed flushes, reads show what was written: {shown:?}");
+    let other = runs(&ALL_SHOWS, seeds);
+    println!("version 1, failed flushes, reads show anything: {other:?}");
+    assert!(cuts.is_ok() && shown.is_ok(), "{cuts:?} {shown:?}");
 }
 
 /// Seven spares in a row that were cut but arrived: every slot shows the root,

@@ -6,7 +6,7 @@
 mod common;
 
 use common::{options, pattern, with};
-use nacre_fs::device::{BATCH_BYTES, BATCH_EXTENTS};
+use nacre_fs::device::{BATCH_BYTES, BATCH_EXTENTS, Event};
 use nacre_fs::*;
 
 fn opened(fua: bool, blocks: u64) -> Fs<FaultDevice> {
@@ -14,24 +14,27 @@ fn opened(fua: bool, blocks: u64) -> Fs<FaultDevice> {
     Fs::open(FaultDevice::from_image(image).with_fua(fua), OpenOptions::default()).unwrap()
 }
 
-/// A pool whose instance has its own root.
+/// A pool that its instance has taken over.
 fn on(fua: bool, blocks: u64) -> Fs<FaultDevice> {
     let mut fs = opened(fua, blocks);
     fs.checkpoint().unwrap();
     fs
 }
 
-/// An instance's first checkpoint flushes before it writes, and writes ring A,
-/// flushes, then ring B ([`Fs::open`]).
+/// An instance takes the pool over before its first change, and once: it
+/// flushes, writes the spare copy of the root, flushes, writes the zeros and
+/// flushes (format note, 7.3).
 #[test]
-fn the_first_checkpoint_after_an_opening_writes_one_ring_and_then_the_other() {
-    for (fua, flushes_want) in [(false, 4), (true, 2)] {
+fn the_first_change_after_an_opening_takes_the_pool_over() {
+    for (fua, flushes_want) in [(false, 3), (true, 1)] {
         let mut fs = opened(fua, 1024);
+        assert!(fs.device().log().is_empty());
         change(&mut fs, "a", 1, 3000);
-        let (batches, flushes) = (fs.device().batches.0, fs.device().counts.flushes);
-        fs.checkpoint().unwrap();
-        assert_eq!(fs.device().batches.0 - batches, 3);
-        assert_eq!(fs.device().counts.flushes - flushes, flushes_want);
+        assert_eq!(fs.device().batches, (2, 18));
+        assert_eq!(fs.device().counts.flushes, flushes_want);
+        assert_eq!(fs.device().log()[0], Event::Flush);
+        change(&mut fs, "b", 1, 3000);
+        assert_eq!(fs.device().batches, (2, 18));
         assert_eq!(fs.device().overlaps, 0);
     }
 }

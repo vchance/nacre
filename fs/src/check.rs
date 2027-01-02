@@ -17,12 +17,13 @@ use crate::store::MATURE_RUNS;
 use crate::Error;
 use crate::device::{BLOCK, BlockDevice};
 use crate::format::{
-    ATTR_MAX, CommitRecord, FEATURE_FILE_FLAGS, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, Pointer, REUSE_DELAY,
-    RootRecord, SLOTS, TREE_POOL, TREE_VOLUME, VolumeRecord, chunk_offset, entry_decode, item, key_numbers,
-    name_ok, object_key_parts, table,
+    ATTR_MAX, CommitRecord, INLINE_MAX, KIND_CHUNK, Kind, Label, NODE, ObjectRecord, Pointer, REUSE_DELAY, RootRecord, SLOTS,
+    TREE_POOL, TREE_VOLUME, VOLUME_MARKED, VolumeRecord, chunk_offset, entry_decode, item, key_numbers, name_ok, object_key_parts,
+    table,
 };
 use crate::fs::{Fs, ROOT, VOLUME};
 use crate::ops::{Handle, Rights};
+use crate::rings::SPARES;
 use crate::store::Store;
 use crate::tree::{Body, Link, Tree};
 
@@ -149,12 +150,12 @@ enum Seen<'a> {
     Bad(&'a Pointer, Error),
 }
 
-fn claim(owner: &mut [u8], report: &mut CheckReport, start: u64, count: u64, who: u8, what: &str) {
-    let total = owner.len() as u64;
-    match start.checked_add(count) {
-        Some(end) if end <= total && count > 0 => {
-            for block in start..end {
-                let slot = &mut owner[block as usize];
+fn claim(owners: &mut Owners, report: &mut CheckReport, start: u64, count: u64, who: u8, what: &str) {
+    let from = start.checked_sub(owners.first).and_then(|from| usize::try_from(from).ok());
+    let run = from.zip(usize::try_from(count).ok()).and_then(|(from, count)| owners.who.get_mut(from..from.checked_add(count)?));
+    match run.filter(|run| !run.is_empty()) {
+        Some(run) => {
+            for (block, slot) in (start..).zip(run) {
                 if *slot != 0 {
                     report.fault(format!("block {block} has two owners: {what} and owner {slot}"));
                     break;
@@ -162,8 +163,14 @@ fn claim(owner: &mut [u8], report: &mut CheckReport, start: u64, count: u64, who
                 *slot = who;
             }
         }
-        _ => report.fault(format!("{what} at {start}+{count} leaves the data area")),
+        None => report.fault(format!("{what} at {start}+{count} leaves the data area")),
     }
+}
+
+/// Who owns each address of the data area, from the first: 0 nobody yet.
+struct Owners {
+    first: u64,
+    who: Vec<u8>,
 }
 
 /// Visits every node and item below `pointer`, going on past what cannot be
@@ -245,8 +252,7 @@ impl<D: BlockDevice> Fs<D> {
         self.st.forget_nodes();
         let mut report = CheckReport::default();
         let total = self.st.geo.data_blocks();
-        // Who owns each block of the data area: 0 nobody yet.
-        let mut owner = alloc::vec![0u8; total as usize];
+        let mut owner = Owners { first: self.st.geo.first, who: alloc::vec![0u8; total as usize] };
 
         // The labels. The pool opens by either.
         let mut block = alloc::vec![0u8; BLOCK];
@@ -272,23 +278,23 @@ impl<D: BlockDevice> Fs<D> {
             }
         }
         let mut root = None;
-        for slot in 0..SLOTS as usize {
-            let pair = [rings[0].get(slot).copied().flatten(), rings[1].get(slot).copied().flatten()];
-            if let [Some(a), Some(b)] = pair {
-                if a.sequence == b.sequence && a != b {
-                    report.fault(format!("the rings differ for sequence {}", a.sequence));
-                }
+        // The different records, by number: a spare copy is the same one.
+        let mut known: BTreeMap<u64, RootRecord> = BTreeMap::new();
+        for (slot, record) in rings.iter().flat_map(|ring| ring.iter().enumerate()) {
+            let Some(record) = *record else { continue };
+            // In its own slot, or where a take-over puts the spare copy.
+            let on = (slot as u64 + SLOTS - record.sequence % SLOTS) % SLOTS;
+            if on != 0 && !SPARES.contains(&on) {
+                report.fault(format!("root {} is in slot {slot}", record.sequence));
             }
-            for record in pair.into_iter().flatten() {
-                if record.sequence % SLOTS != slot as u64 {
-                    report.fault(format!("root {} is in slot {slot}", record.sequence));
-                }
-                if record.sequence > self.seq {
-                    report.fault(format!("root {} is newer than the root in use, {}", record.sequence, self.seq));
-                }
-                if record.sequence == self.seq {
-                    root = Some(record);
-                }
+            if known.insert(record.sequence, record).is_some_and(|other| other != record) {
+                report.fault(format!("the rings differ for sequence {}", record.sequence));
+            }
+            if record.sequence > self.seq {
+                report.fault(format!("root {} is newer than the root in use, {}", record.sequence, self.seq));
+            }
+            if record.sequence == self.seq {
+                root = Some(record);
             }
         }
         for (ring, found) in rings.iter().enumerate() {
@@ -402,21 +408,14 @@ impl<D: BlockDevice> Fs<D> {
             claim(&mut owner, &mut report, start, count, 1, "a free run");
             report.free_blocks += count;
         }
-        // An instance frees what is due once its own first root is flushed,
-        // and its tables say so from its next root on. So only the first root
-        // of an instance, which has another epoch than the root before it, can
-        // hold runs that are older than that. Where the root before does not
-        // read, nothing is said of their age.
-        let settled = rings
-            .iter()
-            .filter_map(|ring| ring.get((seq.wrapping_sub(1) % SLOTS) as usize).copied().flatten())
-            .any(|before| before.sequence.checked_add(1) == Some(seq) && before.epoch == root.epoch);
+        // Before a root is written, what was due at the root before it is free
+        // (format note, section 8): that one was known to be on the medium.
         let (mut overdue, mut first_overdue) = (0u64, None);
         for &(sequence, start, count) in &waiting {
             if sequence > seq {
                 report.fault(format!("a run waits since {sequence}, after the root"));
             }
-            if settled && sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
+            if sequence.checked_add(REUSE_DELAY).is_some_and(|until| until < seq) {
                 overdue += 1;
                 first_overdue.get_or_insert(sequence);
             }
@@ -559,8 +558,8 @@ impl<D: BlockDevice> Fs<D> {
                         match kind {
                             item::RECORD if rest.is_empty() => {
                                 let record = ObjectRecord::decode(v)?;
-                                if (record.no_history() || record.never_purge()) && root.features[2] & FEATURE_FILE_FLAGS == 0 {
-                                    report.fault(format!("commit {at}: object {id} is marked and the root lacks the feature flag"));
+                                if (record.no_history() || record.never_purge()) && volume.flags & VOLUME_MARKED == 0 {
+                                    report.fault(format!("commit {at}: object {id} is marked and the volume record does not say so"));
                                 }
                                 objects.records.insert(id, record);
                             }
@@ -663,9 +662,9 @@ impl<D: BlockDevice> Fs<D> {
                 volume.head_blocks, volume.dead_blocks, head_blocks, dead_blocks
             ));
         }
-        let unowned = owner.iter().filter(|&&who| who == 0).count();
+        let unowned = owner.who.iter().filter(|&&who| who == 0).count();
         if unowned != 0 {
-            let first = owner.iter().position(|&who| who == 0).unwrap_or(0);
+            let first = owner.first + owner.who.iter().position(|&who| who == 0).unwrap_or(0) as u64;
             report.fault(format!("{unowned} blocks have no owner, the first at {first}"));
         }
         Ok(report)
@@ -713,6 +712,16 @@ impl<D: BlockDevice> Fs<D> {
         for id in objects.inline.keys().chain(objects.attrs.iter()) {
             if !objects.records.contains_key(id) {
                 report.fault(format!("commit {at}: an item of object {id}, which has no record"));
+            }
+        }
+        let mut stored: BTreeMap<u64, u64> = BTreeMap::new();
+        for &(id, _, length) in &objects.chunks {
+            *stored.entry(id).or_default() += u64::from(length);
+        }
+        for (id, record) in &objects.records {
+            let sum = stored.get(id).copied().unwrap_or(0);
+            if record.stored != sum {
+                report.fault(format!("commit {at}: object {id} stores {sum} bytes and its record says {}", record.stored));
             }
         }
         for &(id, offset, length) in &objects.chunks {
@@ -781,7 +790,7 @@ impl<D: BlockDevice> Fs<D> {
                 }),
             }
         }
-        let flagged = self.features[2] & FEATURE_FILE_FLAGS != 0;
+        let flagged = self.vol.flags & VOLUME_MARKED != 0;
         let head = trees.last().filter(|tree| tree.1 == TREE_VOLUME).map(|tree| (tree.0, tree.2));
         for (commit, kind, root) in trees {
             let what = if kind == TREE_POOL { "pool node" } else { "volume node" };

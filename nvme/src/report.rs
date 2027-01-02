@@ -1112,7 +1112,7 @@ mod tests {
 
     // --- the Pearl window ---
 
-    const MAGIC: [u8; 8] = *b"NacreFS\0";
+    const MAGIC: [u8; 8] = *b"PearlLB\0";
 
     /// Stands in for `Label::decode`, which this crate does not link: a label
     /// is the magic and a 1 after it.

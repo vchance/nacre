@@ -14,11 +14,9 @@ builds. Nothing else is built.
 **Name.** The owner named the file system **Pearl**, 2026-12-21: what a
 nacre-lined shell makes. "A Pearl volume" is one formatted pool; the
 partition that holds it is a "Nacre pool partition" (type GUID in
-`docs/design-files-on-disk.md`). The crates (`fs`, `files`, `store`), the
-on-disk magic strings (`NacreFS`, `NacreRT`, `NCRN`) and the partition type
-are unchanged: the name is for documents and people. Renaming the magic
-would be a format change; it can be made at the next format version if the
-owner wants it.
+`docs/design-files-on-disk.md`). The crates (`fs`, `files`, `store`) and the
+partition type are unchanged. The label and the root record say `PearlLB` and
+`PearlRT` since format version 3; a tree node still says `NCRN`.
 The owner accepted this note on 2026-12-18 (section 27). The hostile-read
 requirement is withdrawn (12x, 2026-12-18).
 
@@ -644,8 +642,8 @@ override makes).
 durable, plus a reuse delay** (default 3 checkpoints), so that the last
 few roots stay whole even on a device that flushed late. The root an opening
 reads may be in the drive's cache only, so nothing that waits is reused until
-this instance has written a root of its own and had it flushed
-(`docs/filesystem-format.md` 8). Under rules 2 and 6 of 4.3, nothing the
+this instance has made sure of that root, by a second copy of it that it wrote
+and had flushed (the take-over, `docs/filesystem-format.md` 7.3 and 8). Under rules 2 and 6 of 4.3, nothing the
 newest root on the medium names is then written over, however many roots in a
 row were lost before it.
 

@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn a_label_is_the_magic_at_the_start_of_a_block() {
-        let magic = *b"NacreFS\0";
+        let magic = *b"PearlLB\0";
         let mut block = [0u8; 4096];
         assert!(!holds_label(&block, &magic));
         block[..8].copy_from_slice(&magic);

@@ -1,13 +1,12 @@
 # The file system's on-disk format, version 3
 
-Status: **proposed**, 2027-01-02: stage S1 of `docs/design-strands.md`, to be
-read before the code. **Until that code is merged, what runs is version 1**, whose text is
+Status: accepted by the owner, and **built for volumes of one part** (stage S1 of
+`docs/design-strands.md`). The text of version 1 is
 `git show 2002ee88:docs/filesystem-format.md`.
 
 It is the one format of every volume and takes the place of versions 1 and 2.
-Nothing will read those any more, and nothing converts them. Once the code is
-there, the crate `nacre-fs` (`fs/`) is this document as code, and the two must
-not differ. The format carries the `EXPERIMENTAL` flag: it may change without
+Nothing reads those any more, and nothing converts them. The crate `nacre-fs`
+(`fs/`) is this document as code, and the two must not differ. The format carries the `EXPERIMENTAL` flag: it may change without
 migration until the owner declares a version stable.
 
 **What is new against version 1:**
@@ -98,7 +97,7 @@ both copies. One block, hashed whole.
 | 8 | 4 | format version: 3 |
 | 12 | 4 | flags: bit 0 `EXPERIMENTAL` |
 | 16 | 16 | pool identifier (random, given by the caller) |
-| 32 | 16 | this part's identifier (random, given by the caller; not zero) |
+| 32 | 16 | this part's identifier, not zero. Of a new pool's first part: the first 16 bytes of the BLAKE3 of `the first part of pool ` (with the space) and the pool identifier. Of a part that joins: random, given by the caller |
 | 48 | 8 | size of the part in blocks, `N` |
 | 56 | 4 | block size: 4096 |
 | 60 | 4 | node size: 16384 |
@@ -256,7 +255,7 @@ that a checkpoint replaces goes to table 6.
 
 | Offset | Size | Field |
 |---|---|---|
-| 0 | 4 | flags: none defined |
+| 0 | 4 | flags: bit 0 `MARKED`: a kept commit has, or had, a file with a mark (6.1). Never taken away |
 | 4 | 4 | reserved |
 | 8 | 8 | object id of the root directory: 1 |
 | 16 | 8 | next object id |
@@ -424,10 +423,11 @@ Rules:
   a missing chunk, and the tail of a chunk stored short.
 - **A lost chunk is not such a hole** (`docs/review-filesystem-f3.md` F-27).
   `stored` equals the sum over the items, and is never above the size. The
-  checker and the scrub compare it in every kept commit. Where `stored` equals
-  the size the file has no holes, so a read that meets one answers damage and not
-  zeros. In a file that does have holes a read cannot tell; the checker and the
-  scrub can.
+  checker compares it in every kept commit. (The scrub does not: it reads each
+  node once, however many commits share it, and so never has one commit's items
+  together.) Where `stored` equals the size the file has no holes, so a read that
+  meets one answers damage and not zeros, and so does a write to a part of that
+  chunk. In a file that does have holes a read cannot tell; the checker can.
 - A directory entry names an object whose record exists and has the kind the
   entry says. A file's link count is the number of entries that name it. A
   directory other than the root is named by exactly one entry, in the
@@ -587,7 +587,7 @@ in at least one slot. `h` is the highest sequence number that has a complete rec
 
 | | Found | How it came about | What opens |
 |---|---|---|---|
-| 1 | A label or a record of a version not known | A newer Nacre | Refused. An older record does not say what the pool is now |
+| 1 | A label or a record of a version not known; or a record of this pool whose hash is right and that section 13 refuses | A newer Nacre | Refused. An older record does not say what the pool is now |
 | 2 | Two parts with one identifier | A copy | Refused |
 | 3 | Every slot of every part is zero | A format that was cut | No pool; 7.6 |
 | 4 | No record in any slot | Damage | Refused |
@@ -1282,7 +1282,8 @@ code.
     table by boot (section 5.3).
 21. **There are no feature flags.** One version number says everything. While the
     format is experimental a change is a new number, and earlier ones are not
-    read. Flags can come with the first version that is called stable: the label,
+    read. (`MARKED` in the volume record is not one: it tells a reader of this
+    version what to look for.) Flags can come with the first version that is called stable: the label,
     the root record and the volume record have the room.
 
 ## 13. What a reader must refuse
@@ -1297,7 +1298,9 @@ code.
   - with a gap, an unknown state, an identifier that is zero or there twice;
   - with first addresses that are not rising multiples of `UNIT`, or one of 0;
   - with a part that leaves no unused address before the next part, or before the
-    record's next first address; or with fewer than 126 data blocks;
+    record's next first address; or with fewer than 126 data blocks; or that ends
+    at 2^62 or after it;
+  - with a part that holds more blocks than it has;
   - with no part in use, more than one that is not in use, or more than four;
   - whose data blocks for a part are not what its label says.
 - A pointer with an unknown hash algorithm, compression, kind or encryption; with

@@ -3,8 +3,7 @@
 //!
 //! It knows nothing of trees, labels or what a record holds beyond its number
 //! and the parts it names, so the tests of 7.5 (`fs/tests/rings.rs`) can run it
-//! over thousands of cut and failed openings. The engine does not use it yet:
-//! it comes with the format's version 3.
+//! over thousands of cut and failed openings.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,7 +16,7 @@ pub type PartId = [u8; 16];
 
 /// How far from its own slot a spare copy of a record may lie: these many
 /// slots on, and not one on, which is the next root's.
-const SPARES: core::ops::RangeInclusive<u64> = 2..=8;
+pub(crate) const SPARES: core::ops::RangeInclusive<u64> = 2..=8;
 /// The slots after a record's own that a take-over clears, but for its spare:
 /// where the next record can be, in its own slot or as a spare.
 const CLEARED: core::ops::RangeInclusive<u64> = 1..=9;
@@ -43,6 +42,9 @@ pub enum Slot<R> {
     Record(R),
     /// A record of a version this code does not know.
     Version(u32),
+    /// A whole record of this pool that says what this code does not allow: a
+    /// later Nacre's, as far as anybody can tell.
+    Refused,
     /// Neither: torn, or something else's.
     Other,
 }
@@ -74,6 +76,7 @@ pub struct Look<R> {
     /// For each part its two rings.
     rings: Vec<[Vec<Mark>; 2]>,
     version: Option<u32>,
+    refused: bool,
     unread: Option<DeviceError>,
 }
 
@@ -97,6 +100,9 @@ pub enum Why {
 pub enum Verdict {
     /// A record of a version this code does not know.
     Version(u32),
+    /// A whole record that this code does not allow. An older one does not say
+    /// what the pool is now.
+    Refused,
     /// Two of the parts have one identifier.
     Copies,
     /// Every slot is zero: a format that was cut.
@@ -122,6 +128,7 @@ pub fn look<D: BlockDevice, R: Record>(parts: &mut [Part<'_, D>], decode: &mut d
         parts: parts.iter().map(|part| part.id).collect(),
         rings: Vec::new(),
         version: None,
+        refused: false,
         unread: None,
     };
     let mut slots = vec![0u8; SLOTS as usize * BLOCK];
@@ -159,6 +166,10 @@ impl<R: Record> Look<R> {
             Slot::Record(record) => record,
             Slot::Version(version) => {
                 self.version.get_or_insert(version);
+                return Mark::Other;
+            }
+            Slot::Refused => {
+                self.refused = true;
                 return Mark::Other;
             }
             Slot::Other => return Mark::Other,
@@ -223,6 +234,9 @@ impl<R: Record> Look<R> {
     pub fn verdict(&self) -> Verdict {
         if let Some(version) = self.version {
             return Verdict::Version(version);
+        }
+        if self.refused {
+            return Verdict::Refused;
         }
         if self.parts.iter().enumerate().any(|(n, part)| self.parts[..n].contains(part)) {
             return Verdict::Copies;

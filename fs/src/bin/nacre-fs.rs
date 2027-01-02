@@ -88,7 +88,14 @@ fn warn_older_root(fs: &Fs<FileDevice>) -> bool {
             info.sequence
         );
     }
-    info.rolled_back_from.is_some()
+    if let Some(why) = info.unsure {
+        println!(
+            "WARNING: the root records do not say for sure which is the last ({why:?}); this is root {}, the newest that reads. \
+             The pool opens read-only.",
+            info.sequence
+        );
+    }
+    info.rolled_back_from.is_some() || info.unsure.is_some()
 }
 
 /// The root now, or at `@commit` if the arguments have one.
@@ -380,14 +387,26 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         "rollback" => {
             let fs = open(image)?;
             let info = fs.info();
-            let Some(newest) = info.rolled_back_from else {
-                println!("root {} is the newest and it reads: nothing to do", info.sequence);
-                return Ok(true);
+            let why = match (info.rolled_back_from, info.unsure) {
+                (None, None) => {
+                    println!("root {} is the newest and it reads: nothing to do", info.sequence);
+                    return Ok(true);
+                }
+                (Some(newest), None) => format!("root {newest} is the newest and its trees do not read"),
+                (_, Some(why)) => format!("the root records do not say for sure which is the last ({why:?})"),
             };
+            let newest = info.rolled_back_from.unwrap_or(info.sequence);
             drop(fs);
+            if info.unsure == Some(nacre_fs::rings::Why::TwoNewest) {
+                println!(
+                    "{why}: there are two different newest ones, as when two copies of a drive were both written to and then mixed. \
+                     Nothing was changed, and `rollback` cannot choose between them. The pool can be read (info, ls, export)."
+                );
+                return Ok(false);
+            }
             if !rest.iter().any(|a| a == "--allow-rollback") {
                 println!(
-                    "root {newest} is the newest and its trees do not read; root {} reads. Nothing was changed. \
+                    "{why}; root {} reads. Nothing was changed. \
                      Going on from root {} gives up every change made after it. Look first (info, check, ls @commit, export); \
                      then run `rollback {image} --allow-rollback`.",
                     info.sequence, info.sequence

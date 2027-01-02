@@ -938,9 +938,9 @@ fn serve_disk_range(instance: u32) -> Error {
     // pool is opened on top of it (`docs/design-restart.md` 5.4). The first
     // start of this role (instance 1) does none. No answer rests on either:
     // a flush cannot tell whether an earlier one that failed gave writes up,
-    // so the engine writes and flushes a root of its own before anything is
-    // said to be durable (`nacre_fs::Fs::open`). A drive that takes no writes
-    // is sent none, and no root either: nothing is answered as durable.
+    // so the engine makes sure of the root it read before anything is said to
+    // be durable (`nacre_fs::Fs::open`). A drive that takes no writes is sent
+    // none, and no root either: nothing is answered as durable.
     if instance >= 2 && device.flush && !device.read_only {
         match device.flush() {
             Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),
@@ -1412,6 +1412,9 @@ fn run_service<D: Rewirable>(
     }
     if how == Opened::OlderRoot {
         println!("files: the newest root does not read; opened READ-ONLY at an older one");
+    }
+    if let Some(why) = fs.info().unsure {
+        println!("files: the partition does not say for sure which state is the last ({why:?}); opened READ-ONLY at the newest that reads");
     }
     let Some(service) = Service::new(fs, Config::F3).with_instance(instance) else {
         println!("files: WRONG, instance {instance} is past the limit");

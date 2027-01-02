@@ -6361,7 +6361,7 @@ def run_zero(machine, name, log, timeout):
     command = on_disk(machine, disk)
     texts, problems = [], []
     window = (layout.first, layout.first + layout.count - 1)
-    magic = b"NacreFS\0"
+    magic = b"PearlLB\0"
 
     def boot(step, expect, fill="old", partition=None, label_at=None, zeroed=False):
         make_disk(disk, layout, fill=fill, partition=partition)
@@ -6396,6 +6396,7 @@ def run_zero(machine, name, log, timeout):
         f"nvz: window: {layout.count} blocks of 512 bytes from LBA {layout.first} (32 MiB)",
         "nvz: partition table: both GPTs agree, and the one Nacre partition is the window",
         "nvz: no Pearl label at either end of the window",
+        "nvz: a volume from before format version 3 is not known as one, and is zeroed like anything else",
         f"nvz: zeroed {layout.count} of {layout.count} blocks",
         f"nvz: verified {layout.count} of {layout.count} blocks",
         "nvz: flushed, and every block of the window read back as zero",
@@ -16969,12 +16970,12 @@ def full_nvme_works(boot):
             raise OSError(f"'{line}' did not say {expected!r}: {said[-600:]!r}")
 
 
-def one_own_root(before, after):
-    """What is wrong unless the drive `after` differs from `before` by one
-    checkpoint of an unchanged pool in the Nacre partition: the two slots of
-    the next root (docs/filesystem-format.md 2 and 4) and the node of its pool
-    tree."""
-    block, node = 4096, 4
+def only_taken_over(before, after):
+    """What is wrong unless the drive `after` differs from `before` by what an
+    opening of an unchanged pool writes when it is asked to make it durable
+    (docs/filesystem-format.md 7.3): a spare copy of the newest root, and zeros
+    in the slots after it, in both rings."""
+    block = 4096
     first, end = POOL_FIRST * 512, (POOL_FIRST + POOL_SECTORS) * 512
     if before[:first] != after[:first] or before[end:] != after[end:]:
         return ["THE DRIVE CHANGED outside the Nacre partition"]
@@ -16984,21 +16985,21 @@ def one_own_root(before, after):
         return data[first + n * block:first + (n + 1) * block]
 
     def sequence(record):
-        return struct.unpack_from("<Q", record, 56)[0] if record.startswith(b"NacreRT\0") else None
+        return struct.unpack_from("<Q", record, 32)[0] if record.startswith(b"PearlRT\0") else None
 
     newest = max(filter(None, (sequence(at(before, n)) for n in range(1, 65))), default=None)
     if newest is None:
         return ["no root on the drive before the boot"]
-    slots = {1 + (newest + 1) % 64, blocks - 65 + (newest + 1) % 64}
+    rings = (1, blocks - 65)
+    slots = {ring + (newest + on) % 64 for ring in rings for on in range(1, 10)}
     changed = {n for n in range(blocks) if at(before, n) != at(after, n)}
-    records = {at(after, n) for n in slots}
-    record = records.pop()
-    if records or sequence(record) != newest + 1 or not slots <= changed:
-        return [f"THE DRIVE CHANGED, and not by root {newest + 1} in both rings: blocks {sorted(changed)[:12]}"]
-    address, length = struct.unpack_from("<QI", record, 72)
-    tree = set(range(65 + address, 65 + address + (length + block - 1) // block))
-    if length > node * block or 65 + address not in changed or not changed - slots <= tree:
-        return [f"THE DRIVE CHANGED beside root {newest + 1} and its tree: blocks {sorted(changed - slots)[:12]}"]
+    if not changed <= slots:
+        return [f"THE DRIVE CHANGED beside the slots after root {newest}: blocks {sorted(changed - slots)[:12]}"]
+    record = at(before, 1 + newest % 64)
+    for ring in rings:
+        left = [at(after, ring + (newest + on) % 64) for on in range(1, 10)]
+        if left.count(record) != 1 or left.count(bytes(block)) != 8:
+            return [f"the slots after root {newest} do not hold one copy of it and zeros"]
     return []
 
 
@@ -17130,12 +17131,12 @@ def run_full_nvme(machine, name, log, timeout):
 
             boot(case, kind, [nvme], script)
             # Before the mute, the first instance of the file service was
-            # asked to make its opening durable, which is one root of its own
-            # (docs/filesystem-format.md 7). After it, nothing.
+            # asked to make its opening durable, which writes root slots alone
+            # (docs/filesystem-format.md 7.3). After it, nothing.
             if not muted:
                 problems.append("the mute was not seen")
             else:
-                problems += one_own_root(before, muted[0])
+                problems += only_taken_over(before, muted[0])
                 if image(disk) != muted[0]:
                     problems.append("THE DRIVE CHANGED after the mute")
         elif case == "typo":

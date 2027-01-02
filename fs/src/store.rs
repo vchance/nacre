@@ -5,6 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::Error;
 use crate::blake3;
@@ -21,7 +22,8 @@ pub(crate) const MATURE_RUNS: usize = 16 << 10;
 /// tree.
 #[derive(Default)]
 pub(crate) struct Space {
-    pub total: u64,
+    /// The addresses there are.
+    addresses: Range<u64>,
     free: Runs,
     pub free_blocks: u64,
     /// By the sequence number they have waited since.
@@ -38,16 +40,16 @@ pub(crate) struct Space {
 }
 
 impl Space {
-    pub fn new(total: u64) -> Self {
+    pub fn new(addresses: Range<u64>) -> Self {
         Self {
-            total,
+            addresses,
             ..Self::default()
         }
     }
 
     fn in_range(&self, start: u64, count: u64) -> Result<u64, Error> {
         match start.checked_add(count) {
-            Some(end) if count > 0 && end <= self.total => Ok(end),
+            Some(end) if count > 0 && start >= self.addresses.start && end <= self.addresses.end => Ok(end),
             _ => Err(Error::Corrupt("block run outside the data area")),
         }
     }
@@ -165,6 +167,7 @@ impl Space {
     }
 
     /// The blocks of the runs that have waited since `upto` or earlier.
+    #[cfg(test)]
     pub fn due(&self, upto: u64) -> u64 {
         self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).map(|(_, count)| count).sum()
     }
@@ -175,6 +178,7 @@ impl Space {
     }
 
     /// How many runs have waited since `upto` or earlier.
+    #[cfg(test)]
     pub fn due_runs(&self, upto: u64) -> usize {
         self.waiting.range(..=upto).map(|(_, runs)| runs.len()).sum()
     }
@@ -513,7 +517,7 @@ impl<D: BlockDevice> Store<D> {
         Self {
             dev,
             geo,
-            space: Space::new(geo.data_blocks()),
+            space: Space::new(geo.addresses()),
             cache: Default::default(),
             cached: [0; 2],
             cache_limit: CACHE_BYTES_ROOMY,
@@ -529,20 +533,23 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// Where the device has the `blocks` blocks from `address` on; `None` if
+    /// they are not all addresses of the part, or none.
+    fn place(&self, address: u64, blocks: u64) -> Option<u64> {
+        let part = self.geo.addresses();
+        let end = address.checked_add(blocks)?;
+        (blocks > 0 && address >= part.start && end <= part.end).then(|| self.geo.device_block(address))
+    }
+
     /// Reads and verifies the run a pointer names. Never returns bytes that
     /// failed their hash.
     pub fn read_run(&mut self, pointer: &Pointer) -> Result<Vec<u8>, Error> {
         let blocks = pointer.blocks();
-        match pointer.address.checked_add(blocks) {
-            Some(end) if end <= self.geo.data_blocks() && blocks > 0 => {}
-            _ => return Err(Error::Corrupt("pointer outside the data area")),
-        }
+        let at = self.place(pointer.address, blocks).ok_or(Error::Corrupt("pointer outside the data area"))?;
         self.reads += 1;
-        self.drain_if_queued(self.geo.device_block(pointer.address), blocks)?;
+        self.drain_if_queued(at, blocks)?;
         let mut bytes = vec![0; blocks as usize * BLOCK];
-        self.dev
-            .read(self.geo.device_block(pointer.address), &mut bytes)
-            .map_err(Error::Device)?;
+        self.dev.read(at, &mut bytes).map_err(Error::Device)?;
         bytes.truncate(pointer.length as usize);
         if self.verify && blake3::hash(&bytes) != pointer.hash {
             return Err(Error::Mismatch(pointer.address));
@@ -635,16 +642,16 @@ impl<D: BlockDevice> Store<D> {
     fn read_ahead(&mut self, spot: Spot, pointer: &Pointer, next: &[(u64, Pointer)]) -> Result<Option<Arc<[u8]>>, Error> {
         let whole: Vec<(u64, &Pointer)> =
             core::iter::once((spot.offset, pointer)).chain(next.iter().map(|(offset, p)| (*offset, p))).collect();
+        let mut places = Vec::with_capacity(whole.len());
         for (_, p) in &whole {
-            match p.address.checked_add(p.blocks()) {
-                Some(end) if end <= self.geo.data_blocks() && p.blocks() > 0 && p.length as usize <= RUN_KEPT => {}
-                _ => return Ok(None),
-            }
-            self.drain_if_queued(self.geo.device_block(p.address), p.blocks())?;
+            let Some(at) = self.place(p.address, p.blocks()).filter(|_| p.length as usize <= RUN_KEPT) else {
+                return Ok(None);
+            };
+            self.drain_if_queued(at, p.blocks())?;
+            places.push(at);
         }
         let mut buffers: Vec<Vec<u8>> = whole.iter().map(|(_, p)| vec![0; p.blocks() as usize * BLOCK]).collect();
-        let mut extents: Vec<(u64, &mut [u8])> =
-            whole.iter().zip(&mut buffers).map(|((_, p), b)| (self.geo.device_block(p.address), &mut b[..])).collect();
+        let mut extents: Vec<(u64, &mut [u8])> = places.into_iter().zip(&mut buffers).map(|(at, b)| (at, &mut b[..])).collect();
         match self.dev.read_many(&mut extents) {
             Ok(()) => {}
             Err(error) => {
@@ -723,16 +730,12 @@ impl<D: BlockDevice> Store<D> {
     /// returns their hash.
     pub fn write_run(&mut self, address: u64, bytes: &[u8]) -> Result<Hash, Error> {
         let blocks = (bytes.len() as u64).div_ceil(BLOCK as u64);
-        match address.checked_add(blocks) {
-            Some(end) if end <= self.geo.data_blocks() => {}
-            _ => return Err(Error::Corrupt("write outside the data area")),
-        }
-        self.forget_node(address);
-        self.forget_run();
         if blocks == 0 {
             return Ok(blake3::hash(bytes));
         }
-        let block = self.geo.device_block(address);
+        let block = self.place(address, blocks).ok_or(Error::Corrupt("write outside the data area"))?;
+        self.forget_node(address);
+        self.forget_run();
         let mut data = bytes.to_vec();
         data.resize(blocks as usize * BLOCK, 0);
         // No two queued writes name one block: a block freed and reused within
@@ -814,6 +817,7 @@ mod plain;
 mod tests {
     use super::*;
     use crate::device::FaultDevice;
+    use crate::format::UNIT;
 
     fn store() -> Store<FaultDevice> {
         let geo = Geometry::new(1024).unwrap();
@@ -823,27 +827,43 @@ mod tests {
     #[test]
     fn two_queued_writes_to_one_block_are_refused() {
         let mut st = store();
-        st.write_run(10, &[1; 8192]).unwrap();
+        st.write_run(UNIT + 10, &[1; 8192]).unwrap();
         // The same, inside it, over its end, over its start.
         for at in [10, 11, 9] {
-            let why = st.write_run(at, &[2; 8192]);
+            let why = st.write_run(UNIT + at, &[2; 8192]);
             assert!(matches!(why, Err(Error::Internal("two queued writes overlap"))), "{at}: {why:?}");
         }
         // Next to it, either side.
-        st.write_run(12, &[3; 4096]).unwrap();
-        st.write_run(9, &[3; 4096]).unwrap();
+        st.write_run(UNIT + 12, &[3; 4096]).unwrap();
+        st.write_run(UNIT + 9, &[3; 4096]).unwrap();
         assert_eq!(st.dev.batches, (0, 0), "nothing has gone out");
         st.drain().unwrap();
         assert_eq!(st.dev.batches, (1, 3));
         // After a drain the block may be written again (the device was asked).
-        st.write_run(10, &[4; 4096]).unwrap();
+        st.write_run(UNIT + 10, &[4; 4096]).unwrap();
+    }
+
+    /// Neither read nor written, whatever a pointer says.
+    #[test]
+    fn what_lies_outside_the_part_is_refused() {
+        let mut st = store();
+        let end = st.geo.addresses().end;
+        for (address, blocks) in [(0, 1), (UNIT - 1, 1), (UNIT - 1, 2), (end - 1, 2), (end, 1), (u64::MAX, 1)] {
+            let wrote = st.write_run(address, &vec![1; blocks * BLOCK]);
+            assert!(matches!(wrote, Err(Error::Corrupt(_))), "{address}: {wrote:?}");
+            let pointer =
+                Pointer { address, length: (blocks * BLOCK) as u32, hash: [0; 32], birth: 1, kind: crate::format::KIND_CHUNK, level: 0 };
+            assert!(matches!(st.read_run(&pointer), Err(Error::Corrupt(_))), "{address}");
+        }
+        st.write_run(UNIT, &[1; 4096]).unwrap();
+        st.write_run(end - 1, &[1; 4096]).unwrap();
     }
 
     #[test]
     fn a_read_of_a_queued_block_goes_after_the_write() {
         let mut st = store();
-        let hash = st.write_run(20, &[7; 4096]).unwrap();
-        let pointer = Pointer { address: 20, length: 4096, hash, birth: 1, kind: crate::format::KIND_CHUNK, level: 0 };
+        let hash = st.write_run(UNIT + 20, &[7; 4096]).unwrap();
+        let pointer = Pointer { address: UNIT + 20, length: 4096, hash, birth: 1, kind: crate::format::KIND_CHUNK, level: 0 };
         assert_eq!(st.read_run(&pointer).unwrap(), vec![7; 4096]);
         assert_eq!(st.dev.batches.0, 1);
     }
@@ -851,11 +871,11 @@ mod tests {
     #[test]
     fn a_flush_goes_after_every_queued_write_and_a_discarded_queue_never_goes() {
         let mut st = store();
-        st.write_run(30, &[1; 4096]).unwrap();
+        st.write_run(UNIT + 30, &[1; 4096]).unwrap();
         st.sync().unwrap();
         let log = st.dev.log().to_vec();
         assert!(matches!(log[0], crate::device::Event::Write { .. }) && log[1] == crate::device::Event::Flush);
-        st.write_run(40, &[1; 4096]).unwrap();
+        st.write_run(UNIT + 40, &[1; 4096]).unwrap();
         st.discard();
         st.sync().unwrap();
         assert_eq!(st.dev.log().len(), 3, "only the flush");
@@ -865,12 +885,12 @@ mod tests {
     fn the_batch_limits_drain() {
         let mut st = store();
         for i in 0..BATCH_EXTENTS as u64 {
-            st.write_run(100 + 2 * i, &[1; 4096]).unwrap();
+            st.write_run(UNIT + 100 + 2 * i,&[1; 4096]).unwrap();
         }
         assert_eq!(st.dev.batches, (1, BATCH_EXTENTS as u64), "the 64th extent sends the batch");
         let big = vec![1; st.dev.batch_bytes() / 2 + 4096];
-        st.write_run(500, &big).unwrap();
-        st.write_run(700, &big).unwrap();
+        st.write_run(UNIT + 300, &big).unwrap();
+        st.write_run(UNIT + 500, &big).unwrap();
         assert_eq!(st.dev.batches.0, 2, "a write that would overfill sends what is queued first");
     }
 }
@@ -881,7 +901,7 @@ mod space_tests {
 
     #[test]
     fn runs_of_one_checkpoint_that_adjoin_become_one() {
-        let mut space = Space::new(100);
+        let mut space = Space::new(0..100);
         for (start, count) in [(10, 2), (14, 2), (12, 2), (20, 1), (19, 1)] {
             space.defer(5, start, count).unwrap();
         }
