@@ -1138,6 +1138,7 @@ fn a_delete_that_is_never_finished_keeps_no_function_and_no_window() {
     w.ok(call::DMA_ATTACH, [space, other, 0, 0]);
     w.ok(call::DELETE, [device, 0, 0, 0]);
     w.ok(call::DELETE, [memory, 0, 0, 0]);
+    w.rig.check();
 }
 
 #[test]
