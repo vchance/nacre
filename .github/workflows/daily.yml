@@ -1,6 +1,6 @@
 name: Daily
 
-# The long boot tests of master, once a day: the QEMU matrix (in eight parts at once) and
+# The long boot tests of master, once a day: the QEMU matrix (in twelve parts at once) and
 # the pool on a disk (about 20 minutes), and every check of ci.yml, of which a pull
 # request runs a part. Neither boot test is a pull request check, nor
 # waited for before a merge (owner, 2026-12-24): a failure here is looked into the
@@ -62,12 +62,12 @@ jobs:
     # GitHub's own runners are free for this repository and have 4 cores, so
     # everything that fits there runs there; the rest is matrix-large.
     # The whole matrix does not fit one job's 120 minutes (it was cut off on
-    # 2026-12-26 and -27), so it runs in eight parts (six were not enough: part 5 was cut off at 120 minutes on 2027-01-01); a run of a few named
-    # machines is one part.
+    # 2026-12-26 and -27), so it runs in twelve parts (six were not enough: part 5 was cut off at 120 minutes on 2027-01-01, and of
+    # eight, parts 3 and 4 on 2027-01-02, with 114 minutes in the matrix's own step); a run of a few named machines is one part.
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]' || '["1/1"]') }}
+        part: ${{ fromJSON((inputs.only == '' || inputs.only == null) && '["1/12","2/12","3/12","4/12","5/12","6/12","7/12","8/12","9/12","10/12","11/12","12/12"]' || '["1/1"]') }}
     needs: placement
     # The device test is its own job: no matrix machine has that name.
     if: inputs.only != '=stick-device'

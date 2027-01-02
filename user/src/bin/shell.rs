@@ -688,8 +688,10 @@ impl Write for Jobs {
 impl Jobs {
     /// The numbers of this computer, for `help` and `stats`.
     fn say_memory(&mut self) -> fmt::Result {
-        let (all, free) = (pool() / 256, free_pages() / 256);
-        writeln!(self, "memory for programs: {all} MiB, {free} MiB free now; --mem takes up to what is free")
+        let (all, pages) = (pool() / 256, free_pages());
+        let free = pages / 256;
+        // The pages too: a MiB hides a shell that grew by less.
+        writeln!(self, "memory for programs: {all} MiB, {free} MiB free now; --mem takes up to what is free ({pages} pages free)")
     }
 }
 

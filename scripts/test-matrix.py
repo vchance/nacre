@@ -6241,7 +6241,8 @@ def run_usb(machine, name, log, timeout):
                 problems.append(f"the adapter pulled was {net}, the list lost {left}")
             # A boot mouse is something that is served, on a named port: this
             # kernel names none, so it is listed as the keyboard is.
-            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] != stick[0][0]
+            # Not on the keyboard's port, 6: it has the same ids and words.
+            if not any(d[5] == "port not named, listed only" and d[3] == "0627:0001" and d[0] not in (stick[0][0], "6")
                        for d in every[4:]):
                 problems.append("the mouse plugged in is not listed")
             settled = until(idle, 3)
@@ -11643,13 +11644,16 @@ def std_hello_case(elf):
         (["hello from std: 3 arguments", "argument 0: [/bin/hello]", "argument 1: [7]", "argument 2: [two words]",
           "exiting with 7", posix_said(1, "hello", 7), "> "], "run /bin/hello\r"),
         (["hello from std: 1 arguments", 'counted: [("one", 1), ("three", 3), ("two", 2)]',
-          "on the error stream: nacre", "10 ms passed, never backwards: true", "a file: Err(Unsupported)", "a thread: Err(Unsupported)",
-          "a connection: Err(Unsupported)", "input: Err(Unsupported)", "the last line has no end of its own",
-          posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
+          "on the error stream: nacre", "10 ms passed, never backwards: true", "a file: Err(NotFound)", "a thread: Err(Unsupported)",
+          "a connection: Err(Unsupported)"], "typed\r"),
+        # Standard input is the console: the program waits there for a line.
+        (["input: Ok(6)", "the last line has no end of its own", posix_said(2, "hello", 0), "> "], "run /bin/hello grow\r"),
         # What a program gets when nothing is said does not hold it: `std` says so and ends.
         (["memory allocation of", "hello crashed", "> "], "run --mem 12M /bin/hello grow\r"),
-        (["grown: 29360128", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
-        (["filled: 1273080", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
+        (["grown: 29360128", "a connection: Err(Unsupported)"], "typed\r"),
+        (["input: Ok(6)", posix_said(4, "hello", 0), "> "], "run --mem 12M /bin/hello fill\r"),
+        (["filled: 1273080", "a connection: Err(Unsupported)"], "typed\r"),
+        (["input: Ok(6)", posix_said(5, "hello", 0), "> "], "run /bin/hello panic\r"),
         (["asked to panic", "hello crashed", "> "], None),
     ]
     return {"bin/hello": elf}, script
@@ -14471,6 +14475,12 @@ def wasm4_machine():
                 note="`run FILE` of a compiled WebAssembly component: told by content, the runner started with the file handed over")
 
 
+# The fewest pages the shell of the smallest pool (16 MiB, 4096 pages) may have free before it has run anything: a little under the
+# 3676 measured on 2027-01-02. 46 pages lost unnoticed were enough to refuse a program of 12 MiB. (A run finds less free than this:
+# the runner and the program's file are read out of the same memory.)
+SHELL_FREE_PAGES_LEAST = 3660
+
+
 def run_wasm4(machine, name, log, timeout):
     """One boot of `full` with `/bin/wasm-run`, a component and files that are not one, on the pool."""
     folder = os.environ.get("W1_DIR")
@@ -14509,7 +14519,9 @@ def run_wasm4(machine, name, log, timeout):
     posix_pool(disk, files)
     run = "run --mem 11M"
     script = [
-        (["nacre shell; type help", "> "], f"{run} /bin/cli.cwasm hello world\r"),
+        # Before anything has run: what the shell of 16 MiB has free by itself (`SHELL_FREE_PAGES_LEAST`).
+        (["nacre shell; type help", "> "], "stats\r"),
+        (["memory for programs: ", "pages free)", "> "], f"{run} /bin/cli.cwasm hello world\r"),
         # The component's name is the one in the lines; the first argument is the path as typed.
         (["cli: 3 arguments", "cli: argument 0: [/bin/cli.cwasm]", "cli: argument 1: [hello]", "cli: done", "cli.cwasm exited with code 0", "> "],
          f"{run} /bin/tool exit 3\r"),
@@ -14519,15 +14531,15 @@ def run_wasm4(machine, name, log, timeout):
         (["not compiled", "nacre-wasm-compile", "not the wasm-tools", "> "], f"{run} /bin/module.wasm\r"),
         (["core module that is not compiled", "> "], f"{run} /bin/old.cwasm\r"),
         (["compiled by Wasmtime 47", "this machine runs Wasmtime 48", "compile it again with nacre-wasm-compile", "> "], f"{run} /bin/fake.cwasm\r"),
-        # 12M: with 520 names listed the engine's heap is 8.3 MiB (measured), and 11M left less than a fiber stack of 512 KiB.
         (["not a program", "> "], f"{run} /bin/huge.cwasm\r"),
         (["too large a program: 8 MiB at most", "> "], "run --policy /etc/own.toml /comp/cli.cwasm\r"),
         (["refused: with this policy the program could change the WebAssembly runner", "> "], "run /bin/cli.cwasm hello\r"),
         # No --mem: the component has 8 MiB, the least that ran in the sweep of 2026-12-31 (a program has 2 MiB), and a run.
         (["cli: argument 1: [hello]", "cli.cwasm exited with code 0", "> "], "run --mem 4M /bin/cli.cwasm hello\r"),
         # Said, and less than that: refused.
-        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
-        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], f"{run} /bin/cli.cwasm pause\r"),
+        # The run that reads and writes folders is the second boot's (below); this one keeps the count of started programs.
+        (["needs more memory than this run has (4096 KiB)", "--mem 8M or more", "> "], f"{run} /bin/tool exit 3\r"),
+        (["tool exited with code 3", "> "], f"{run} /bin/cli.cwasm pause\r"),
         # The component is what the lists and `end` show, and Ctrl-] takes the console back as for any program.
         (["cli: pausing"], "\x1d"),
         (["console taken back", "is still running", "> "], "list\r"),
@@ -14576,9 +14588,37 @@ def run_wasm4(machine, name, log, timeout):
     # Said once, for the one run that came after the runner was replaced (and not again at the next, the runner being the same).
     if text.count("is not the runner that was started before in this boot") != 1:
         problems.append("the notice of another runner was not said exactly once")
+    free = re.search(r"\((\d+) pages free\)", text)
+    if not free or int(free[1]) < SHELL_FREE_PAGES_LEAST:
+        problems.append(f"the shell grew: {free and free[1]} pages of the smallest pool (4096) are free at its first prompt, "
+                        f"wanted {SHELL_FREE_PAGES_LEAST} or more; what it holds leaves that much less for programs on a small computer")
+    problems += host_check(disk)
+    # The run with folders, on a fresh disk and 1 GiB, where the shell has more than 16 MiB. Measured on 2027-01-02 with 16 MiB: at
+    # 11M it ends with `a fiber stack of 512 KiB could not be allocated` (with 520 names listed the engine's heap is over 8 MiB), and
+    # at 12M (3072 pages) the shell had 3076 of its 4096 pages free when it asked: 4 pages, which move with where things are mapped.
+    with open(disk, "wb") as f:
+        f.write(virtio_gpt())
+    posix_pool(disk, files)
+    script = [
+        (["nacre shell; type help", "> "], "run --mem 12M --read /in --write /out /bin/cli.cwasm fs\r"),
+        (WASM3_RAW + WASM3_STD + ["cli.cwasm exited with code 0", "> "], None),
+    ]
+    with open(log, "wb") as out:
+        process = subprocess.Popen(on_disk(with_memory(machine, "1G"), disk), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            problem = type_script(process, log, timeout, script=script)
+        finally:
+            process.kill()
+            process.wait()
+    second = log_text(log)
+    problems += [problem] if problem else []
+    if PANIC.search(second):
+        problems.append(f"saw '{PANIC.search(second).group(0)}'")
+    if "WRONG" in second:
+        problems.append("saw 'WRONG'")
     problems += host_check(disk)
     os.remove(disk)
-    return text, problems
+    return f"{text}\n===== the second boot, 1 GiB =====\n{second}", problems
 
 
 def policy_wasm_machine():
@@ -14606,7 +14646,11 @@ def run_policy_wasm(machine, name, log, timeout):
             other = f.read()
     except OSError as why:
         return "", [f"the test programs are not there: {why}"]
-    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": WASM_POLICY, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
+    # 11 MiB and not the 12 of `WASM_POLICY`: at 12 MiB (3072 pages) the shell of 16 MiB had 3076 of its 4096 pages free
+    # (2027-01-02), and how many a start finds moves by some with where things are mapped. `x86-full-wasm4` watches the shell's size.
+    policy = WASM_POLICY.replace(b'"12MiB"', b'"11MiB"')
+    assert policy != WASM_POLICY
+    base = {"bin/wasm-run": runner, "bin/cli.cwasm": component, "etc/c.toml": policy, "in/a": b"first line\n", "in/sub/b": b"deeper\n",
             "bin/other": other, "bin/keep": runner}
     start = ["nacre shell; type help", "> "]
     rights = "cli.cwasm runs with its policy: read /in, read /in/sub"
@@ -23585,6 +23629,10 @@ def next_prompt(text, line, start=0):
     return end
 
 
+# A command that has ended and a log that is quiet: after this long a line that is still waited for is not coming.
+GIVE_UP_QUIET_S = 300
+
+
 def type_script(process, log, timeout, type_text=None, script=None, ends=False):
     """Carries out `script` (`SCRIPT` if not said), typing with `type_text` or at the serial port;
     returns the problem, or None. Says, once for the boot, which lines were found only with pieces of the log inside them.
@@ -23658,6 +23706,11 @@ def type_script_lines(process, log, timeout, type_text=None, script=None, ends=F
                 if (ends and want != "> " and line and time.monotonic() - since > 5
                         and prompt_behind(text[typed_at:], line) is not None):
                     return f"no '{want}' before the prompt after `{line}`"
+                # The shell has asked for the next line and nothing has been said for this long: what is waited for
+                # will not come, and the rest of the boot's time says no more. Not taken for `stuck`'s answers.
+                if (want != "> " and line and time.monotonic() - since > GIVE_UP_QUIET_S
+                        and prompt_behind(text[typed_at:], line) is not None):
+                    return stuck(want, text)
                 if process.poll() is not None:
                     return f"no '{want}' after typing"
                 if time.monotonic() - start > timeout:
@@ -23669,6 +23722,8 @@ def type_script_lines(process, log, timeout, type_text=None, script=None, ends=F
                 if time.monotonic() - start > timeout:
                     return "the host waited in vain"
                 time.sleep(0.05)
+            # The quiet of `GIVE_UP_QUIET_S` is counted from here.
+            since = time.monotonic()
         elif typed is not None:
             # Or made from what was said so far.
             if callable(typed):
