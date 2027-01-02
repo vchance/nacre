@@ -5812,6 +5812,12 @@ def run_usb_keyboard(machine, name, log, timeout):
                 until(r"xhci idle: .*$")
                 # The address comes from DHCP, a moment after the prompt.
                 time.sleep(2)
+                if not crash:
+                    # Once the named keyboard has typed, the other is asked about.
+                    type_text("\n")
+                    seen("type yes and Enter: ")
+                    type_text("no\n")
+                    seen("console: not used")
                 disk_and_network(type_text, "typed")
                 demo()
                 type_text("Hello, World!\n")
@@ -5872,6 +5878,9 @@ def run_usb_keyboard(machine, name, log, timeout):
                     problems.append("a keyboard plugged into a port that is not named typed")
                 monitor.command("device_del k3")
                 until(r"root: usb: port 8 device \d+: gone$")
+                # The question about it goes too: what is typed before that is
+                # its answer.
+                seen("console: the question is withdrawn")
                 # Pulled with a key and shift down.
                 demo()
                 # QEMU waits the hold time after each press and each release:
@@ -6112,6 +6121,11 @@ def run_usb_keyboard_hub(machine, name, log, timeout):
             until(r"xhci idle: .*$")
             # The address comes from DHCP, a moment after the prompt.
             time.sleep(2)
+            # Once the named keyboard has typed, the other is asked about.
+            type_text("\n")
+            wait(lambda: "type yes and Enter: " in output(), "the question about the other keyboard")
+            type_text("no\n")
+            wait(lambda: "console: not used" in output(), "the other keyboard's no")
             typed("behind a hub")
             # Out of the hub's port and into it again.
             monitor.command("device_del k1")
@@ -8777,7 +8791,119 @@ def desk_usb_laptop_machine(suffix, width, height):
                 note=f"the plain desktop with a USB mouse on a drive laid out as the laptop's, {width}x{height}: no write to the drive")
 
 
-def run_desk_laptop(machine, name, log, timeout, size, usb=False):
+def desk_usb_ask_machine(suffix, devices, options="", note=""):
+    """`desk_usb_laptop_machine` with no port named and with `devices` on its controller at the start; `options` for `-machine`."""
+    machine = desk_usb_laptop_machine("", 1280, 800)
+    command = list(machine["command"])
+    at = command.index("usb-kbd,id=k1,bus=usb.0,port=2") - 1
+    command[at:at + 4] = [part for device in devices for part in ("-device", device)]
+    if options:
+        command[command.index("-machine") + 1] += "," + options
+    session = desk_usb_ask_session if not options else desk_usb_nokbd_session
+    return dict(machine, command=command, name="x86-full-desk-usb-" + suffix, note=note,
+                runner=functools.partial(run_desk_laptop, size=(1280, 800), usb=True, options=None, session=session))
+
+
+def start_after_usb(screen):
+    """`DeskScreen.start` once the USB lines are out: they may come after the first prompt, which then ends nothing."""
+    screen.said("xhci idle:", 0)
+    screen.monitor.type("\r")
+    screen.start()
+
+
+def desk_usb_ask_session(screen, size, usb):
+    """No port named, the built-in keyboard there: the only mouse is used unasked, another is asked about (no, then yes at
+    another port), and a USB keyboard is asked about, which cannot answer for itself."""
+    monitor = screen.monitor
+    monitor.gap = 0.12
+    screen.said("console: the mouse on port 7 is used: no other mouse is in use", 0)
+    screen.said("root: usb: port 7: the mouse moves the pointer", 0)
+    start_after_usb(screen)
+
+    def plug(device, question):
+        mark = len(screen.output())
+        monitor.command(f"device_add {device},bus=usb.0")
+        screen.said(question, mark)
+        return len(screen.output())
+
+    # Asked while the text is covered: nothing is written until the text key, and that key does not hide it.
+    screen.to_windows()
+    time.sleep(1)
+    mark = len(screen.output())
+    monitor.command("device_add usb-mouse,id=m2,port=4,bus=usb.0")
+    screen.said("port 8 device", mark)
+    time.sleep(3)
+    if "type yes" in screen.output()[mark:]:
+        raise OSError("the question was written under the picture")
+    monitor.key("ctrl-backslash")
+    screen.said("a mouse is on port 8. Use it instead of the one in use? type yes and Enter:", mark)
+    monitor.type("no\r")
+    screen.said("console: not used", mark)
+    monitor.command("device_del m2")
+    screen.said("port 8 device", mark)
+    mark = plug("usb-mouse,id=m3,port=2", "a mouse is on port 6. Use it instead of the one in use? type yes and Enter:")
+    monitor.type("yes\r")
+    screen.said("console: yes: it is used", mark)
+    screen.said("root: usb: port 6: the mouse moves the pointer", mark)
+    # QEMU types on the keyboard that was plugged in last: what is typed now comes from the one asked about.
+    mark = plug("usb-kbd,id=k2,port=4", "a keyboard is on port 8. It can type anything you can. Use it? type yes and Enter:")
+    monitor.type("yes\r")
+    time.sleep(3)
+    if "yes: it is used" in screen.output()[mark:] or "the keyboard types" in screen.output():
+        raise OSError("a keyboard that was asked about answered for itself")
+    monitor.command("device_del k2")
+    screen.said("console: the question is withdrawn", mark)
+    # The lines of the devices that left come first.
+    time.sleep(3)
+    screen.command("files", "old.txt")
+    mark = screen.type_line("off")
+    screen.said("safe to power off", mark)
+
+
+def desk_usb_nokbd_session(screen, size, usb):
+    """No port named and no built-in keyboard: both are used unasked, and said."""
+    monitor = screen.monitor
+    monitor.gap = 0.12
+    screen.said("console: the keyboard on port 6 is used: no other keyboard is in use", 0)
+    screen.said("console: the mouse on port 7 is used: no other mouse is in use", 0)
+    screen.said("root: usb: port 6: the keyboard types", 0)
+    screen.said("root: usb: port 7: the mouse moves the pointer", 0)
+    start_after_usb(screen)
+    screen.command("files", "old.txt")
+    if "type yes" in screen.output():
+        raise OSError("a question with no keyboard to answer it")
+
+    def plug(device, question):
+        mark = len(screen.output())
+        monitor.command(f"device_add {device},bus=usb.0")
+        screen.said(question, mark)
+        return mark
+
+    # A second keyboard beside the one typed on is asked about. The one in use is pulled: the question goes, and the one
+    # asked about is not taken.
+    mark = plug("usb-kbd,id=k2,port=4", "a keyboard is on port 8. It can type anything you can. Use it instead of the one in use?")
+    monitor.command("device_del k1")
+    screen.said("console: the question is withdrawn", mark)
+    time.sleep(3)
+    if "the keyboard on port 8 is used" in screen.output():
+        raise OSError("a keyboard seen beside one in use was taken without a yes")
+    # Plugged in again it is the only one.
+    monitor.command("device_del k2")
+    time.sleep(3)
+    mark = plug("usb-kbd,id=k3,port=4", "console: the keyboard on port 8 is used: no other keyboard is in use")
+    screen.said("root: usb: port 8: the keyboard types", mark)
+    # The mouse, pulled and put back.
+    monitor.command("device_del m1")
+    time.sleep(3)
+    mark = plug("usb-mouse,id=m2,port=3", "console: the mouse on port 7 is used: no other mouse is in use")
+    screen.said("root: usb: port 7: the mouse moves the pointer", mark)
+    time.sleep(3)
+    screen.command("files", "old.txt")
+    mark = screen.type_line("off")
+    screen.said("safe to power off", mark)
+
+
+def run_desk_laptop(machine, name, log, timeout, size, usb=False, options=b"usb-keyboard=6\nusb-mouse=7\n", session=None):
     os.makedirs(OUT, exist_ok=True)
     disk = os.path.join(OUT, name + "-disk.img")
     laptop_disk(disk)
@@ -8788,7 +8914,7 @@ def run_desk_laptop(machine, name, log, timeout, size, usb=False):
                                     "-device", f"nvme,serial={NVME_SERIAL},drive=disk,addr=0x11"]
     if usb:
         stick = os.path.join(OUT, name + "-stick.img")
-        make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, b"usb-keyboard=6\nusb-mouse=7\n")
+        make_stick(in_nvme_target(X86_KERNEL, "fulldeskusb"), stick, options)
         command = [a.replace(nvme_file(STICK, "fulldeskplain"), stick) for a in command]
         assert any(stick in a for a in command), "the machine does not boot from the stick with the ports' options"
     for event in NVME_TRACE_EVENTS:
@@ -8802,7 +8928,7 @@ def run_desk_laptop(machine, name, log, timeout, size, usb=False):
         process = subprocess.Popen(command + ["-monitor", f"unix:{path},server=on,wait=off"],
                                    stdin=subprocess.PIPE, stdout=out, stderr=errors)
         try:
-            desk_laptop_session(DeskScreen(Monitor(path, process), process, log, deadline, seen), size, usb)
+            (session or desk_laptop_session)(DeskScreen(Monitor(path, process), process, log, deadline, seen), size, usb)
         except OSError as error:
             problems.append(str(error))
         finally:
@@ -8840,11 +8966,12 @@ def desk_laptop_session(screen, size, usb=False):
         screen.said("root: usb: port 7: the mouse moves the pointer", 0)
     screen.start()
     if usb:
-        # A mouse on a port that is not named does nothing, and the line says which port it is on.
+        # Another mouse on a port that is not named is asked about, and does nothing until then.
         mark = len(screen.output())
         monitor.command("device_add usb-mouse,id=m2,bus=usb.0,port=4")
-        screen.said("root: usb: port 8 is not named: a mouse there needs usb-mouse=8, a keyboard usb-keyboard=8", mark)
+        screen.said("a mouse is on port 8. Use it instead of the one in use? type yes and Enter:", mark)
         monitor.command("device_del m2")
+        screen.said("console: the question is withdrawn", mark)
         screen.said("port 8 device", mark)
     # `stats` says the console's part: the screen less the kernel's lines at its foot, at most 200 pixels.
     if screen.seen["width"] != size[0] or not size[1] - 200 < screen.seen["height"] < size[1]:
@@ -20310,7 +20437,7 @@ def run_full_join(machine, name, log, timeout):
             long_line(b, f"copy VOLUME-0000:{source} {target}", "copied ")
         undone = run_number(long_line(b, "run --read /before.lua --write /two /lua /before.lua", r"\(run \d+;"))
         b.serial("run --read /live.lua --write /in --space 14M /lua /live.lua\r")
-        b.wait(lambda: said_in("started lua", b.output()), "the program's start")
+        b.wait(lambda: said_in("started 2", b.output()), "the program's start")
         time.sleep(2)
         b.serial("\x1d")
         b.until(r"console taken back: \d+ is still running$")
@@ -25232,6 +25359,10 @@ def main():
         desk_laptop_machine("-1600", 2560, 1600),
         desk_usb_laptop_machine("", 1280, 800),
         desk_usb_laptop_machine("-1600", 2560, 1600),
+        desk_usb_ask_machine("ask", ["usb-mouse,id=m1,bus=usb.0,port=3"],
+                             note="no port named: the only mouse is used unasked, another and a keyboard are asked about"),
+        desk_usb_ask_machine("nokbd", ["usb-kbd,id=k1,bus=usb.0,port=2", "usb-mouse,id=m1,bus=usb.0,port=3"], "i8042=off",
+                             "no port named and no built-in keyboard: both are used unasked"),
         shell_date_machine(),
         clock_rate_machine(),
         made_stick_machine(),
