@@ -45,6 +45,11 @@ pub struct Desktop {
     opened: u64,
     /// It came in the place of the last window, and nobody asked for it.
     after_windows: bool,
+    /// When the last key went to the space, until a frame of it is on the
+    /// screen, and the microseconds that took: for `stats`. A key that changes
+    /// nothing is counted up to the next frame.
+    pressed_at: Option<u64>,
+    pub key_took: u64,
     /// Why it was left without the person's asking, until they go somewhere.
     space_says: &'static str,
     /// What is said of a command of the shell's that has worked for a while.
@@ -74,6 +79,8 @@ impl Desktop {
             space_keys: None,
             opened: 0,
             after_windows: false,
+            pressed_at: None,
+            key_took: 0,
             space_says: "",
             busy: "",
             windows: Manager::default(),
@@ -159,12 +166,12 @@ impl Desktop {
     /// text's drawing, are the caller's to start.
     pub fn turn(&mut self, now: u64) -> bool {
         let before = self.face;
+        self.look_again(now);
         let next = self.next();
         if next != before && !self.go(next, now) && next == Face::Work {
-            // The screen program ended or hung while its picture was not shown,
-            // which is seen only now: the key goes on to where it leads
-            // without it.
-            self.desk.drop_picture();
+            // The screen program ended, hung or was held up while its picture
+            // was not shown, which is seen only now: the key goes on to where
+            // it leads without it. The picture stays, for the next key.
             self.silent = true;
             let next = self.next();
             if next == before || !self.go(next, now) {
@@ -172,6 +179,15 @@ impl Desktop {
             }
         }
         self.face != before
+    }
+
+    /// A screen program that did not answer, and whose picture is still here,
+    /// may do so again by `now`: then there are windows to go to.
+    fn look_again(&mut self, now: u64) {
+        if self.silent && self.desk.answers(now) {
+            self.silent = false;
+            self.line();
+        }
     }
 
     fn next(&self) -> Face {
@@ -243,6 +259,7 @@ impl Desktop {
 
     /// Writes `event` for the shell's drawing of the space.
     pub fn space_event(&mut self, event: Event) {
+        self.pressed_at = matches!(event, Event::Key { .. } | Event::Pointer { .. }).then(clock);
         if let Some(events) = &mut self.space_keys {
             events.send(event);
         }
@@ -539,6 +556,7 @@ impl Desktop {
         match self.face {
             Face::Text => Step::Idle,
             Face::Space => {
+                self.look_again(clock());
                 let step = if self.space.is_there() {
                     self.space.piece(&self.format, self.width, self.area, most)
                 } else if clock().saturating_sub(self.opened) < SILENT {
@@ -546,6 +564,11 @@ impl Desktop {
                 } else {
                     Step::Gone
                 };
+                if step == Step::Done
+                    && let Some(pressed) = self.pressed_at.take()
+                {
+                    self.key_took = (clock().saturating_sub(pressed) / 1000).max(1);
+                }
                 if step == Step::Gone && !self.leave_space(bar::NO_SPACE) {
                     return Step::More;
                 }

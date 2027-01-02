@@ -7978,6 +7978,17 @@ def desk_space_session(screen):
     screen.text_face()
     key("ctrl-bracket_right")
     screen.space(there)
+    # How long one arrow takes from the key to the screen, with nothing else at work: the console's own count.
+    for arrow, at in (("right", "r"), ("left", "")) * 3:
+        key(arrow)
+        screen.space(there, at)
+        screen.to_text()
+        mark = len(screen.output())
+        screen.command("stats", "on the screen after")
+        took = re.search(r"the space's last key was on the screen after (\d+) us", screen.output()[mark:])
+        print(f"{screen.seen['name']}: one arrow, from the key to the screen: {int(took.group(1)) / 1000:.0f} ms", flush=True)
+        key("ctrl-bracket_right")
+        screen.space(there, at)
     screen.to_text()
 
     # Three runs, and each has its pane on the folder it changed, which comes before the others.
@@ -8052,15 +8063,17 @@ def desk_space_session(screen):
     screen.command("list", "running:")
 
     # While a long `undo` works, which asks the same file service as the space does: the arrows move the focus, and it is not stopped.
-    # What the folders hold changes all the while, so only the frame is looked at, whose colour nothing else has.
+    # What the folders hold changes all the while, so only the frame is looked at, whose colour nothing else has, and of it the column:
+    # names that come and go move a row at most.
     def frame():
-        pixels = ppm_pixels(screen.shot())[2]
+        width, _, pixels = ppm_pixels(screen.shot())
         at = pixels.find(b"\xff\xc0\x40")
         while at % 3 and at >= 0:
             at = pixels.find(b"\xff\xc0\x40", at + 1)
-        return at
+        return at // 3 % width if at >= 0 else -1
 
-    screen.command("run --write /letters /check many 2000", "(run 5;")
+    # As many as the small pool keeps the history of.
+    screen.command("run --write /letters /check many 600", "(run 5;")
     mark = screen.type_line("undo 5")
     screen.said("type yes to do it: ", mark)
     monitor.type("yes\r")
@@ -8068,13 +8081,17 @@ def desk_space_session(screen):
     key("ctrl-bracket_right")
     screen.space_line("space  keys: Nacre   working: Ctrl-C stops it")
     was = screen.wait(lambda: max(frame(), 0), "the focus while `undo` works", 20)
+    for _ in range(3):
+        time.sleep(0.2)
+        if frame() != was:
+            raise OSError("the focus moved to another column with no key pressed")
     pressed = time.monotonic()
     key("left")
     screen.wait(lambda: frame() not in (-1, was), "the focus moves while `undo` works", 20)
     print(f"{screen.seen['name']}: the focus moved {time.monotonic() - pressed:.1f} s after the key, under `undo`", flush=True)
     if "put back" in screen.output()[mark:].split("type yes to do it: ")[-1]:
         raise OSError("the undo ended before the space was looked at")
-    screen.said("put back 2000", mark)
+    screen.said("put back 600", mark)
     key("ctrl-bracket_right")
     screen.text_face()
 
@@ -8882,6 +8899,17 @@ def desk_session(monitor, process, log, deadline, boot, ending, seen_size):
     if boot == 3:
         # It ends while the text is shown, where nothing looks at its beat. The key finds that out, and leads to the space at once.
         silent = "the screen program does not answer"
+        monitor.key("ctrl-backslash")
+        text_face()
+        # First it is only held up, for 8 s: the key leads on to the space, whose line no longer says so once it answers again, and the
+        # next key finds its picture.
+        monitor.key("f8")
+        time.sleep(3)
+        monitor.key("ctrl-bracket_right")
+        screen.space_line(f"space  keys: Nacre   {silent}")
+        screen.space_line("space  keys: Nacre")
+        monitor.key("ctrl-bracket_right")
+        window()
         monitor.key("ctrl-backslash")
         text_face()
         monitor.key(ending)

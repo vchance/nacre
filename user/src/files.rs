@@ -571,7 +571,9 @@ impl Session {
 
     /// As [`Self::open_by`], for a thread beside the one that the person's
     /// commands run in: what was given up on in a command ([`set_patience`])
-    /// does not hold for it, nor the other way round. Only `deadline` does.
+    /// does not hold for it, only `deadline` does, and nothing that it gives
+    /// up on holds for a command. An answer it gets does tell the next command
+    /// that the service answers again.
     pub fn open_apart(grant: u64, deadline: u64) -> Result<Session, Error> {
         Self::open_as(grant, deadline, true)
     }

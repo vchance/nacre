@@ -3747,10 +3747,13 @@ copy <file> <file> NAME:     the same with up to 16, which keep their names
             writeln!(self, "console: {bytes} bytes in {batches} batches from rings: {taken} taken on, {refused} refused")?;
         }
         // Only where there is a screen and it has been drawn on.
-        if let Ok([last, longest, count]) = self.console.pictures()
+        if let Ok([last, longest, count, key]) = self.console.pictures()
             && count != 0
         {
             writeln!(self, "console: screen drawn {count} times, last {last} us, longest {longest} us")?;
+            if key != 0 {
+                writeln!(self, "console: the space's last key was on the screen after {key} us")?;
+            }
         }
         // What one start of a machine says of how fast its screen is written.
         if let Ok(([width, height, stride, bytes], [blank, copy, picture, space])) = self.console.screen()

@@ -1330,7 +1330,10 @@ impl State {
             let c = self.console.counters();
             let words = match message.words[0] {
                 INTERRUPTS => [c.interrupts_read, c.interrupts_watch, c.interrupts_kept, 0],
-                PICTURES => [self.took.last / 1000, self.took.longest / 1000, self.took.count, 0],
+                PICTURES => {
+                    let key = self.desktop.as_ref().map_or(0, |desktop| desktop.key_took);
+                    [self.took.last / 1000, self.took.longest / 1000, self.took.count, key]
+                }
                 TEXT => [self.messages, self.message_bytes, WAKES.load(Relaxed), 0],
                 STREAMS => self.batches,
                 SCREEN_PART => self.screen.as_ref().map_or([0; 4], |s| {
@@ -1581,12 +1584,13 @@ extern "C" fn copier(packed: usize) -> ! {
 }
 
 /// The test build's keys for the screen program, which has none of its own:
-/// F9 has it refuse the next picture a window hands in, F10 change its
-/// picture, F11 hang, F12 end.
+/// F8 holds it up for some seconds, F9 has it refuse the next picture a window
+/// hands in, F10 change its picture, F11 hang, F12 end.
 #[cfg(feature = "desk-test")]
 fn test_key(code: u8) {
-    use user::link::desk::{END, HANG, MARK, REFUSE};
+    use user::link::desk::{END, HANG, LATE, MARK, REFUSE};
     let bits = match code {
+        0x42 => LATE,
         0x43 => REFUSE,
         0x44 => MARK,
         0x57 => HANG,
