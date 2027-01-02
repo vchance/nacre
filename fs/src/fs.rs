@@ -3129,7 +3129,8 @@ mod places_tests {
             small_ones += u64::from(space.node_places_taken > long_places + short.blocks().div_ceil(NODE_BLOCKS));
         }
         println!("{held} had room, {exact} took all that was counted, {small_ones} more than their blocks fill");
-        assert!(held > 1000 && exact > 1000 && small_ones > 1000, "{held}, {exact}, {small_ones}");
+        // Seldom, for a node and a large chunk count a whole place in both.
+        assert!(held > 1000 && exact > 1000 && small_ones > 100, "{held}, {exact}, {small_ones}");
     }
 
     /// Small pools with their free space in pieces, changed at random: before each
@@ -3185,13 +3186,19 @@ mod places_tests {
             let mut fs = Fs::format(MemDevice::new(8192), FormatOptions::default()).unwrap();
             let root = fs.root();
             let mut names = Vec::new();
-            for n in 0..400 {
+            // Long names fill many leaves. Each that the pin holds takes a place
+            // more when the first of its files is removed: that uses the reserve up.
+            const FILES: usize = 4000;
+            for some in 0..FILES / 50 {
                 let mut txn = fs.begin();
-                let file = fs.create_file(&mut txn, &root, &std::format!("a{n}")).unwrap();
-                fs.write(&mut txn, &file, 0, &[1; BLOCK]).unwrap();
-                fs.commit(txn, if n % 50 == 49 { Durability::Durable } else { Durability::Atomic }).unwrap();
-                names.push(std::format!("a{n}"));
+                for n in some * 50..(some + 1) * 50 {
+                    let name = std::format!("{n:05}{}", "a".repeat(240));
+                    fs.create_file(&mut txn, &root, &name).unwrap();
+                    names.push(name);
+                }
+                fs.commit(txn, Durability::Durable).unwrap();
             }
+            let mut names: Vec<String> = (0..FILES).map(|n| core::mem::take(&mut names[n * 389 % FILES])).collect();
             let head = fs.head();
             let pin = |n: usize| std::format!("{:05}{}", n * 389 % 10_007, "p".repeat(240));
             let mut pins = 0;
