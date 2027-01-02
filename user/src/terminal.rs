@@ -36,8 +36,8 @@ pub const STREAMS: u64 = 4;
 pub const SCREEN: u64 = 5;
 /// In the first word of that request: the answer's words are instead the
 /// microseconds the blanking at the start took, one copy of the whole part
-/// from memory right after it, and the last copy of the whole of the screen
-/// program's picture (0 if there was none).
+/// from memory right after it, and the last copies of the whole of the screen
+/// program's picture and of the space's (0 where there was none).
 pub const SCREEN_TIMES: u64 = 6;
 
 /// A protocol message as a message to send, carrying the capability in `cap`.
@@ -227,10 +227,8 @@ impl Client {
     /// The console's part of the screen ([`SCREEN`]: width, height, pixels
     /// per line, bytes) and the microseconds its blanking and a copy of it
     /// took ([`SCREEN_TIMES`]); for the lender.
-    pub fn screen(&self) -> Result<([u64; 4], [u64; 3]), Failed> {
-        let part = self.counters(SCREEN)?;
-        let [blank, copy, picture, _] = self.counters(SCREEN_TIMES)?;
-        Ok((part, [blank, copy, picture]))
+    pub fn screen(&self) -> Result<([u64; 4], [u64; 4]), Failed> {
+        Ok((self.counters(SCREEN)?, self.counters(SCREEN_TIMES)?))
     }
 
     fn counters(&self, which: u64) -> Result<[u64; 4], Failed> {

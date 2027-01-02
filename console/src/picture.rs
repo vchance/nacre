@@ -9,7 +9,7 @@
 //!
 //! | offset | what |
 //! |---|---|
-//! | 0 | the beat, 8 bytes: counted up while the program is alive |
+//! | 0 | the beat, 8 bytes: the clock's time, written again and again while the program is alive |
 //! | 8 | the frame, 8 bytes: counted up when a frame is ready |
 //! | 16 | rectangles changed since the last frame, 4 bytes |
 //! | 20 | nothing, 4 bytes |
@@ -99,6 +99,13 @@ impl Header {
     pub fn rects(&self) -> &[Rect] {
         &self.rects[..self.count]
     }
+}
+
+/// Whether the program of a picture that was not being looked at answered
+/// lately, by the time its beat says. A program can only say so of itself, and
+/// one that writes a time to come is found out by [`Alive`] once it is shown.
+pub fn is_recent(beat: u64, now: u64) -> bool {
+    now.saturating_sub(beat) < SILENT
 }
 
 /// Whether the program still answers: its beat, as it was last seen to move.

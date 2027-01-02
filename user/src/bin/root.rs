@@ -266,10 +266,12 @@ const SHELL_USB: [u8; 3] = [4, 16, 0];
 /// Without USB the shell runs eight programs (`RUNNING`): its own domain and
 /// theirs, four threads each and four of its own (the last is the network time's).
 const SHELL_ALONE: [u8; 3] = [9, 36, 0];
+/// The same in a desktop, with the two threads that show the space (docs/design-ui.md 9e).
+const SHELL_DESK: [u8; 3] = [9, 38, 0];
 /// In a desktop with USB (`full-desk-usb`), which has no network and no stick (docs/design-ui.md 6.2, kernel B; D13): the shell runs five programs
 /// (`RUNNING_DESK_USB` in shell.rs), and `usbroot` holds itself, `xhci`, `usbkbd` and `usbmouse`. With `desk`, `term`, the console, the disk's two
-/// and this program that is all 16 domains.
-const SHELL_DESK_USB: [u8; 3] = [6, 24, 0];
+/// and this program that is all 16 domains. Of its own it has the six threads of [`SHELL_DESK`].
+const SHELL_DESK_USB: [u8; 3] = [6, 26, 0];
 const USBROOT_DESKTOP: [u8; 3] = [4, 15, 1];
 
 /// Whether the shell has the USB share: set before it is started.
@@ -362,7 +364,7 @@ const _: () = {
             0 => top_total(SHELL_ALONE, None, TOP),
             1 => top_total(SHELL_USB, Some(share_const("usbroot")), TOP),
             // The desktop: eight programs without USB and network.
-            2 => top_total(SHELL_ALONE, None, TOP_DESKTOP),
+            2 => top_total(SHELL_DESK, None, TOP_DESKTOP),
             // And five with a USB keyboard and mouse.
             _ => top_total(SHELL_DESK_USB, Some(USBROOT_DESKTOP), TOP_DESKTOP),
         };
@@ -399,7 +401,8 @@ const _: () = {
     assert!(1 + xhci[0] + kbd[0] + mouse[0] <= USBROOT_DESKTOP[0]);
     assert!(3 + xhci[1] + kbd[1] + mouse[1] <= USBROOT_DESKTOP[1]);
     assert!(xhci[2] <= USBROOT_DESKTOP[2]);
-    assert!(SHELL_DESK_USB[0] >= 1 + 5 && SHELL_DESK_USB[1] >= 4 + 5 * 4);
+    assert!(SHELL_DESK_USB[0] >= 1 + 5 && SHELL_DESK_USB[1] >= 6 + 5 * 4);
+    assert!(SHELL_DESK[0] >= 1 + 8 && SHELL_DESK[1] >= 6 + 8 * 4);
     // The first start of the file system, before the shell: the storage manager
     // takes what the shell will, and is gone before it (`virtio_steps`).
     let store = share_const("store");
@@ -416,7 +419,7 @@ const _: () = {
 /// The share of the program `name`, if it is not the default.
 fn share_of(name: &str) -> Option<[u8; 3]> {
     if name == "shell" && !SHELL_WITH_USB.load(Relaxed) {
-        return Some(SHELL_ALONE);
+        return Some(if DESKTOP.load(Relaxed) { SHELL_DESK } else { SHELL_ALONE });
     }
     if DESKTOP.load(Relaxed) && name == "shell" {
         return Some(SHELL_DESK_USB);
@@ -1160,8 +1163,9 @@ const SCALE_SHARE_A_CORE: u64 = abi::sched::SHARE_WHOLE * 95 / 100;
 /// `user::link::shell::PAGES`, or more ([`choose_pages`]).
 const CONSOLE_PAGES: usize = 256;
 /// What the console has beside them where there is a desktop: a thread's
-/// stack and the page tables of the screen program's picture.
-const CONSOLE_DESKTOP_PAGES: usize = 64;
+/// stack and the page tables of two pictures, the screen program's and the
+/// space's (docs/design-ui.md 9e): at most 32 each.
+const CONSOLE_DESKTOP_PAGES: usize = 96;
 /// What the screen program has beside its picture: itself, and the page
 /// tables of the windows' pictures, which stay once made: eight places of
 /// 64 MiB are at most 32 tables each.
