@@ -321,16 +321,14 @@ fn into_single_blocks_and_out_of_a_full_volume() {
     join(&mut fs, MemDevice::new(2200), 2);
     let mut made = 0;
     while fs.info().free_blocks > 500 {
-        // A few at a time: each may need a place of its own beside the nodes,
-        // and what is free here is in pieces.
         with(&mut fs, Durability::Durable, |fs, t| {
-            (0..8).try_for_each(|n| {
+            (0..40).try_for_each(|n| {
                 let file = fs.create_file_with(t, &root, &format!("s{}", made + n), 12)?;
                 fs.write(t, &file, 0, &pattern(made + n, BLOCK))
             })
         })
         .unwrap();
-        made += 8;
+        made += 40;
         forget(&mut fs);
     }
     for n in (0..made).step_by(2) {
