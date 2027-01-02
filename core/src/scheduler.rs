@@ -568,6 +568,14 @@ pub struct Memory<H: Host> {
     pub(crate) regions: crate::pager::Regions<H>,
 }
 
+#[cfg(any(test, feature = "fake"))]
+impl<H: Host> Memory<H> {
+    /// The frames `charged` counts for its regions. For the fuzzer's books.
+    pub fn region_frames(&self) -> usize {
+        self.regions.frames()
+    }
+}
+
 /// How a step of freeing a domain left it (`Locked::free_domain_step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Freed {
