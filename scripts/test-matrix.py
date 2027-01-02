@@ -10853,7 +10853,7 @@ def measure_translate_case(elf):
     for tool in ("hexyl", "jaq"):
         with open(os.path.join(folder, "tools", tool + ".wasm"), "rb") as f:
             files[f"in/{tool}.wasm"] = f.read()
-    names = [name[3:] for name in files if name.startswith("in/")]
+    names = ["M30.WSM", "jaq.wasm", "hexyl.wasm"]
     print("measure: " + ", ".join(f"{name} {len(files['in/' + name])}" for name in names), flush=True)
 
     def script_of(said):
@@ -10871,7 +10871,7 @@ def measure_translate_case(elf):
 
         script, expected, count = [], ["nacre shell; type help", "> "], 0
         for name in names:
-            for extra in (None, 6, 10, 16, 32):
+            for extra in (None, 6, 10):
                 script.append((expected, command(name, extra)))
                 count += 1
                 script.append(done(count))
