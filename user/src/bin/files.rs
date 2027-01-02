@@ -20,6 +20,7 @@ use user::mapping::Addr;
 use user::mapping::Spot;
 use alloc::format;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -54,6 +55,7 @@ fn main(argument: usize) {
     slots::reserve(wiring::SERVICE);
     slots::reserve(wiring::CLOCK);
     let instance = (argument >> wiring::ROLE_BITS) as u32;
+    let others = wiring::others(argument);
     UNGROUPED.store(argument as u64 & wiring::UNGROUPED != 0, Ordering::Relaxed);
     WHOLE_DISK.store(argument as u64 & wiring::WHOLE_DISK != 0, Ordering::Relaxed);
     match argument & ((1 << wiring::ROLE_BITS) - 1) {
@@ -62,20 +64,18 @@ fn main(argument: usize) {
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_DISK_SERVICE => {
-            slots::reserve(DISK);
-            slots::reserve(STORE);
+            reserve_parts(others);
             slots::reserve(wiring::BOOT_ID);
-            let error = serve_disk(instance);
+            let error = serve_disk(instance, others);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_DISK_RANGE => {
-            slots::reserve(DISK);
-            slots::reserve(RANGE);
+            reserve_parts(others);
             slots::reserve(wiring::SERVING);
             slots::reserve(wiring::BOOT_ID);
             #[cfg(feature = "usb-crash-test")]
             slots::reserve(wiring::END_DRIVER);
-            let error = serve_disk_range(instance);
+            let error = serve_disk_range(instance, others);
             println!("files: WRONG, the service stopped: {error:?}");
         }
         wiring::ROLE_DISK_STICK => {
@@ -272,6 +272,14 @@ fn part_slots(part: usize) -> (u64, u64) {
     match part {
         0 => (DISK, RANGE),
         n => wiring::part_slots(n),
+    }
+}
+
+/// Keeps the library off the slots of the first partition and of `others` more.
+fn reserve_parts(others: usize) {
+    for (driver, range) in (0..=others).map(part_slots) {
+        slots::reserve(driver);
+        slots::reserve(range);
     }
 }
 
@@ -932,7 +940,7 @@ fn serve(instance: u32) -> Error {
         Ok(device) => device,
         Err(error) => return error,
     };
-    match run_service(device, POOL_BLOCKS, "in memory", None, instance, false, HEAP_BYTES) {
+    match run_service(vec![device], POOL_BLOCKS, "in memory", None, instance, false, HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -954,24 +962,31 @@ fn may_format(nacre: bool) -> bool {
     nacre
 }
 
-fn serve_disk(instance: u32) -> Error {
-    let device = match DiskDevice::open_first() {
-        Ok(device) => device,
+/// The partitions of the volume, each opened by `open`: the first and `others`.
+fn parts_of(others: usize, open: fn(usize) -> Result<DiskDevice, Error>) -> Result<Vec<DiskDevice>, Error> {
+    (0..=others).map(open).collect()
+}
+
+fn serve_disk(instance: u32, others: usize) -> Error {
+    let devices = match parts_of(others, DiskDevice::open_first) {
+        Ok(devices) => devices,
         Err(error) => {
             println!("files: refusing the data partition: there is none to open: {error:?}");
             refuse_every_call()
         }
     };
-    let blocks = device.fs_blocks;
-    match run_service(device, blocks, "on the data partition", Some(may_format(device.nacre)), instance, false, HEAP_BYTES) {
+    let blocks = devices.iter().map(|device| device.fs_blocks).sum();
+    // One that has others is never blank.
+    let nacre = others == 0 && devices[0].nacre;
+    match run_service(devices, blocks, "on the data partition", Some(may_format(nacre)), instance, false, HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
 }
 
-fn serve_disk_range(instance: u32) -> Error {
-    let mut device = match DiskDevice::open_range() {
-        Ok(device) => device,
+fn serve_disk_range(instance: u32, others: usize) -> Error {
+    let mut devices = match parts_of(others, DiskDevice::open_range) {
+        Ok(devices) => devices,
         Err(error) => return error,
     };
     // After a restart, whatever the last instance or the driver left in the
@@ -982,9 +997,10 @@ fn serve_disk_range(instance: u32) -> Error {
     // a flush cannot tell whether an earlier one that failed gave writes up,
     // so the engine makes sure of the root it read before anything is said to
     // be durable (`nacre_fs::Fs::open`). A drive that takes no writes is sent
-    // none, and no root either: nothing is answered as durable.
-    if instance >= 2 && device.flush && !device.read_only {
-        match device.flush() {
+    // none, and no root either: nothing is answered as durable. One flush is for
+    // the whole drive, and so for every partition of the volume.
+    if instance >= 2 && devices[0].flush && !devices[0].read_only {
+        match devices[0].flush() {
             Ok(()) => println!("files: instance {instance} flushed the device before it opened the pool"),
             Err(error) => {
                 println!("files: instance {instance} could not flush the device before it opened the pool: {error:?}");
@@ -992,9 +1008,9 @@ fn serve_disk_range(instance: u32) -> Error {
             }
         }
     }
-    let blocks = device.fs_blocks;
+    let blocks = devices.iter().map(|device| device.fs_blocks).sum();
     // The pool is there already, or the first start refused the partition.
-    match run_service(device, blocks, "on the data partition through the driver", Some(false), instance, true, HEAP_BYTES) {
+    match run_service(devices, blocks, "on the data partition through the driver", Some(false), instance, true, HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -1049,7 +1065,7 @@ fn serve_stick(instance: u32) -> Error {
     }
     let blocks = device.fs_blocks;
     beat();
-    match run_service(device, blocks, "on a stick's Pearl partition", Some(false), instance, true, STICK_HEAP_BYTES) {
+    match run_service(vec![device], blocks, "on a stick's Pearl partition", Some(false), instance, true, STICK_HEAP_BYTES) {
         Ok(never) => match never {},
         Err(error) => error,
     }
@@ -1378,7 +1394,7 @@ impl<D: BlockDevice + Clone> Server<D> {
 /// formatted when it is blank (`nacre_files::open`). A partition that is
 /// refused is served to nobody, and is not written.
 fn run_service<D: Rewirable>(
-    device: D,
+    devices: Vec<D>,
     blocks: u64,
     place: &str,
     disk: Option<bool>,
@@ -1431,14 +1447,14 @@ fn run_service<D: Rewirable>(
     };
     let opening = clock();
     let (fs, how) = match disk {
-        None => match Fs::format(device.clone(), options) {
+        None => match Fs::format(devices[0].clone(), options) {
             Ok(fs) => (fs, Opened::Formatted),
             Err(error) => {
                 println!("files: WRONG, could not make the pool: {error:?}");
                 return Err(Error::Invalid);
             }
         },
-        Some(may_format) => match open::open_pool(device.clone(), may_format.then_some(options)) {
+        Some(may_format) => match open::open_volume(devices.clone(), may_format.then_some(options)) {
             Ok(found) => found,
             Err(why) => {
                 println!("files: refusing the data partition: {why}");
@@ -1455,6 +1471,16 @@ fn run_service<D: Rewirable>(
     if how == Opened::OlderRoot {
         println!("files: the newest root does not read; opened READ-ONLY at an older one");
     }
+    if how == Opened::BeforeJoining {
+        println!("files: a partition that had only just joined the volume is missing; opened READ-ONLY as it was before");
+    }
+    if devices.len() > 1 {
+        let (here, aside) = (fs.parts().len(), fs.aside().len());
+        println!("files: the volume has {here} partitions");
+        if aside != 0 {
+            println!("files: {aside} partitions more have its label and are no part of it: left as they are");
+        }
+    }
     if let Some(why) = fs.info().unsure {
         println!("files: the partition does not say for sure which state is the last ({why:?}); opened READ-ONLY at the newest that reads");
     }
@@ -1465,9 +1491,9 @@ fn run_service<D: Rewirable>(
     // A stick's pool writes nothing by itself until a change is made in this service's time (`docs/design-pearl-sticks.md` 7.1, (a) 5).
     let service = if cfg!(feature = "pearl-writes") && BEATING.load(Ordering::Relaxed) { service.hold_until_change() } else { service };
     let mut server = Server { service, shared, private: vec![0u8; BUFFER], sleep, boot, disk, replies: Replies::default(), drained: 0, maker: None };
-    // The device as the pool has it now: the old one is what a rewire is
+    // The devices as the pool has them now: the old ones are what a rewire is
     // checked against.
-    let mut current = device;
+    let mut current = devices;
     let mut attachment: Attachment<Waiting> = Attachment::new();
     // Whether it was said that there is no pool any more.
     let mut told = false;
@@ -1542,12 +1568,14 @@ fn run_service<D: Rewirable>(
             }
         };
         // One capability may come with a call: the token, at `OPEN`, or the
-        // new range, at `REWIRE`.
+        // new range, at `REWIRE`, where it is one for each partition of the
+        // volume. They need slots in a row: where there are not as many, a
+        // `REWIRE` is refused, and the supervisor starts the service afresh.
         // With no free slot there is no window for a capability: the call is
         // received without one and an `OPEN` is refused, rather than the
         // service ending (`slots::free` is the library's own count).
         make_room(&mut server, &mut attachment);
-        let accept = u64::from(slots::free() > 0);
+        let accept = (1..=current.len() as u64).rev().find(|&most| slots::in_a_row(most)).unwrap_or(0);
         beat();
         let deadline = if BEATING.load(Ordering::Relaxed) { deadline.min(clock().saturating_add(BEAT_NS)) } else { deadline };
         let incoming = match receive(wiring::SERVICE, answer, accept, deadline) {
@@ -1572,14 +1600,19 @@ fn run_service<D: Rewirable>(
             continue;
         }
         let (label, words) = (incoming.message.label, incoming.message.words);
-        let came = Some(u64::from(incoming.message.slots[0])).filter(|&slot| slot != u64::from(user::NO_SLOT));
+        let all = incoming.message.slots.map(|slot| Some(u64::from(slot)).filter(|&slot| slot != u64::from(user::NO_SLOT)));
+        let came = all[0];
         let supervisor = incoming.badge == proto::REWIRE_BADGE;
         let opening = incoming.badge & proto::SESSION_BADGE == 0 && label == op::OPEN && !supervisor;
         let rewiring = supervisor && label == op::REWIRE;
         if !incoming.message.called() || !(opening || rewiring) {
-            // A capability nobody asked for.
-            if let Some(slot) = came {
+            // Capabilities nobody asked for.
+            for slot in all.into_iter().flatten() {
                 let _ = delete(slot);
+            }
+        } else if opening {
+            for slot in all[1..].iter().flatten() {
+                let _ = delete(*slot);
             }
         }
         if !incoming.message.called() {
@@ -1608,13 +1641,13 @@ fn run_service<D: Rewirable>(
             }
             match attachment.call(Caller::Supervisor, rewiring) {
                 Verdict::Rewire => {
-                    let Some(range) = came else {
-                        let _ = reply(answer, &plain(status::INVALID, [0; 4]));
-                        continue;
-                    };
-                    rewire(&mut server, &mut current, &mut attachment, answer, range, words);
+                    let ranges: Vec<u64> = all.into_iter().flatten().collect();
+                    rewire(&mut server, &mut current, &mut attachment, answer, &ranges, words);
                 }
                 _ => {
+                    for slot in all.into_iter().flatten() {
+                        let _ = delete(slot);
+                    }
                     let _ = reply(answer, &plain(status::UNSUPPORTED, [0; 4]));
                 }
             }
@@ -1814,16 +1847,17 @@ fn wait_gap_and_flush<D: Rewirable>(server: &mut Server<D>, attachment: &mut Att
     flush_and_watch(server, attachment);
 }
 
-/// `REWIRE`: the driver was replaced; `range` is the new one's. Joins it,
+/// `REWIRE`: the driver was replaced; `ranges` are the new one's, for each
+/// partition of the volume in the order they were given at the start. Joins them,
 /// flushes, opens the pool again in place and answers the supervisor; then the
 /// request the loss interrupted and the calls that waited are answered, in
 /// order.
 fn rewire<D: Rewirable>(
     server: &mut Server<D>,
-    current: &mut D,
+    current: &mut Vec<D>,
     attachment: &mut Attachment<Waiting>,
     answer: u64,
-    range: u64,
+    ranges: &[u64],
     words: [u64; 4],
 ) {
     let (read_only, driver) = (words[0] != 0, words[1]);
@@ -1834,14 +1868,21 @@ fn rewire<D: Rewirable>(
     let refuse = |status: u32, why: &str| {
         WORK_UNTIL.store(0, Ordering::Relaxed);
         println!("files: the supervisor's new driver is not taken: {why}");
-        let _ = delete(range);
+        for &range in ranges {
+            let _ = delete(range);
+        }
         let _ = reply(answer, &Message::new(status, [0; 4]));
     };
+    if ranges.len() != current.len() {
+        refuse(status::INVALID, "there is not one range for each partition of the volume");
+        return;
+    }
     // A service that has not noticed the loss (nobody called, nothing was due)
     // is asked of its old driver; one that answers is not gone, and a rewire
     // would throw away what it has not yet made durable for nothing.
     if !server.service.detached() {
-        match current.driver_state() {
+        // One driver serves them all.
+        match current[0].driver_state() {
             Probe::Gone => {}
             Probe::Answers => {
                 refuse(status::INVALID, "the old driver still answers: nothing was lost, nothing is rewired");
@@ -1853,21 +1894,23 @@ fn rewire<D: Rewirable>(
             }
         }
     }
-    let (new, flushed) = match current.rewired(range, read_only) {
-        Ok(new) => new,
+    let joined: Result<Vec<(D, bool)>, u32> = current.iter().zip(ranges).map(|(part, &range)| part.rewired(range, read_only)).collect();
+    let joined = match joined {
+        Ok(joined) => joined,
         Err(status) => {
             refuse(status, "the range or the driver did not do as the pool needs");
             return;
         }
     };
-    // The old range goes, the new one is the pool's. From here the device is
+    // The old ranges go, the new ones are the pool's. From here the devices are
     // the new driver's; the flag of the loss is cleared before the pool opens.
-    if let Some(old) = current.range_slot().filter(|&old| old != range) {
+    for old in current.iter().filter_map(D::range_slot).filter(|old| !ranges.contains(old)) {
         let _ = delete(old);
     }
     DRIVER_LOST.store(false, Ordering::Relaxed);
-    *current = new.clone();
-    let opened = server.service.rewire(new, flushed);
+    let flushed = joined.iter().all(|(_, flushed)| *flushed);
+    *current = joined.into_iter().map(|(part, _)| part).collect();
+    let opened = server.service.rewire_parts(current.clone(), flushed);
     WORK_UNTIL.store(0, Ordering::Relaxed);
     match opened {
         Ok(()) => {}

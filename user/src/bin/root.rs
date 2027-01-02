@@ -2298,19 +2298,29 @@ fn virtio_steps(
     // The driver binds the file service's first session to the partition before the service starts: without it the
     // `OPEN` is refused, and the whole disk is never opened to it (`nacre_blk::op::PIN`). What `store` says of the
     // partition is what is bound; a disk with no partition of the pool type has none, and the service opens nothing.
-    pin_first(data_cap, driver_ep)?;
-    let first_driver = derive(driver_ep, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE)
-        .map_err(|_| "could not badge the driver for the file service's first start")?;
-    let mut service = [
-        give(files_ep, wiring::SERVICE, ALL, 0),
-        give(first_driver, 2, SEND | GRANT, 0),
-        give(data_cap, 3, SEND, 0),
-        give(files_ep, 0, 0, 0),
-        give(files_ep, 0, 0, 0),
-    ];
-    let count = disktime::give_to(&mut service, 3);
-    let (files, files_budget) =
-        start_files_kept(boot, wiring::ROLE_DISK_SERVICE as u64, &service[..count]).ok_or("the file service did not start")?;
+    // A volume may have other partitions on the disk: each has a session, a
+    // binding and an endpoint of its own (`docs/design-strands.md` 7.1).
+    let others = pin_first(data_cap, driver_ep, 0)?;
+    let mut more = [0u64; wiring::PARTS_MOST - 1];
+    for (n, cap) in more[..others].iter_mut().enumerate() {
+        *cap = derive(client_ep, SEND | GRANT, 3 + n as u64).map_err(|_| "could not badge another partition of the volume")?;
+        pin_first(*cap, driver_ep, n as u32 + 1)?;
+    }
+    let more = &more[..others];
+    // Without a badge: each of the service's own copies has one.
+    let first_driver = derive(driver_ep, SEND | GRANT, 0).map_err(|_| "could not badge the driver for the file service's first start")?;
+    let mut service = [give(files_ep, 0, 0, 0); 3 + 2 * wiring::PARTS_MOST];
+    service[0] = give(files_ep, wiring::SERVICE, ALL, 0);
+    service[1] = give(first_driver, 2, SEND | GRANT, nacre_blk::FIRST_FILES_BADGE);
+    service[2] = give(data_cap, 3, SEND, 0);
+    for (n, cap) in more.iter().enumerate() {
+        let (to_driver, to_store) = wiring::part_slots(n + 1);
+        service[3 + 2 * n] = give(first_driver, to_driver, SEND | GRANT, nacre_blk::part_badge(nacre_blk::FIRST_FILES_BADGE, n as u32 + 1));
+        service[4 + 2 * n] = give(*cap, to_store, SEND, 0);
+    }
+    let count = disktime::give_to(&mut service, 3 + 2 * others);
+    let argument = wiring::ROLE_DISK_SERVICE as u64 | (others as u64) << wiring::OTHERS_SHIFT;
+    let (files, files_budget) = start_files_kept(boot, argument, &service[..count]).ok_or("the file service did not start")?;
     kept[1] = Some(files_budget);
     delete(first_driver).map_err(|_| "could not release the file service's first capability")?;
     if shell {
@@ -2321,12 +2331,12 @@ fn virtio_steps(
         domain_end(files).map_err(|_| "the file service did not end")?;
         wait_ended(files, "the file service did not end")?;
         delete(files).map_err(|_| "virtio-blk could not delete")?;
-        let range = take_range(data_cap);
+        let ranges = take_ranges(data_cap, more);
         domain_end(store).map_err(|_| "storage manager did not end")?;
         wait_ended(store, "storage manager did not end")?;
         // Its session and the file service's first, as below. The supervisor
         // retries what fails here.
-        for badge in nacre_blk::FIRST_START_BADGES {
+        for badge in first_badges(others) {
             let _ = (0..2).any(|_| supervise_storage::release_session(driver_ep, badge));
         }
         // Their budgets go after the sessions are released: a write of theirs still in
@@ -2335,7 +2345,7 @@ fn virtio_steps(
         gone(store_budget);
         kept[0] = None;
         kept[1] = None;
-        for held in [store, client_ep, data_cap] {
+        for held in [store, client_ep, data_cap].into_iter().chain(more.iter().copied()) {
             delete(held).map_err(|_| "virtio-blk could not delete")?;
         }
         // Whether it takes writes is the supervisor's to say: it knows what
@@ -2346,10 +2356,10 @@ fn virtio_steps(
         // Nothing here hands the driver back: this program ends when the shell
         // does, which is never, and what a commit made durable stays so.
         let first = driver.take().ok_or("no driver")?;
-        let range = range?;
+        let ranges = ranges?;
         // The supervisor has the driver and its budget from here.
         kept[2] = None;
-        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range, terminal).0;
+        return supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, terminal).0;
     }
     // The `storage-bench` kernel's marker: the client on the data partition
     // is the bench, not the boot counter (`docs/storage-bench.md`).
@@ -2387,8 +2397,8 @@ fn virtio_steps(
     delete(files).map_err(|_| "virtio-blk could not delete")?;
     // Both ranges, while the storage manager is still the driver's client.
     // A disk with no partition of the pool type has none to hand out.
-    let range = match take_range(data_cap) {
-        Ok(range) => Some(range),
+    let ranges = match take_ranges(data_cap, more) {
+        Ok(ranges) => Some(ranges),
         Err(what) => {
             println!("root: no range for the data partition ({what}); the file service is not started again");
             None
@@ -2405,7 +2415,7 @@ fn virtio_steps(
     let bound = start(
         boot,
         "bound",
-        u64::from(nvme) | u64::from(range.is_some()) << 1,
+        u64::from(nvme) | u64::from(ranges.is_some()) << 1,
         &[
             give(bound_cap, 0, SEND | GRANT, 0),
             give(bound_driver, 1, SEND | GRANT, 0),
@@ -2428,7 +2438,7 @@ fn virtio_steps(
     // their programs: each would hold one of the driver's places (and a
     // dead client's buffer) for the driver's life. The supervisor retries what
     // fails here.
-    for badge in nacre_blk::FIRST_START_BADGES {
+    for badge in first_badges(others) {
         if !(0..2).any(|_| supervise_storage::release_session(driver_ep, badge)) {
             println!("root: the driver did not release a first-start session; it is tried again before the next start");
         }
@@ -2441,7 +2451,7 @@ fn virtio_steps(
     gone(store_budget);
     kept[0] = None;
     kept[1] = None;
-    for held in [store, bound, bound_cap, ready, go, client_ep, data_cap] {
+    for held in [store, bound, bound_cap, ready, go, client_ep, data_cap].into_iter().chain(more.iter().copied()) {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
     }
     // The pool is already on the partition. This start calls the driver, and
@@ -2449,23 +2459,24 @@ fn virtio_steps(
     // instance node, and starts another instance if this one dies
     // (`docs/design-restart.md` 6.1, `docs/restart-r3.md`).
     let mut again = None;
-    if let Some(range) = range {
+    if let Some(ranges) = ranges {
         if bench {
             // The bench's reopen start is not supervised: it measures, and a
-            // restart would measure something else (`docs/restart-r3.md`).
-            unsupervised_files(boot, files_ep, grants, driver_ep, range, true)?;
-            again = Some(range);
+            // restart would measure something else (`docs/restart-r3.md`). Its
+            // volume is one partition.
+            unsupervised_files(boot, files_ep, grants, driver_ep, ranges.all()[0], true)?;
+            again = Some(ranges);
         } else {
             // The driver is supervised with the file service: a death of
             // either is restarted, the driver's with `files` after it
             // (`docs/restart-r5.md`). What is running comes back.
             let first = driver.take().ok_or("no driver")?;
             let (result, outcome) =
-                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, range, terminal);
+                supervise_storage::run(boot, nvme, files_ep, grants, driver_ep, function, first, ranges, terminal);
             driver = outcome.driver;
             // What came back may be another instance, on a budget of its own.
             kept[2] = driver.as_ref().map(|d| d.budget);
-            again = Some(outcome.range);
+            again = Some(outcome.ranges);
             // A given-up pair closed the driver's endpoint: nothing to send a shutdown through.
             if outcome.closed {
                 *asked = None;
@@ -2492,6 +2503,7 @@ fn virtio_steps(
     // function it held is detached. The function itself is let go last, which
     // spends it, as the driver's own end did when it claimed it.
     let _ = destroy(driver.budget);
+    let again = again.iter().flat_map(supervise_storage::Ranges::all).copied();
     for held in [driver.domain, driver.budget, driver_ep, files_ep, grants].into_iter().chain(again).chain(function)
     {
         delete(held).map_err(|_| "virtio-blk could not delete")?;
@@ -2499,21 +2511,33 @@ fn virtio_steps(
     Ok(())
 }
 
-/// Asks `store` what the data partition is (`INFO`) and has the driver bind the first file service's session to it. Writes
-/// are bound only where the partition and the driver both take them.
+/// The badges of the first start's sessions, for a volume with `others` partitions beside the first.
+fn first_badges(others: usize) -> impl Iterator<Item = u64> {
+    let more = (1..=others as u32).map(|part| nacre_blk::part_badge(nacre_blk::FIRST_FILES_BADGE, part));
+    nacre_blk::FIRST_START_BADGES.into_iter().chain(more)
+}
+
+/// Asks `store` what the data partition is (`INFO`) and has the driver bind the first file service's session for it, which
+/// is partition `part` of the volume. Writes are bound only where the partition and the driver both take them. Answers how
+/// many other partitions the volume has.
 #[inline(never)]
-fn pin_first(data_cap: u64, driver_ep: u64) -> Result<(), &'static str> {
+fn pin_first(data_cap: u64, driver_ep: u64, part: u32) -> Result<usize, &'static str> {
     use nacre_blk::info_flag;
     let asked = call(data_cap, &Message::new(nacre_blk::op::INFO, [0; 4]), 0, clock().saturating_add(VIRTIO_PATIENCE));
     let info = match asked {
         Ok(answer) if answer.label == nacre_blk::answer::OK => answer,
         // No partition of the pool type: there is nothing to bind, and nothing to open.
-        Ok(_) => return Ok(()),
+        Ok(_) => return Ok(0),
         Err(_) => return Err("the storage manager did not say what the data partition is"),
     };
+    let others = nacre_store::others_of(info.words[3]) as usize;
+    if others >= user::files::wiring::PARTS_MOST {
+        return Err("the storage manager says that the volume has more partitions than one may have");
+    }
     let write = info.words[3] & (info_flag::READ_ONLY | info_flag::WRITES_REFUSED) == 0;
-    if supervise_storage::pin_session(driver_ep, nacre_blk::FIRST_FILES_BADGE, info.words[2], info.words[0], write) {
-        Ok(())
+    let badge = nacre_blk::part_badge(nacre_blk::FIRST_FILES_BADGE, part);
+    if supervise_storage::pin_session(driver_ep, badge, info.words[2], info.words[0], write) {
+        Ok(others)
     } else {
         Err("the driver would not bind the file service's first session to its partition")
     }
@@ -3057,6 +3081,23 @@ fn take_range(endpoint: u64) -> Result<u64, &'static str> {
         }
         _ => Err("the storage manager gave no range"),
     }
+}
+
+/// The ranges of the volume's partitions: `first`'s, and those of `more`. All of them, or none.
+fn take_ranges(first: u64, more: &[u64]) -> Result<supervise_storage::Ranges, &'static str> {
+    let mut ranges = supervise_storage::Ranges::one(take_range(first)?);
+    for &endpoint in more {
+        match take_range(endpoint) {
+            Ok(range) if ranges.push(range) => {}
+            other => {
+                for &range in ranges.all() {
+                    let _ = delete(range);
+                }
+                return Err(other.err().unwrap_or("the volume has too many partitions"));
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 fn wait_ended(domain: u64, what: &'static str) -> Result<(), &'static str> {

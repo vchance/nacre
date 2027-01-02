@@ -1280,7 +1280,8 @@ fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
         rig.service.take_interrupted();
         let first = Driver::on(one.clone());
         let second = Driver { lost: first.lost.clone(), budget: first.budget.clone(), ..Driver::on(two.clone()) };
-        if round == 2 {
+        // The last, since a pool that once did not open takes no writes again.
+        if round == 3 {
             assert!(matches!(rig.service.rewire_parts(vec![first.clone()], true), Err(RewireError::Open(_))));
             assert!(rig.service.detached());
         }
@@ -1295,7 +1296,6 @@ fn a_volume_of_two_partitions_is_put_on_a_new_driver_with_both() {
         }
     }
     let fs = rig.service.fs().unwrap();
-    fs.checkpoint().unwrap();
     let second = fs.parts()[1].first;
     assert!(fs.check().unwrap().ok() && fs.live_runs().unwrap().iter().any(|run| run.address >= second));
 }
