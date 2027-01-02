@@ -209,6 +209,12 @@ impl Rig {
         }
     }
 
+    /// A `DESTROY` looks at as many domains and threads a hold as in a kernel,
+    /// which here is all there are: for a test that counts its other steps.
+    pub fn whole_pass(&self) {
+        self.scheduler.global().sweep_step = crate::scheduler::SWEEP_STEP;
+    }
+
     /// An object the kernel made and keeps a reference to, so it outlives the
     /// processes that hold it.
     /// A budget the kernel makes and keeps, counted by `check`.

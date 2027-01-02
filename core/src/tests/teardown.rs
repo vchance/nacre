@@ -802,6 +802,7 @@ fn a_budget_destroyed_from_below_leaves_its_parent() {
 fn what_was_reclaimed_is_counted() {
     use crate::metrics::Reclaimed;
     let mut w = world();
+    w.rig.whole_pass();
     w.create(w.sub, ENDPOINT);
     w.ok(call::ALLOCATE, [w.sub, 1, 0, 0]);
     w.destroy();
@@ -1004,6 +1005,7 @@ fn a_map_of_a_devices_registers_stops_when_their_destroy_begins() {
 fn holders_act_between_the_steps_that_make_their_capabilities_dead() {
     for kind in [NOTIFICATION, ENDPOINT, abi::kind::CONTEXT] {
         let mut w = world();
+        w.rig.whole_pass();
         let made = w.create(w.sub, kind);
         let object = w.rig.object_in(w.p, made).expect("made");
         let (q, r) = (other(&mut w, &[]), other(&mut w, &[]));
@@ -1052,6 +1054,7 @@ fn holders_act_between_the_steps_that_make_their_capabilities_dead() {
 #[test]
 fn a_budget_with_many_holders_goes_in_steps() {
     let mut w = world();
+    w.rig.whole_pass();
     let q = other(&mut w, &[]);
     while w.rig.scheduler.free_slots(w.rig.domain(q)) != 0 {
         give(&w.rig, w.p, w.sub, q);
