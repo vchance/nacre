@@ -973,6 +973,26 @@ impl<H: Host> Locked<'_, '_, H> {
             _ => {}
         }
 
+        // Before the object can go.
+        self.wake_unheld(d, &capability);
+        // The last capability to receive from an endpoint closes it, waking
+        // every sender and caller still queued.
+        self.note_unreceived(&capability);
+        // The last capability to a reply object: whoever waits on it, to be
+        // armed or answered, will wait for ever.
+        if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
+            self.drop_reply(capability.slot);
+        }
+        // A dead capability holds nothing.
+        if capability.kind != Kind::Dead {
+            self.release(capability.object);
+        }
+    }
+
+    /// `capability` has left domain `d`'s table, deleted or moved to another
+    /// domain: the threads of `d` that wait for what they now have no
+    /// capability to wait for are woken with `GONE`. No object is locked.
+    pub(super) fn wake_unheld(&mut self, d: usize, capability: &Capability) {
         // A thread waiting on an object its domain no longer holds would wait
         // forever. It leaves the queue before the object can go: a waiter's
         // domain holds a capability, so the object outlives the waiter until
@@ -1017,18 +1037,6 @@ impl<H: Host> Locked<'_, '_, H> {
                     &How::Wake(short([status::GONE, 0, 0, 0])),
                 );
             }
-        }
-        // The last capability to receive from an endpoint closes it, waking
-        // every sender and caller still queued.
-        self.note_unreceived(&capability);
-        // The last capability to a reply object: whoever waits on it, to be
-        // armed or answered, will wait for ever.
-        if capability.kind == Kind::Reply && self.g.objects.references(capability.object) == 1 {
-            self.drop_reply(capability.slot);
-        }
-        // A dead capability holds nothing.
-        if capability.kind != Kind::Dead {
-            self.release(capability.object);
         }
     }
 }
