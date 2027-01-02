@@ -643,7 +643,7 @@ fn versions_and_pools_of_more_parts() {
             let opened = open(joined, read_only).map(|fs| fs.info());
             match opened {
                 // One that has left is not missed.
-                Err(Error::Parts) if state == format::PartState::Out => {}
+                Ok(info) if state == format::PartState::Out => assert_eq!((info.sequence, info.missing_part, info.read_only), (3, None, read_only)),
                 // The newest root needs a part that is not here. The one before
                 // it does not, and can be read.
                 Err(Error::MissingPart(id)) if state != format::PartState::Out && !read_only => assert_eq!(id, [3; 16]),
@@ -653,8 +653,15 @@ fn versions_and_pools_of_more_parts() {
                 other => panic!("{state:?}, read-only {read_only}: {other:?}"),
             }
         }
-        assert_eq!(open(with_root(&image, |r| r.moved = 1), read_only).err(), Some(Error::Parts));
-        assert_eq!(open(with_root(&image, |r| r.moved_entries = 1), read_only).err(), Some(Error::Parts));
+        // Sums of the moved table that cannot be: the root does not read.
+        for (moved, moved_entries) in [(1, 0), (0, 1), (1, 2)] {
+            let opened = open(with_root(&image, |r| (r.moved, r.moved_entries) = (moved, moved_entries)), read_only);
+            match opened.map(|fs| fs.info().rolled_back_from) {
+                Ok(from) if read_only => assert_eq!(from, Some(3)),
+                Err(error) if !read_only => assert_eq!(error, Error::OlderRoot { newest: 3, readable: 2 }),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     // The rings do not say which root counts: two different records of one

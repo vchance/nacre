@@ -182,6 +182,18 @@ fn a_file_joins_a_pool() {
         assert!(std::fs::read(Path::new(&to).join("large")).unwrap() == pattern(7, 9 << 20));
         std::fs::remove_dir_all(&to).unwrap();
     }
+    // The first leaves again; the second would not fit into it.
+    let (ok, out) = tool(&["separate", &one, &two, "--with", &two]);
+    assert!(!ok && out.contains("too few"), "{out}");
+    assert!(!tool(&["stay", &one, "--with", &two]).0 && !tool(&["separate", &one, &small, "--with", &two]).0);
+    let (ok, out) = tool(&["separate", &two, &one, "--with", &one]);
+    assert!(ok && out.matches("InUse").count() == 1, "{out}");
+    assert!(!tool(&["info", &one]).0);
+    let (ok, out) = tool(&["check", &two]);
+    assert!(ok && out.contains("sound"), "{out}");
+    let to = path("out");
+    assert!(tool(&["export", &two, &to]).0);
+    assert!(std::fs::read(Path::new(&to).join("large")).unwrap() == pattern(7, 9 << 20));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

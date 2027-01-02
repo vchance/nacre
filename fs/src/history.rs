@@ -34,6 +34,7 @@ const DEAD_SLICE: usize = 1024;
 struct Dead {
     blocks: u64,
     runs: u64,
+    items: u64,
     ranges: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -386,7 +387,7 @@ impl<D: BlockDevice> Fs<D> {
     fn dead_ranges(&mut self, sequence: u64) -> Result<Dead, Error> {
         let (before, after) = self.neighbours(sequence)?;
         let high = key(table::DEAD, &[VOLUME, after + 1], &[]);
-        let (mut blocks, mut runs, mut at_end) = (0, 0, u64::MAX);
+        let (mut blocks, mut runs, mut items, mut at_end) = (0, 0, 0, u64::MAX);
         let mut ranges: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let (mut adjoins, mut bad) = (false, false);
         self.pool.scan(&mut self.st, &Self::dead_from(sequence), Some(&high), &mut |k, v| {
@@ -396,6 +397,7 @@ impl<D: BlockDevice> Fs<D> {
                     if goes {
                         let count = u64::from(u32::from_le_bytes(count));
                         blocks += count;
+                        items += 1;
                         runs += u64::from(address != at_end);
                         at_end = address.saturating_add(count);
                         let end = [k, &[0]].concat();
@@ -413,7 +415,7 @@ impl<D: BlockDevice> Fs<D> {
         if bad {
             return Err(Error::Corrupt("dead list"));
         }
-        Ok(Dead { blocks, runs, ranges })
+        Ok(Dead { blocks, runs, items, ranges })
     }
 
     fn droppable(&mut self, sequence: u64) -> Result<(), Error> {
@@ -492,7 +494,7 @@ impl<D: BlockDevice> Fs<D> {
         if self.too_many.contains(&sequence) {
             return Err(Error::TooManyPieces);
         }
-        let Dead { runs, ranges: mut going, .. } = self.dead_ranges(sequence)?;
+        let Dead { runs, items, ranges: mut going, .. } = self.dead_ranges(sequence)?;
         if runs > self.give_up_runs {
             self.too_many.insert(sequence);
             self.left_unsaid += 1;
@@ -502,7 +504,7 @@ impl<D: BlockDevice> Fs<D> {
         going.push((commit.clone(), [&commit[..], &[0]].concat()));
         // What is due is free only after this.
         self.take_over()?;
-        self.room_to_drop(going)?;
+        self.room_to_drop(going, items)?;
         self.mutate(|fs| {
             let k = fs.next();
             let mut freed = 0;
@@ -513,7 +515,7 @@ impl<D: BlockDevice> Fs<D> {
                 from = [&last.0[..], &[0]].concat();
                 for (at, address, count) in dead {
                     fs.pool.delete(&mut fs.st, &at)?;
-                    fs.st.space.defer(k, address, count)?;
+                    fs.give_back(k, address, count)?;
                     fs.vol.dead_blocks = fs
                         .vol
                         .dead_blocks

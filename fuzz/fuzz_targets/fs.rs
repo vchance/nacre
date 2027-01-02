@@ -13,17 +13,17 @@ use libfuzzer_sys::fuzz_target;
 use nacre_fs::device::BLOCK;
 use nacre_fs::format::{self, CommitRecord, DATA_FIRST, Geometry, Label, NodeImage, ObjectRecord, Pointer, RootRecord, SLOTS, VolumeRecord};
 use nacre_fs::model::observe;
-use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, OpenOptions, Retention, Stamp, WallClock};
+use nacre_fs::{Durability, Error, ExportSink, FormatOptions, Fs, LiveRun, MemDevice, Moving, OpenOptions, Retention, Slice, Stamp, WallClock};
 
 /// The bytes of a root record with anything in them, to the end of the first
 /// four entries of its table of parts.
 const ROOT_USED: usize = 1280;
 
 struct Base {
-    /// Each part's, and where its addresses begin.
+    /// Each part's.
     images: Vec<Vec<u8>>,
-    firsts: Vec<u64>,
-    runs: Vec<LiveRun>,
+    /// What is in use, and where its first block lies: the part, and the byte.
+    runs: Vec<(LiveRun, usize, usize)>,
     sequence: u64,
     /// Of each part, the newest root's slot, in ring A and in ring B.
     roots: Vec<[usize; 2]>,
@@ -35,10 +35,11 @@ fn bytes(seed: u8, length: usize) -> Vec<u8> {
     (0..length).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
 
-/// A pool of one part, or of two.
-fn base(two: bool) -> &'static Base {
-    static BASES: [OnceLock<Base>; 2] = [const { OnceLock::new() }; 2];
-    BASES[usize::from(two)].get_or_init(|| {
+/// A pool of one part, of two, or of two the first of which is half moved off.
+fn base(kind: usize) -> &'static Base {
+    let two = kind > 0;
+    static BASES: [OnceLock<Base>; 3] = [const { OnceLock::new() }; 3];
+    BASES[kind].get_or_init(|| {
         let options = FormatOptions {
             pool: *b"nacre fuzz pool!",
             name: "fuzz".into(),
@@ -77,18 +78,37 @@ fn base(two: bool) -> &'static Base {
         let commits = fs.commits().unwrap();
         fs.pin("pin", commits[2].sequence).unwrap();
         fs.drop_commit(commits[1].sequence).unwrap();
+        fs.checkpoint().unwrap();
+        if kind == 2 {
+            let first = fs.parts()[0].id;
+            fs.separate(&first).unwrap();
+            let holds = fs.separation().unwrap().left;
+            while fs.separation().unwrap().left > holds / 2 {
+                fs.move_some(Slice { blocks: 3, pieces: 3 }).unwrap();
+            }
+        }
         let sequence = fs.checkpoint().unwrap();
-        assert!(fs.check().unwrap().ok());
-        let runs = fs.live_runs().unwrap();
+        let report = fs.check().unwrap();
+        assert!(report.ok() && (report.moved_blocks > 5) == (kind == 2), "{report:?}");
         let tree = observe(&mut fs, &root).unwrap();
-        let firsts: Vec<u64> = fs.parts().iter().map(|part| part.first).collect();
+        let runs: Vec<(LiveRun, usize, usize)> = fs
+            .live_runs()
+            .unwrap()
+            .into_iter()
+            .map(|mut run| {
+                // As far as it lies together, where it was moved in pieces.
+                let (part, block, blocks) = fs.places(run.address, run.blocks).unwrap()[0];
+                run.bytes = run.bytes.min(blocks * BLOCK as u64);
+                (run, part, block as usize * BLOCK)
+            })
+            .collect();
         let images: Vec<Vec<u8>> = fs.into_devices().into_iter().map(MemDevice::into_image).collect();
         let slots = |image: &Vec<u8>| {
             let geo = Geometry::new((image.len() / BLOCK) as u64).unwrap();
             [0, 1].map(|ring| geo.slot(ring, sequence % SLOTS) as usize * BLOCK)
         };
-        assert!(!two || runs.iter().any(|run| run.address >= firsts[1]), "nothing lies on the second part");
-        Base { roots: images.iter().map(slots).collect(), images, firsts, runs, sequence, tree }
+        assert!(!two || [0, 1].iter().all(|part| runs.iter().any(|run| run.1 == *part)), "nothing lies on one part");
+        Base { roots: images.iter().map(slots).collect(), images, runs, sequence, tree }
     })
 }
 
@@ -156,6 +176,22 @@ fn exercise(base: &Base, images: Vec<Vec<u8>>, verify: bool, write: bool, patche
     fs.set_smallest_part(256);
     let _ = fs.join(MemDevice::new(256), [9; 16]);
     let _ = fs.check();
+    // A move goes on over the damage, or begins.
+    let first = fs.parts()[0].id;
+    let _ = fs.separate(&first);
+    for _ in 0..200 {
+        match fs.move_some(Slice::default()) {
+            Ok(Moving::More) => {}
+            Ok(Moving::Unread) => {
+                let _ = fs.unread_files();
+                let _ = fs.give_up_unread();
+                break;
+            }
+            _ => break,
+        }
+    }
+    let _ = fs.stop_separating();
+    let _ = fs.check();
     let _ = Fs::open_parts(fs.into_devices(), options).map(|mut fs| fs.check());
 }
 
@@ -219,7 +255,7 @@ fuzz_target!(|data: &[u8]| {
     }
     // Patches: where (a kind of place, which one, an offset in it), how many
     // bytes, and the bytes.
-    let base = base(mode & 16 != 0);
+    let base = base(if mode & 16 == 0 { 0 } else { 1 + usize::from(mode & 3 != 1) });
     let mut images = base.images.clone();
     let parts = images.len();
     let mut patched = false;
@@ -248,15 +284,14 @@ fuzz_target!(|data: &[u8]| {
             3 => (part, offset % 130 * BLOCK % images[part].len(), BLOCK),
             _ => {
                 // A block in use; nodes more often than chunks.
-                let nodes = base.runs.iter().filter(|r| r.what != "chunk").count();
+                let nodes = base.runs.iter().filter(|r| r.0.what != "chunk").count();
                 let run = if place % 8 < 7 {
-                    base.runs.iter().filter(|r| r.what != "chunk").nth(usize::from(*which) % nodes)
+                    base.runs.iter().filter(|r| r.0.what != "chunk").nth(usize::from(*which) % nodes)
                 } else {
                     base.runs.get(usize::from(*which) % base.runs.len())
                 };
-                let run = run.unwrap();
-                let part = base.firsts.partition_point(|&first| first <= run.address) - 1;
-                (part, (DATA_FIRST + run.address - base.firsts[part]) as usize * BLOCK, run.bytes as usize)
+                let (run, part, start) = run.unwrap();
+                (*part, *start, run.bytes as usize)
             }
         };
         let at = offset % span;

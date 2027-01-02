@@ -12,7 +12,8 @@ use crate::blake3;
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::rings::Part;
 use crate::runs::Runs;
-use crate::format::{Geometry, Hash, KIND_NODE, Label, NODE, NodeImage, Pointer};
+use crate::format::{Geometry, Hash, KIND_NODE, Label, NODE, NODE_BLOCKS, NodeImage, PartTable, Pointer, TREE_POOL};
+use crate::moved::Moved;
 use crate::tree::Node;
 
 /// The most waiting runs one checkpoint frees.
@@ -25,11 +26,16 @@ pub(crate) const MATURE_RUNS: usize = 16 << 10;
 pub(crate) struct Space {
     /// The addresses there are: of each part, rising, and no two touching.
     addresses: Vec<Range<u64>>,
+    /// Those of the part that is leaving: nothing is given out of them.
+    closed: Option<Range<u64>>,
     free: Runs,
+    /// On every part, and how many of them on the one that is leaving.
     pub free_blocks: u64,
+    closed_free: u64,
     /// By the sequence number they have waited since.
     waiting: BTreeMap<u64, Runs>,
     pub waiting_blocks: u64,
+    closed_waiting: u64,
     cursor: u64,
     /// Sets: the counts say nothing.
     touched_free: Runs,
@@ -54,6 +60,105 @@ impl Space {
         self.release(addresses.start, addresses.end - addresses.start)
     }
 
+    /// Nothing more is given out of `part`, the addresses of one; or, for
+    /// `None`, every part gives again.
+    pub fn close(&mut self, part: Option<Range<u64>>) {
+        self.closed = part;
+        let inside = |&(at, _): &(u64, u64)| self.is_closed(at);
+        let free = self.free.iter().filter(inside).map(|(_, count)| count).sum();
+        let waiting = self.waiting.values().flat_map(Runs::iter).filter(inside).map(|(_, count)| count).sum();
+        (self.closed_free, self.closed_waiting) = (free, waiting);
+    }
+
+    fn is_closed(&self, at: u64) -> bool {
+        self.closed.as_ref().is_some_and(|part| part.contains(&at))
+    }
+
+    /// The free blocks that can be given out.
+    pub fn open_free(&self) -> u64 {
+        self.free_blocks - self.closed_free
+    }
+
+    /// The waiting blocks that can be given out once they are free.
+    pub fn open_waiting(&self) -> u64 {
+        self.waiting_blocks - self.closed_waiting
+    }
+
+    /// The blocks of the closed part that are free, and that wait.
+    pub fn closed_blocks(&self) -> (u64, u64) {
+        (self.closed_free, self.closed_waiting)
+    }
+
+    /// Takes free runs of the closed part out of the table, `most` at most.
+    /// How many it took.
+    pub fn take_out(&mut self, most: usize) -> usize {
+        let Some(part) = self.closed.clone() else { return 0 };
+        let runs: Vec<(u64, u64)> = self.free.from(part.start).take_while(|&(at, _)| at < part.end).take(most).collect();
+        for &(at, count) in &runs {
+            self.free.remove(at);
+            self.touched_free.insert(at, 1);
+            self.free_blocks -= count;
+            self.closed_free -= count;
+        }
+        runs.len()
+    }
+
+    /// The closed part is out: none of its addresses is in either table.
+    pub fn forget_closed(&mut self) {
+        if let Some(part) = self.closed.take() {
+            self.addresses.retain(|other| *other != part);
+        }
+        (self.closed_free, self.closed_waiting) = (0, 0);
+    }
+
+    /// The end of the free or waiting run that `at` is in, if it is in one.
+    pub fn idle_until(&self, at: u64) -> Option<u64> {
+        let end = |runs: &Runs| runs.at_or_before(at).map(|(start, count)| start + count).filter(|&end| end > at);
+        end(&self.free).or_else(|| self.waiting.values().find_map(end))
+    }
+
+    /// Where the next free or waiting run after `at` begins.
+    pub fn next_idle(&self, at: u64) -> Option<u64> {
+        let next = |runs: &Runs| runs.from(at).next().map(|(start, _)| start);
+        next(&self.free).into_iter().chain(self.waiting.values().filter_map(next)).min()
+    }
+
+    /// The addresses of the closed part, if there is one.
+    pub fn closed_part(&self) -> Option<Range<u64>> {
+        self.closed.clone()
+    }
+
+    /// Every free run, and every waiting one.
+    #[allow(clippy::type_complexity)]
+    pub fn every_run(&self) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+        (self.free.iter().collect(), self.waiting.values().flat_map(Runs::iter).collect())
+    }
+
+    /// Whether what is counted is what the runs say, of all parts and of the
+    /// closed one.
+    pub fn counts_are_right(&self) -> bool {
+        let (free, waiting) = self.every_run();
+        let sum = |runs: &[(u64, u64)]| runs.iter().map(|run| run.1).sum::<u64>();
+        let closed = self.closed.as_ref().map_or((0, 0), |part| {
+            let (free, waiting, _) = self.inside(part);
+            (free, waiting)
+        });
+        (sum(&free), sum(&waiting)) == (self.free_blocks, self.waiting_blocks) && closed == self.closed_blocks()
+    }
+
+    /// The free and the waiting blocks among the addresses of a part, and how
+    /// many runs they are.
+    pub fn inside(&self, part: &Range<u64>) -> (u64, u64, u64) {
+        let sum = |runs: &Runs| runs.from(part.start).take_while(|&(at, _)| at < part.end).fold((0, 0), |(blocks, n), (_, count)| (blocks + count, n + 1));
+        let (free, mut runs) = sum(&self.free);
+        let mut waiting = 0;
+        for (blocks, n) in self.waiting.values().map(sum) {
+            waiting += blocks;
+            runs += n;
+        }
+        (free, waiting, runs)
+    }
+
     fn in_range(&self, start: u64, count: u64) -> Result<u64, Error> {
         match start.checked_add(count) {
             Some(end) if count > 0 && self.addresses.iter().any(|part| start >= part.start && end <= part.end) => Ok(end),
@@ -74,6 +179,31 @@ impl Space {
         self.cursor = start + count;
         self.free_blocks -= count;
         Some(start)
+    }
+
+    /// Takes up to `most` adjoining free blocks for content that can be cut
+    /// anywhere: `most` of them if they are there, else what is left of a run
+    /// beside the places for nodes, which nothing else needs, and only then a
+    /// whole run.
+    pub fn alloc_piece(&mut self, most: u64) -> Option<(u64, u64)> {
+        if let Some(start) = self.alloc(most) {
+            return Some((start, most));
+        }
+        let odd = self.from_cursor().find(|&(_, length)| length % NODE_BLOCKS != 0);
+        let Some((start, length)) = odd else {
+            // Every run is shorter than `most`.
+            let (_, length) = self.from_cursor().next()?;
+            return self.alloc(length).map(|start| (start, length));
+        };
+        let count = (length % NODE_BLOCKS).min(most);
+        if length == count {
+            self.free.remove(start);
+        } else {
+            self.free.insert(start, length - count);
+        }
+        self.touched_free.insert(start, 1);
+        self.free_blocks -= count;
+        Some((start + length - count, count))
     }
 
     /// Whether `start` is already free or waiting.
@@ -123,6 +253,9 @@ impl Space {
         self.free.insert(first, length);
         self.touched_free.insert(first, 1);
         self.free_blocks += count;
+        if self.is_closed(start) {
+            self.closed_free += count;
+        }
         Ok(())
     }
 
@@ -156,14 +289,21 @@ impl Space {
         self.touch_waiting(sequence, first);
         self.deferred += self.touched_waiting_runs - touched;
         self.waiting_blocks += count;
+        if self.is_closed(start) {
+            self.closed_waiting += count;
+        }
         Ok(())
     }
 
-    /// The free runs from where the last allocation ended, then from the
-    /// start to there.
+    /// The free runs that can be given out, from where the last allocation
+    /// ended, then from the start to there.
     fn from_cursor(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         let cursor = self.cursor;
-        self.free.from(cursor).chain(self.free.iter().take_while(move |&(start, _)| start < cursor))
+        let within = move |from: u64, to: u64| self.free.from(from).take_while(move |&(start, _)| start < to);
+        let open = move || self.addresses.iter().filter(move |part| self.closed.as_ref() != Some(*part));
+        let after = open().filter(move |part| part.end > cursor).flat_map(move |part| within(part.start.max(cursor), part.end));
+        let before = open().filter(move |part| part.start < cursor).flat_map(move |part| within(part.start, part.end.min(cursor)));
+        after.chain(before)
     }
 
     fn touch_waiting(&mut self, sequence: u64, start: u64) {
@@ -179,9 +319,11 @@ impl Space {
         self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).map(|(_, count)| count).sum()
     }
 
-    /// The blocks of the due runs one call of [`Self::mature`] frees.
+    /// The blocks of the due runs that one call of [`Self::mature`] frees and
+    /// that can then be given out.
     pub fn due_next(&self, upto: u64) -> u64 {
-        self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).take(MATURE_RUNS).map(|(_, count)| count).sum()
+        let due = self.waiting.range(..=upto).flat_map(|(_, runs)| runs.iter()).take(MATURE_RUNS);
+        due.filter(|&(at, _)| !self.is_closed(at)).map(|(_, count)| count).sum()
     }
 
     /// How many runs have waited since `upto` or earlier.
@@ -218,6 +360,9 @@ impl Space {
             }
             self.touch_waiting(sequence, start);
             self.waiting_blocks -= count;
+            if self.is_closed(start) {
+                self.closed_waiting -= count;
+            }
             self.release(start, count)?;
         }
         Ok(())
@@ -341,8 +486,13 @@ const CACHE_BYTES_ROOMY: usize = 16 << 20;
 pub const STREAM_BYTES_MOST: usize = STREAMS * STREAM_BYTES;
 
 pub(crate) struct Store<D> {
-    /// The pool's parts, in the order of their first addresses. One at least.
+    /// The pool's parts that it needs, in the order of their first addresses.
+    /// One at least.
     pub parts: Vec<PartHere<D>>,
+    /// What the root says of each part, one that is out among them.
+    pub table: PartTable,
+    /// Where blocks lie that are not at their own place (`moved.rs`).
+    pub moved: Moved,
     pub space: Space,
     /// Clean nodes, named by address and checked against the hash, in two
     /// generations of half the bytes each: a node found in the older goes to
@@ -535,10 +685,12 @@ impl Kept {
 }
 
 impl<D: BlockDevice> Store<D> {
-    pub fn new(parts: Vec<PartHere<D>>) -> Self {
+    pub fn new(parts: Vec<PartHere<D>>, table: PartTable) -> Self {
         Self {
             space: Space::new(parts.iter().map(|part| part.geo.addresses()).collect()),
             parts,
+            table,
+            moved: Moved::default(),
             cache: Default::default(),
             cached: [0; 2],
             cache_limit: CACHE_BYTES_ROOMY,
@@ -566,7 +718,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// Which part has the `blocks` blocks from `address` on, and where; `None`
     /// if they are not all addresses of one part, or none.
-    fn place(&self, address: u64, blocks: u64) -> Option<(usize, u64)> {
+    pub(crate) fn place(&self, address: u64, blocks: u64) -> Option<(usize, u64)> {
         let end = address.checked_add(blocks)?;
         let at = self.parts.iter().position(|part| {
             let has = part.geo.addresses();
@@ -575,15 +727,41 @@ impl<D: BlockDevice> Store<D> {
         Some((at, self.parts[at].geo.device_block(address)))
     }
 
-    /// Reads and verifies the run a pointer names. Never returns bytes that
-    /// failed their hash.
+    /// Reads the blocks at the own places of `blocks` addresses from `address`
+    /// on.
+    pub fn read_places(&mut self, address: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        let blocks = (bytes.len() / BLOCK) as u64;
+        let (part, at) = self.place(address, blocks).ok_or(Error::Corrupt("pointer outside the data area"))?;
+        self.drain_if_queued(address, blocks)?;
+        self.parts[part].dev.read(at, bytes).map_err(Error::Device)
+    }
+
+    /// Reads and verifies the run a pointer names, which is in a volume's tree
+    /// or names one, so that its blocks may have been moved. Never returns
+    /// bytes that failed their hash.
     pub fn read_run(&mut self, pointer: &Pointer) -> Result<Vec<u8>, Error> {
-        let blocks = pointer.blocks();
-        let (part, at) = self.place(pointer.address, blocks).ok_or(Error::Corrupt("pointer outside the data area"))?;
+        if !self.may_be_moved(pointer.address) {
+            return self.read_own(pointer);
+        }
+        let pieces = self.resolve(pointer.address, pointer.blocks())?;
+        self.read_pieces(pointer, &pieces)
+    }
+
+    /// [`Store::read_run`] for a node of the pool's tree, which is always at its
+    /// own place.
+    fn read_own(&mut self, pointer: &Pointer) -> Result<Vec<u8>, Error> {
+        self.read_pieces(pointer, &[(pointer.address, pointer.blocks())])
+    }
+
+    fn read_pieces(&mut self, pointer: &Pointer, pieces: &[(u64, u64)]) -> Result<Vec<u8>, Error> {
         self.reads += 1;
-        self.drain_if_queued(pointer.address, blocks)?;
-        let mut bytes = vec![0; blocks as usize * BLOCK];
-        self.parts[part].dev.read(at, &mut bytes).map_err(Error::Device)?;
+        let mut bytes = vec![0; pointer.blocks() as usize * BLOCK];
+        let mut rest = &mut bytes[..];
+        for &(place, blocks) in pieces {
+            let (piece, after) = rest.split_at_mut(blocks as usize * BLOCK);
+            self.read_places(place, piece)?;
+            rest = after;
+        }
         bytes.truncate(pointer.length as usize);
         if self.verify && blake3::hash(&bytes) != pointer.hash {
             return Err(Error::Mismatch(pointer.address));
@@ -679,13 +857,23 @@ impl<D: BlockDevice> Store<D> {
         let mut places = Vec::with_capacity(1 + next.len());
         let mut part = None;
         for (offset, p) in core::iter::once((spot.offset, pointer)).chain(next.iter().map(|(offset, p)| (*offset, p))) {
-            let Some((on, at)) = self.place(p.address, p.blocks()).filter(|_| p.length as usize <= RUN_KEPT) else {
+            let place = if self.may_be_moved(p.address) {
+                // One that lies in pieces is read by itself.
+                match self.resolve(p.address, p.blocks()).as_deref() {
+                    Ok([(place, _)]) => *place,
+                    _ if offset == spot.offset => return Ok(None),
+                    _ => continue,
+                }
+            } else {
+                p.address
+            };
+            let Some((on, at)) = self.place(place, p.blocks()).filter(|_| p.length as usize <= RUN_KEPT) else {
                 return Ok(None);
             };
             if *part.get_or_insert(on) != on {
                 continue;
             }
-            self.drain_if_queued(p.address, p.blocks())?;
+            self.drain_if_queued(place, p.blocks())?;
             whole.push((offset, p));
             places.push(at);
         }
@@ -729,7 +917,7 @@ impl<D: BlockDevice> Store<D> {
             self.remember(pointer, node.clone());
             return Ok(node);
         }
-        let bytes = self.read_run(pointer)?;
+        let bytes = if tree == TREE_POOL { self.read_own(pointer)? } else { self.read_run(pointer)? };
         let image = NodeImage::decode(&bytes)?;
         if image.level != pointer.level || image.birth != pointer.birth || image.tree != tree {
             return Err(Error::Corrupt("node is not what its pointer says"));
@@ -769,9 +957,15 @@ impl<D: BlockDevice> Store<D> {
     /// Writes `bytes` at a virtual address, zero-filled to whole blocks, and
     /// returns their hash.
     pub fn write_run(&mut self, address: u64, bytes: &[u8]) -> Result<Hash, Error> {
+        self.write_blocks(address, bytes)?;
+        Ok(blake3::hash(bytes))
+    }
+
+    /// [`Store::write_run`] without the hash.
+    pub fn write_blocks(&mut self, address: u64, bytes: &[u8]) -> Result<(), Error> {
         let blocks = (bytes.len() as u64).div_ceil(BLOCK as u64);
         if blocks == 0 {
-            return Ok(blake3::hash(bytes));
+            return Ok(());
         }
         if self.place(address, blocks).is_none() {
             return Err(Error::Corrupt("write outside the data area"));
@@ -797,7 +991,7 @@ impl<D: BlockDevice> Store<D> {
         if self.behind.len() >= BATCH_EXTENTS || self.behind_bytes >= most {
             self.drain()?;
         }
-        Ok(blake3::hash(bytes))
+        Ok(())
     }
 
     /// Whether a queued write names one of the `blocks` blocks from `address`.
@@ -868,6 +1062,21 @@ pub(crate) fn one_part<D>(dev: D, geo: Geometry) -> PartHere<D> {
     PartHere { dev, label, geo, seat: 0 }
 }
 
+/// A store of such parts.
+#[cfg(test)]
+pub(crate) fn store_of<D: BlockDevice>(parts: Vec<PartHere<D>>) -> Store<D> {
+    use crate::format::{PartEntry, PartState};
+    let entry = |part: &PartHere<D>| PartEntry {
+        id: part.label.part,
+        first: part.geo.first,
+        blocks: part.geo.data_blocks(),
+        held: 0,
+        state: PartState::InUse,
+    };
+    let table = PartTable::of(&parts.iter().map(entry).collect::<Vec<_>>()).unwrap();
+    Store::new(parts, table)
+}
+
 #[cfg(test)]
 mod plain;
 
@@ -879,7 +1088,7 @@ mod tests {
 
     fn store() -> Store<FaultDevice> {
         let geo = Geometry::new(1024).unwrap();
-        Store::new(vec![one_part(FaultDevice::new(1024), geo)])
+        store_of(vec![one_part(FaultDevice::new(1024), geo)])
     }
 
     fn dev(st: &Store<FaultDevice>) -> &FaultDevice {
@@ -892,7 +1101,7 @@ mod tests {
     fn writes_and_reads_find_their_part() {
         let near = Geometry::new(1024).unwrap();
         let far = Geometry { first: near.next_first(), ..Geometry::new(512).unwrap() };
-        let mut st = Store::new(vec![one_part(FaultDevice::new(1024), near), one_part(FaultDevice::new(512), far)]);
+        let mut st = store_of(vec![one_part(FaultDevice::new(1024), near), one_part(FaultDevice::new(512), far)]);
         let mut pointers = Vec::new();
         for (address, fill) in [(UNIT, 1), (far.first, 2), (UNIT + 1, 3), (far.first + 1, 4)] {
             let hash = st.write_run(address, &[fill; 4096]).unwrap();
