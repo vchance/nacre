@@ -454,6 +454,7 @@ impl Kept {
                     Ok(Moving::More) => {}
                     Ok(Moving::Done) => break,
                     Ok(other) => {
+                        assert!(other != Moving::NoRoom || !fs.unsaved(), "no room is said of a program's changes, which have theirs");
                         let room = fs.room_to_separate(&id);
                         let why = format!("{other:?} at step {n}: {:?}, {room:?}, {:?}, {:?}", fs.separation(), fs.parts(), fs.info());
                         let report = fs.check().map(|report| (report.free_blocks, report.waiting_blocks, report.moved_blocks, report.errors));
@@ -796,7 +797,7 @@ fn holding(base: &mut Kept, which: usize, pins: usize) {
 fn a_partition_leaves(shape: Shape, which: usize, fua: bool, pins: usize) {
     let mut base = Kept::new(shape, fua);
     holding(&mut base, which, pins);
-    cut_anywhere(&base, &format!("{shape:?}, {which} leaves, FUA {fua}, {pins} pins"));
+    cut_anywhere(&base, &format!("{shape:?}, {which} leaves, FUA {fua}, {pins} pins"), None);
 }
 
 /// A partition leaves the volume while a program writes. The machine stops at
@@ -804,14 +805,14 @@ fn a_partition_leaves(shape: Shape, which: usize, fua: bool, pins: usize) {
 /// one drive. Every file is there; then the move goes on to its end, or is
 /// stopped a second time and then goes on, or the partition stays.
 ///
-/// All of them, but for a pull request.
-fn cut_anywhere(base: &Kept, name: &str) {
+/// All of them, but for a pull request: there a few, and `also`.
+fn cut_anywhere(base: &Kept, name: &str, also: Option<u64>) {
     let n: u64 = if short() { 59 } else { 1 };
     let (mut cuts, mut ops) = (0, 0);
     let mut done = base.clone();
     assert!(done.moving(None, None).unwrap());
     let all = done.drive.ops;
-    for at in (0..all).step_by(n as usize) {
+    for at in (0..all).step_by(n as usize).chain(also.filter(|_| short())) {
         for (written, mask) in [(true, u64::MAX), (false, 0), (true, mix(at))] {
             let context = |e: String| format!("{name}, stopped at {at} of {all} ({written}, {mask:#x}): {e}");
             let mut run = base.clone();
@@ -899,7 +900,9 @@ mod a_partition_leaves_wherever_it_is_cut {
         });
         assert!(moved.0 > 30 && moved.2 == 0, "{moved:?}");
         base.leaves = Some(moved.1);
-        cut_anywhere(&base, "twice");
+        // Where the last steps, on a full volume, once took a program's change
+        // for a lack of room.
+        cut_anywhere(&base, "twice", Some(178));
     }
 }
 
