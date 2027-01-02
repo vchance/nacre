@@ -142,7 +142,13 @@ fn half_freed_walk(part: Part) {
     assert!(ending(&rig, d));
     assert_eq!(rig.step(u), Outcome::Ended);
     assert!(rig.scheduler.global().domains[d].is_none());
-    assert_eq!(rig.finish_work(boss), Outcome::Reply([0, 0, 0]));
+    // Its pass had come by the domain before that: it may say once more that it
+    // waits, and looks again.
+    let mut outcome = rig.finish_work(boss);
+    if outcome == Outcome::Blocked {
+        outcome = rig.finish_work(boss);
+    }
+    assert_eq!(outcome, Outcome::Reply([0, 0, 0]));
     assert!(!rig.exists(sub));
     assert_eq!(rig.left(top), left + 300);
     rig.check();
