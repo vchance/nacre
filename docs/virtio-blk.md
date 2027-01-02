@@ -209,7 +209,9 @@ An answer's label is `OK` 0, `INVALID` 1, `UNSUPPORTED` 2, `FULL` 3,
 `TIMEOUT` 7 or `NOT_PERMITTED` 8 (`RANGE` on any badge but the
 supervisor's `SHUTDOWN_BADGE` and the storage manager's `RANGE_BADGE`; and any
 call but `RANGE` on `RANGE_BADGE`, which cannot `SHUTDOWN`, `RELEASE` or open a
-session). `INFO`'s words are the logical and physical sizes, the
+session), and `FAILED` 11: a read was not done, and the medium is not said to
+be why (fewer bytes came; on a stick also a transport fault or a command not
+answered in time), so the next may pass. `INFO`'s words are the logical and physical sizes, the
 capacity in logical blocks, the largest transfer, then the queue depth
 in the low 16 bits and the flags above them. The record adds the
 identity. Discard, zones and a power-fail atomic size are zero in it.

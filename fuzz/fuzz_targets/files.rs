@@ -86,6 +86,8 @@ struct Drive {
     given_up: BTreeMap<u64, Box<[u8]>>,
     /// Device calls that met a fault, damaged reads among them.
     faults: u32,
+    /// The reads among them that were answered with a medium error.
+    unread: u32,
     damage: Damage,
 }
 
@@ -343,7 +345,10 @@ impl BlockDevice for Driver {
 
     fn read(&mut self, block: u64, buffer: &mut [u8]) -> Result<(), DeviceError> {
         self.range(block, buffer.len())?;
-        self.step()?;
+        if let Err(error) = self.step() {
+            self.drive.borrow_mut().unread += u32::from(matches!(error, DeviceError::Medium(_)));
+            return Err(error);
+        }
         let drive = &mut *self.drive.borrow_mut();
         for (n, part) in buffer.chunks_mut(BLOCK).enumerate() {
             let at = block + n as u64;
@@ -737,6 +742,8 @@ struct Rig {
     /// How many wrong blocks had been handed out when what is being answered
     /// was asked.
     asked_at: usize,
+    /// The same of reads that met a block that does not read.
+    unread_at: u32,
     /// Whether the pool was then at a checkpoint the model does not know to
     /// be durable: one only read, which a failed flush may lose.
     asked_newer: bool,
@@ -754,6 +761,7 @@ impl Rig {
             cache: BTreeMap::new(),
             given_up: BTreeMap::new(),
             faults: 0,
+            unread: 0,
             damage: Damage::default(),
         };
         let driver = Driver { drive: Rc::new(RefCell::new(drive)), plan: Rc::default(), read_only: false };
@@ -780,6 +788,7 @@ impl Rig {
             interrupted: None,
             seen: 0,
             asked_at: 0,
+            unread_at: 0,
             asked_newer: false,
             forks: Vec::new(),
             blind: false,
@@ -934,6 +943,11 @@ impl Rig {
         self.driver.drive.borrow().damage.lies
     }
 
+    /// How many reads of what is being answered met a block that does not read.
+    fn unread(&self) -> u32 {
+        self.driver.drive.borrow().unread - self.unread_at
+    }
+
     fn faults(&self) -> u32 {
         self.driver.drive.borrow().faults
     }
@@ -946,6 +960,7 @@ impl Rig {
 
     fn asked(&mut self) {
         self.asked_at = self.driver.drive.borrow().damage.lied.len();
+        self.unread_at = self.driver.drive.borrow().unread;
         self.asked_newer = self.service.pool_sequence() > self.durable;
     }
 
@@ -1076,7 +1091,7 @@ impl Rig {
         let slot = call.slot;
         assert!(reply.out <= BUFFER);
         assert!(hit || reply.status != status::FAILED, "{}: FAILED with nothing wrong", call.label);
-        assert!(reply.status != status::CORRUPT || (hit && self.lies() > 0), "{}: CORRUPT with nothing damaged", call.label);
+        assert!(reply.status != status::CORRUPT || (hit && (self.lies() > 0 || self.unread() > 0)), "{}: CORRUPT with nothing damaged", call.label);
         if reply.status != status::OK {
             assert_eq!(reply.out, 0);
         }
@@ -1422,7 +1437,8 @@ impl Rig {
                         } else if entry.state == status::OK {
                             assert_eq!((entry.size, u64::from(entry.marks)), (node.size, node.marks), "what a list says of {name}");
                         } else {
-                            assert!(DAMAGE && matches!(entry.state, status::CORRUPT | status::NOT_FOUND), "{name}: {} in a list of an undamaged pool", entry.state);
+                            let unread = entry.state == status::CORRUPT && self.unread() > 0;
+                            assert!(unread || DAMAGE && matches!(entry.state, status::CORRUPT | status::NOT_FOUND), "{name}: {} in a list of an undamaged pool", entry.state);
                         }
                         rest = next;
                         count += 1;
