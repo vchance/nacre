@@ -2056,6 +2056,17 @@ fn reap<D: BlockDevice + Clone>(service: &mut Service<D>, shared: &mut [Shared; 
 
 // ---- the data partition ----
 
+/// Says how deep the stack of this client has been, and `WRONG`, which fails a
+/// boot of the matrix, when an eighth or less of it was left: before a client
+/// runs off its end and is missed only by what it did not say.
+#[inline(never)]
+fn say_stack() {
+    let size = user::spawn::STACK_PAGES * PAGE as u64;
+    let used = user::stack::used(user::spawn::STACK_PAGES);
+    let wrong = if used > size / 8 * 7 { "WRONG, " } else { "" };
+    println!("files: {wrong}{used} of {size} bytes of the client's stack used at the deepest so far");
+}
+
 /// Counts the boots of this pool in `/boots`, so that one boot can see what an
 /// earlier one wrote (`docs/design-files-on-disk.md` section 3).
 fn note(argument: usize) -> Result<(), &'static str> {
@@ -2432,6 +2443,7 @@ fn restart_churn(argument: usize) -> Result<(), &'static str> {
     let churn = session.lookup(proto::ROOT_HANDLE, 0, "churn").map_err(|_| "no churn file")?;
     let found = read_churn(&mut session, churn)?;
     println!("files: restart churn found {found}");
+    say_stack();
     // The file of non-durable commits, once.
     let atomic = match session.lookup(proto::ROOT_HANDLE, 0, "atomic") {
         Ok(handle) => handle,
