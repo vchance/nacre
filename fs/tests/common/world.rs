@@ -188,10 +188,6 @@ pub struct World<D: Probe> {
     /// The store made checkpoints of its own to find space: the snapshots
     /// do not have every one of them.
     pub reclaimed: bool,
-    /// No transaction was committed since the pool was opened: an instance
-    /// may then write roots of its own, of the head as it was, before the
-    /// first ([`Fs::open`]).
-    opened: bool,
     /// What the pool's `DIRTY_LIMIT` is set to after each opening.
     pub dirty_limit: Option<u64>,
     /// Partitions that no volume is on, for [`Step::Join`].
@@ -212,7 +208,6 @@ impl<D: Probe> World<D> {
             clock: 1,
             snapshots: vec![(mark, Model::new())],
             reclaimed: false,
-            opened: true,
             dirty_limit: None,
             spare: Vec::new(),
         }
@@ -284,12 +279,12 @@ impl<D: Probe> World<D> {
             }
         }
         self.model.seq = if last { sequence - 1 } else { sequence };
-        // The opening's own roots hold nothing a snapshot does not have.
-        if self.model.seq > before && !self.opened {
+        // An opening writes no root of its own, so these made room, also in the
+        // first change after one.
+        if self.model.seq > before {
             self.reclaimed = true;
             self.saved();
         }
-        self.opened = false;
         if applied {
             let quiet = self.model.seq == before;
             for (op, got) in ops.iter().zip(answers) {
@@ -431,7 +426,6 @@ impl<D: Probe> World<D> {
                 if let Some(limit) = self.dirty_limit {
                     self.fs().set_dirty_limit(limit);
                 }
-                self.opened = true;
                 self.model = self.durable.clone();
                 self.model.crash();
                 same(self.fs.as_mut().unwrap(), &self.model).map_err(fail)?;
