@@ -88,12 +88,13 @@ a compiled WebAssembly component (.cwasm, told by its content) is run by
 ";
 
 /// Where there is a desktop (docs/design-ui.md).
-const DESKTOP_HELP: &str = "run --window <program> [args]  with a window of its own drawing and no console
+const DESKTOP_HELP: &str = "windows:    Ctrl-] shows them, Ctrl-\\ comes back to the text, Alt-Tab and
+            Alt-Shift-Tab go round them and the shell's pane, Shift-PgUp and
+            PgDn scroll, Alt-C copies, Alt-V pastes
+run --window <program> [args]  with a window of its own drawing and no console
 run --term <program> [args]    with its console in a window; so is every program
                      typed in the shell's pane among the windows
-                     Both run beside the shell. Ctrl-] goes to the windows,
-                     Ctrl-\\ back; Alt-Tab to the next, and the shell's pane;
-                     Alt-C copies the last line, Alt-V pastes it
+                     Both run beside the shell
 ";
 
 /// And with files too: the list of who may use which shared library

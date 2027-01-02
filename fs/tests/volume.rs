@@ -640,7 +640,18 @@ fn versions_and_pools_of_more_parts() {
                 r.parts = PartTable::of(&[r.parts[0], second(state)]).unwrap();
                 r.next_first = 3 * format::UNIT;
             });
-            assert_eq!(open(joined, read_only).err(), Some(Error::Parts), "{state:?}");
+            let opened = open(joined, read_only).map(|fs| fs.info());
+            match opened {
+                // One that has left is not missed.
+                Err(Error::Parts) if state == format::PartState::Out => {}
+                // The newest root needs a part that is not here. The one before
+                // it does not, and can be read.
+                Err(Error::MissingPart(id)) if state != format::PartState::Out && !read_only => assert_eq!(id, [3; 16]),
+                Ok(info) if state != format::PartState::Out && read_only => {
+                    assert_eq!((info.sequence, info.missing_part, info.read_only), (2, Some([3; 16]), true));
+                }
+                other => panic!("{state:?}, read-only {read_only}: {other:?}"),
+            }
         }
         assert_eq!(open(with_root(&image, |r| r.moved = 1), read_only).err(), Some(Error::Parts));
         assert_eq!(open(with_root(&image, |r| r.moved_entries = 1), read_only).err(), Some(Error::Parts));

@@ -134,6 +134,9 @@ pub struct Made {
     pub caps: [Option<u64>; 2],
     /// `term` shows it.
     pub text: bool,
+    /// The screen showed the text when it was added: the person does not see
+    /// it.
+    pub unseen: bool,
     /// What says the window is to go, if its program is never started. Made
     /// before the window is, so that giving up cannot fail for want of a slot.
     gone: u64,
@@ -161,11 +164,16 @@ pub fn add(number: u32, name: &str) -> Option<Made> {
     let request = Request::Add { number, focus: true, name: Chunk::take(name.as_bytes()) };
     let deadline = clock().saturating_add(PATIENCE);
     // The picture first: the console names only what is there to be seen.
-    let both = [DESK, CONSOLE].into_iter().all(|to| ask(to, request, [None, None], deadline) == Some(Reply::Done));
+    let mut unseen = false;
+    let both = [DESK, CONSOLE].into_iter().all(|to| {
+        let answer = ask(to, request, [None, None], deadline);
+        unseen |= answer == Some(Reply::Unseen);
+        matches!(answer, Some(Reply::Done | Reply::Unseen))
+    });
     let badged = |from| derive(from, rights::SEND | rights::GRANT, window::badge(number)).ok();
     match (both, badged(DESK), badged(CONSOLE)) {
         (true, Some(desk), Some(console)) => {
-            Some(Made { place, caps: [Some(desk), Some(console)], text: false, gone })
+            Some(Made { place, caps: [Some(desk), Some(console)], text: false, unseen, gone })
         }
         (_, desk, console) => {
             for slot in [desk, console].into_iter().flatten() {

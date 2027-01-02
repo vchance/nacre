@@ -15,6 +15,30 @@
 
 /// Bytes of a boot keyboard's input report.
 pub const REPORT_BYTES: usize = 8;
+
+/// Bytes of a boot mouse's input report (appendix B.2): the buttons and two
+/// movements. A device may send more, which the boot protocol says nothing of,
+/// a wheel among it, and which is not looked at.
+pub const MOUSE_BYTES: usize = 3;
+
+/// What a boot mouse's report says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Motion {
+    /// The buttons that are down: bit 0 the left, 1 the right, 2 the middle.
+    pub buttons: u8,
+    /// How far it moved: to the right and down.
+    pub dx: i8,
+    pub dy: i8,
+}
+
+/// The report of a boot mouse; `None` for one of fewer than [`MOUSE_BYTES`],
+/// which changes nothing. Nothing is kept between two reports.
+pub fn mouse_report(report: &[u8]) -> Option<Motion> {
+    match report {
+        &[buttons, x, y, ..] => Some(Motion { buttons: buttons & 7, dx: x as i8, dy: y as i8 }),
+        _ => None,
+    }
+}
 /// Keys in a report's array.
 const KEYS: usize = 6;
 /// Bytes of codes that one report or one [`Keyboard::release_all`] gives at
