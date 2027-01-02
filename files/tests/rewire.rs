@@ -1322,10 +1322,13 @@ fn a_partition_left_over_judges_nothing_when_the_driver_is_replaced() {
         left.borrow_mut().stable.write(at, &label.encode(), true).unwrap();
     }
     let mut round = |rig: &mut Rig, part_reads_only: bool| {
+        // Found by a change, which goes to the drive; a pool that takes none
+        // does not ask it.
+        let writable = !rig.service.fs().unwrap().info().read_only;
         rig.lose_after(0);
-        let _ = rig.call(slot, op::LOOKUP, [ROOT_HANDLE, 0, 6, 0], b"before");
+        let _ = rig.call(slot, op::CREATE | DURABLE, [ROOT_HANDLE, 0, 4, kind::FILE], b"lost");
         rig.service.take_interrupted();
-        assert!(rig.service.detached());
+        assert_eq!(rig.service.detached(), writable);
         rig.driver = Driver { read_only: part_reads_only, ..rig.driver.replaced() };
         let beside = Driver { read_only: true, lost: rig.driver.lost.clone(), budget: rig.driver.budget.clone(), ..Driver::on(left.clone()) };
         rig.service.rewire_parts(vec![rig.driver.clone(), beside], true).unwrap();
