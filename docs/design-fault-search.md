@@ -55,27 +55,31 @@ above.
 `good` starts as `able`. For each domain that is not in it, `rescue[d]` is the
 union of the masks of what its faulted threads wait at: `receive` of the
 endpoint, `holder` of the reply object, or both open handlers of one that is to
-be delivered again. Then, until nothing changes: a domain `d` with
-`rescue[d] & good != 0` joins `good`. A fault is lost if the mask of what it
-waits at has nothing in common with `good`.
+be delivered again. That is a square of bits, a row for each domain that needs
+help. Turned round once, it has a row for each domain that gives it. Then each
+domain that is in `good`, or joins it, is taken once, and all it rescues join by
+one AND and one OR. A fault is lost if the mask of what it waits at has nothing
+in common with `good`.
 
 This is the rule of `Search::hopeful` with domains in place of threads. They
 agree because a thread that waits counts for others only through its domain.
 
 - *Usual case.* No fault is queued: nothing is done. A fault is being
   delivered: `receive[e] & able != 0` says yes, at once, whatever the sizes.
-- *Worst case.* Each thread is looked at once for `rescue`, and the passes
-  take at most D + (D - 1) + … + 1 tests, as each but the last adds a domain.
+- *Worst case.* Each thread is looked at once for `rescue`, the turn takes
+  log2(D) rounds of D/2 swaps, and each domain is taken once.
 
 | Steps of one search, at most | 16 / 64 | 64 / 64 | 64 / 255 |
 |---|---|---|---|
-| T + D(D + 1)/2 | 200 | 2 144 | 2 335 |
+| T + D/2 x log2(D) + D | 112 | 320 | 511 |
 | Places of tables read | 0 | 0 | 0 |
 
-**This number is not the same at every size.** The owner's condition is that no
-hold grows with the count, and the plan set 64 a step as a goal. 2 335 steps,
-each a load and an AND, are fewer than the 4 097 places the smallest search
-would read at 64 domains. Question 1 asks whether that is accepted.
+The turn is a function of its own that knows nothing of faults. A random test
+compares it with turning bit by bit, and the search is compared with the old one
+as before. It needs D to be a power of two, which is checked at compile time.
+
+**The number still grows with the count**, if slowly. The plan's 64 a step is a
+goal and not a condition (question 1).
 
 ## 5. One hold of `settle`
 
@@ -88,14 +92,18 @@ In this order, which is today's:
    faults fail, lowest thread first. Each only *adds* to `good`: the fault
    waited where nobody good receives, and now counts at other places, or its
    thread runs again. So the search goes on from where it is and does not start
-   again. All of this together adds each domain once.
+   again. Here it goes by passes over the domains that are not in `good`, by
+   `rescue` as it stands: a fault that now counts elsewhere changes its row after
+   the turn, and to keep the turned square right could take a step for each bit,
+   D x D in all. The passes take at most D(D + 1)/2 tests in the whole hold, as
+   each but the last adds a domain.
 4. The faults taken back are delivered, where somebody in `good` receives.
 5. If a fault is left that nobody can answer, **one** domain is ended.
 6. That takes something away, so one more search. Those still answerable are
    delivered; the rest stays, marked, for the next hold.
 
-So a hold makes at most two searches and ends at most one domain. Today it can
-end all of them.
+So a hold makes at most two searches and the passes of step 3, and ends at most
+one domain. Today it can end all of them.
 
 The last word that a fault is lost is given in step 5, from a search in the
 same hold. Nothing that an earlier hold found is relied on.
@@ -131,19 +139,27 @@ changes.
 
 **Real time.** That thread runs at the best-effort priority today. A caller of
 high priority that waits at the second domain would get its `GONE` only when
-best-effort work gets the core. See question 2.
+best-effort work gets the core. So it settles at the priority of the most urgent
+thread whose fault is left, and goes back to best effort once none is
+(question 2). Before the code of the third pull request this section is to show:
+
+- that it never runs above what that thread has itself;
+- that a program cannot hold a core with it by making lost faults again and
+  again;
+- that each hold lets others in between.
 
 ## 7. Holds, before and after
 
 | Hold, at most | Now, 16 / 64 | After, 16 / 64 | After, 64 / 255 |
 |---|---|---|---|
-| A call while a fault waits at a handler that does not receive | 1 025 places | 1 search, 200 steps | 2 335 |
-| Every thread's own handler goes at once | 129 025 places | 2 searches, 400 steps | 4 670 |
-| Worst state found by reading | 267 264 places | the same 400 | 4 670 |
+| A call while a fault waits at a handler that does not receive | 1 025 places | 1 search, 112 steps | 511 |
+| Every thread's own handler goes at once | 129 025 places | 2 searches and the passes, 360 steps | 3 102 |
+| Worst state found by reading | 267 264 places | the same 360 | 3 102 |
 | Domains ended in one hold by lost faults | 16 | 1 | 1 |
 
 These are worked out, not counted. Each gets a row in `tests/holds.rs` at both
-sizes before the merge.
+sizes before the merge. Before K5 raises a number, the worst hold is counted at
+64 / 255 and its time measured in the emulator.
 
 **Not solved here:** the deliveries themselves. If an endpoint with a fault of
 every thread in its queue goes, up to T of them are taken back and delivered in
@@ -159,7 +175,8 @@ touches none of it.
 - The old search stays in the tests as the reference (`tests/fault_search.rs`)
   and is compared with the new one at every search, as it is now.
 - `check()` recomputes every mask and count of section 3 from the tables and
-  the threads, after every call of every host test and in the fuzzer.
+  the threads, after every call of every host test and in the fuzzer. This is a
+  condition of the first two pull requests.
 - The model (`tests/fault_model.rs`) compares who is left once everything is
   settled. It knows neither search nor steps.
 - New host tests: two rings lost at once, settled over holds, with a change
@@ -183,13 +200,13 @@ worst hold of the kernel away.
 
 ## 10. Questions
 
-1. **Is a search of at most T + D(D + 1)/2 steps in one hold accepted?** It is
-   2 335 at 64 / 255. *Recommended: yes.* The other way is a search in steps
-   against a count of changes: each hold would be short, but a program that
-   keeps changing things would have to be held off, and that is the harder
-   kernel to be sure of.
-2. **At which priority does the thread of section 6 settle?** *Recommended:* at
-   that of the most urgent thread whose fault is left to settle, and at the
-   best-effort priority once nothing is. So a lost ring of urgent handlers does
-   not wait behind best-effort work. The simpler way is best-effort
-   throughout, which makes the wait of section 6 longer than it is today.
+Both were answered in review on 2027-01-02, by the session that coordinates the
+plan.
+
+1. **Is a search in one hold accepted, though it grows with the count?** Yes, at
+   today's sizes. The numbers at 64 / 255 go to the owner with K5, counted and
+   timed. The other way is a search in steps against a count of changes: each
+   hold would be short, but a program that keeps changing things would have to
+   be held off, and that is the harder kernel to be sure of.
+2. **At which priority does the thread of section 6 settle?** At that of the most
+   urgent thread whose fault is left, under the three conditions there.
