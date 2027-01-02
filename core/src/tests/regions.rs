@@ -551,27 +551,29 @@ fn paged(c: &mut Client, endpoint: u64, _: usize) {
     attached(c, endpoint, crate::scheduler::HANDLER_BATCH as u64 + 4);
 }
 
-/// The first hold of a `DELETE` lets go of a region's source, memory that
-/// nobody else holds and that takes steps to free, and children are left to
-/// hand up: the call answers only when the pages are free.
+/// The first hold of a `DELETE` drops the last reference to memory that takes
+/// steps to free, and children are left to hand up, all dead: what two other
+/// `DELETE`s left that were never finished. The call answers only when the
+/// pages are free.
 #[test]
-fn a_delete_in_steps_answers_when_the_source_of_its_region_is_free() {
+fn a_delete_in_steps_answers_when_the_memory_it_let_go_of_is_free() {
     let mut c = Client::new();
-    let source = c.rig.ok(c.p, call::ALLOCATE, [B, 600, 0, 0])[1];
-    let object = c.rig.object_in(c.p, source).unwrap();
-    let args = [c.region, source, abi::NO_SLOT, EP, 0, 0, 0, 0];
-    assert_eq!(c.rig.call8(c.p, call::REGION_ATTACH, args), Outcome::Reply(OK));
-    c.delete(source);
-    assert!(c.rig.exists(object), "the region keeps it");
-    let other = c.rig.budget(300);
-    let q = c.rig.spawn(&[], other);
-    let (mine, theirs) = (c.rig.domain(c.p), c.rig.domain(q));
-    c.rig.scheduler.global().drop_step = (16, 4);
-    for _ in 0..10 {
-        c.rig.scheduler.give(mine, c.region, theirs, rights::READ);
+    let p = c.p;
+    let memory = c.rig.ok(p, call::ALLOCATE, [B, 600, 0, 0])[1];
+    let object = c.rig.object_in(p, memory).unwrap();
+    c.rig.scheduler.global().drop_step = (16, 1);
+    for _ in 0..2 {
+        let child = c.rig.ok(p, call::DERIVE, [memory, rights::ALL, 0, 0])[1];
+        let below = [0; 2].map(|_| c.rig.ok(p, call::DERIVE, [child, rights::ALL, 0, 0])[1]);
+        let thread = c.rig.second_thread(p);
+        c.rig.delete_and_stop(p, thread, child, |_| {});
+        for slot in below {
+            c.delete(slot);
+        }
     }
+    assert!(c.rig.exists(object));
     c.rig.paused = true;
-    assert_eq!(c.rig.call(c.p, call::DELETE, [c.region, 0, 0, 0]), Outcome::Blocked);
+    assert_eq!(c.rig.call(p, call::DELETE, [memory, 0, 0, 0]), Outcome::Blocked);
     assert!(!c.rig.exists(object), "gone in the first hold");
     assert_ne!(c.rig.scheduler.freeing_frames(Some(c.budget)), 0);
     c.rig.check();
