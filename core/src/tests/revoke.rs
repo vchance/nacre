@@ -712,6 +712,7 @@ fn a_revoker_that_is_stopped_on_its_core_opens_what_it_closed_at_once() {
     assert!(rig.scheduler.alive(revoker), "its core has not let it go");
     rig.ok(p[1], call::DERIVE, derive);
     assert!(!rig.scheduler.interrupted(id));
+    rig.collect();
     assert_eq!(rig.woken(p[0]), Some([status::OK, 0, 0]));
     assert!(!rig.scheduler.alive(revoker));
     rig.check();
