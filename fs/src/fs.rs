@@ -13,12 +13,12 @@ use crate::conflict::{ConflictLog, OpenSince};
 use crate::device::{BATCH_EXTENTS, BLOCK, BlockDevice, DeviceError};
 use crate::format::{
     self, CommitRecord, FLAG_EXPERIMENTAL, Geometry, Hash, KIND_CHUNK, Kind, Label, NAME_MAX, NODE, NODE_BLOCKS, ObjectRecord,
-    PartTable, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TimeSaid, TREE_POOL, TREE_VOLUME, VERSION, VOLUME_MARKED,
+    PartEntry, PartState, PartTable, Pointer, REUSE_DELAY, Retention, RootRecord, SLOTS, Stamp, TimeSaid, TREE_POOL, TREE_VOLUME, UNIT, VERSION, VOLUME_MARKED,
     VolumeRecord, item, key, key_numbers, object_key, table,
 };
-use crate::rings::{self, Part, Slot, Verdict, Why};
+use crate::rings::{self, Record, Slot, Verdict, Why};
 
-use crate::store::{Bytes, Spot, Store, Written};
+use crate::store::{Bytes, PartHere, Spot, Store, Written, ringed};
 use crate::tree::Tree;
 
 /// The one volume of a pool.
@@ -153,6 +153,9 @@ pub struct PoolInfo {
     pub rolled_back_from: Option<u64>,
     /// Why the rings did not say which root counts: the pool is read-only.
     pub unsure: Option<Why>,
+    /// A part that the newest root names and that is not here: the pool is
+    /// shown, for reading only, as it was just before that part joined.
+    pub missing_part: Option<rings::PartId>,
     /// A write failed; the pool must be reopened.
     pub failed: bool,
     /// The format may still change and may lose data.
@@ -407,6 +410,13 @@ struct Loaded {
 /// A pool on a device, holding one volume.
 pub struct Fs<D: BlockDevice> {
     pub(crate) st: Store<D>,
+    /// Partitions with a label of this pool that are no part of it.
+    aside: Vec<PartHere<D>>,
+    /// The fewest blocks a partition that joins may have: [`UNIT`], but for
+    /// tests.
+    pub(crate) smallest_part: u64,
+    /// Of the part that the opening was given first. What it says of the pool
+    /// all say.
     pub(crate) label: Label,
     /// The pool's parts, and the first address of the next to join, as every
     /// root says them.
@@ -446,6 +456,8 @@ pub struct Fs<D: BlockDevice> {
     rolled_back_from: Option<u64>,
     /// [`PoolInfo::unsure`].
     unsure: Option<Why>,
+    /// [`PoolInfo::missing_part`].
+    missing_part: Option<rings::PartId>,
     pub(crate) failed: bool,
     /// [`Fs::set_give_up_runs`], and the commits found to hold more.
     pub(crate) give_up_runs: u64,
@@ -582,6 +594,43 @@ fn find_second_label<D: BlockDevice>(dev: &mut D, verify: bool) -> Option<Result
     None
 }
 
+/// A part that the newest of `records` name and that is not `here`.
+fn missing(records: &[RootRecord], here: &[rings::PartId]) -> rings::PartId {
+    let newest = records.iter().map(|record| record.sequence).max();
+    let mut named = records.iter().filter(|record| Some(record.sequence) == newest).flat_map(Record::named);
+    named.find(|id| !here.contains(id)).unwrap_or_default()
+}
+
+/// The parts that `record` names, in its order and with the addresses it gives
+/// them, and the others. All that it names are here (`rings::Look::candidates`).
+#[allow(clippy::type_complexity)]
+fn arrange<D>(all: Vec<PartHere<D>>, record: &RootRecord) -> Result<(Vec<PartHere<D>>, Vec<PartHere<D>>), Error> {
+    if record.moved != 0 || record.moved_entries != 0 || record.parts.iter().any(|part| part.state != PartState::InUse) {
+        return Err(Error::Parts);
+    }
+    let entry = |part: &PartHere<D>| record.parts.iter().find(|entry| entry.id == part.label.part);
+    let (mut parts, aside): (Vec<_>, Vec<_>) = all.into_iter().partition(|part| entry(part).is_some());
+    for part in &mut parts {
+        let Some(entry) = entry(part) else { continue };
+        part.geo.first = entry.first;
+        if part.geo.data_blocks() != entry.blocks {
+            return Err(Error::Corrupt("a part is not as large as the root says"));
+        }
+    }
+    parts.sort_by_key(|part| part.geo.first);
+    if parts.len() != record.parts.len() {
+        return Err(Error::Corrupt("the parts that the root names"));
+    }
+    Ok((parts, aside))
+}
+
+/// Undoes [`arrange`]: all parts in the order the opening was given them.
+fn gather<D>(parts: Vec<PartHere<D>>, aside: Vec<PartHere<D>>) -> Vec<PartHere<D>> {
+    let mut all: Vec<_> = parts.into_iter().chain(aside).collect();
+    all.sort_by_key(|part| part.seat);
+    all
+}
+
 /// Blocks in a row that do not read before the search gives up: 512 KiB.
 const MOST_UNREAD: u32 = 128;
 
@@ -657,12 +706,14 @@ impl<D: BlockDevice> Fs<D> {
         }
         dev.flush().map_err(Error::Device)?;
 
-        let mut st = Store::new(dev, geo);
+        let mut st = Store::new(alloc::vec![PartHere { dev, label, geo, seat: 0 }]);
         st.space.release(geo.first, geo.data_blocks())?;
         let pool = Tree::empty(&mut st, TREE_POOL)?;
         let tree = Tree::empty(&mut st, TREE_VOLUME)?;
         let mut fs = Self {
             st,
+            aside: Vec::new(),
+            smallest_part: UNIT,
             label,
             parts: PartTable::one(label.part, &geo),
             next_first: geo.next_first(),
@@ -696,6 +747,7 @@ impl<D: BlockDevice> Fs<D> {
             read_only: false,
             rolled_back_from: None,
             unsure: None,
+            missing_part: None,
             failed: false,
             give_up_runs: u64::MAX,
             too_many: BTreeSet::new(),
@@ -750,15 +802,16 @@ impl<D: BlockDevice> Fs<D> {
     /// Nor is any waiting run made free here (format note, section 8): only
     /// once this root is known to be on the medium is nothing older needed. A
     /// read-only pool shows the runs as the root's tables do.
-    // Out of line, with the other rare and large frames below: a service
-    // runs on a small stack.
-    #[inline(never)]
-    pub fn open(mut dev: D, options: OpenOptions) -> Result<Self, Error> {
+    pub fn open(dev: D, options: OpenOptions) -> Result<Self, Error> {
+        Self::open_parts(alloc::vec![dev], options)
+    }
+
+    /// The label of a partition, and with it the part that it is.
+    fn part_on(mut dev: D, seat: usize, options: &OpenOptions, verify: bool) -> Result<PartHere<D>, Error> {
         let info = dev.info();
         if info.blocks == 0 {
             return Err(Error::NotFormatted);
         }
-        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
         let mut block = alloc::vec![0u8; BLOCK];
         let mut label = Err(Error::NotFormatted);
         for at in [0, info.blocks - 1] {
@@ -791,9 +844,32 @@ impl<D: BlockDevice> Fs<D> {
         if label.blocks > info.blocks {
             return Err(Error::Corrupt("the device is smaller than its label says"));
         }
+        // The root record says what its first address is.
         let geo = Geometry::new(label.blocks).ok_or(Error::Corrupt("label"))?;
+        Ok(PartHere { dev, label, geo, seat })
+    }
 
-        let read_only = options.read_only || info.read_only || (info.volatile_cache && !info.flush);
+    /// As [`Fs::open`], with every partition that may be a part of the pool,
+    /// in any order. Each must have a label, and all the same pool's. One that
+    /// the root does not name (a joining that was cut left it) is kept aside
+    /// ([`Fs::aside`]). Nothing is written to it, but that going back to an
+    /// older root erases what is newer there too.
+    // Out of line, with the other rare and large frames below: a service
+    // runs on a small stack.
+    #[inline(never)]
+    pub fn open_parts(devices: Vec<D>, options: OpenOptions) -> Result<Self, Error> {
+        let verify = !(cfg!(fuzzing) && options.skip_verification_for_fuzzing);
+        let mut read_only = options.read_only;
+        let mut all = Vec::with_capacity(devices.len());
+        for (seat, dev) in devices.into_iter().enumerate() {
+            let info = dev.info();
+            read_only |= info.read_only || (info.volatile_cache && !info.flush);
+            all.push(Self::part_on(dev, seat, &options, verify)?);
+        }
+        let label = all.first().ok_or(Error::InvalidArgument)?.label;
+        if all.iter().any(|part| part.label.pool != label.pool) {
+            return Err(Error::InvalidArgument);
+        }
         let mut decode = |bytes: &[u8]| match RootRecord::decode(bytes, verify) {
             Ok(Some(record)) if record.pool == label.pool => Slot::Record(record),
             Err(Error::Version(version)) => Slot::Version(version),
@@ -802,14 +878,25 @@ impl<D: BlockDevice> Fs<D> {
             Err(_) if verify && bytes[16..32] == label.pool => Slot::Refused,
             _ => Slot::Other,
         };
-        let found = rings::look(&mut [Part { id: label.part, dev: &mut dev, geometry: geo }], &mut decode);
+        let found = rings::look(&mut ringed(&mut all), &mut decode);
+        let absent = || {
+            let here: Vec<_> = all.iter().map(|part| part.label.part).collect();
+            missing(found.records(), &here)
+        };
+        let mut missing_part = None;
         let (counts, unsure) = match found.verdict() {
             Verdict::Version(version) => return Err(Error::Version(version)),
             Verdict::Refused => return Err(Error::Corrupt("a root record that this version does not allow")),
-            Verdict::Blank | Verdict::NoRecord | Verdict::Copies => {
+            Verdict::Blank | Verdict::NoRecord => {
                 return Err(found.unread().map_or(Error::NotFormatted, Error::Device));
             }
-            Verdict::BeforeJoining(_) | Verdict::Missing => return Err(Error::Parts),
+            Verdict::Copies => return Err(Error::CopiedPart),
+            // For reading, as it was before the part that is missing joined.
+            Verdict::BeforeJoining(at) if read_only => {
+                missing_part = Some(absent());
+                (Some(at), None)
+            }
+            Verdict::BeforeJoining(_) | Verdict::Missing => return Err(Error::MissingPart(absent())),
             Verdict::ReadOnly(why) => (None, Some(why)),
             Verdict::Opens(at) => (Some(at), None),
         };
@@ -824,19 +911,15 @@ impl<D: BlockDevice> Fs<D> {
             candidates.insert(0, at);
         }
 
-        let mut st = Store::new(dev, geo);
-        st.verify = verify;
-        if let Some(limit) = options.cache_limit {
-            st.cache_limit = limit;
-        }
         let mut first_error = None;
         for at in candidates {
             let record = &found.records()[at];
-            // One part, the one that the label is of, and nothing moved.
-            if *record.parts != *PartTable::one(label.part, &geo) || record.moved != 0 || record.moved_entries != 0 {
-                return Err(Error::Parts);
+            let (parts, mut aside) = arrange(all, record)?;
+            let mut st = Store::new(parts);
+            st.verify = verify;
+            if let Some(limit) = options.cache_limit {
+                st.cache_limit = limit;
             }
-            st.space = crate::store::Space::new(geo.addresses());
             match Self::load(&mut st, record) {
                 Ok(loaded) => {
                     let Loaded { pool, vol, tree, commits, head_id } = loaded;
@@ -846,11 +929,12 @@ impl<D: BlockDevice> Fs<D> {
                         if !options.allow_rollback {
                             return Err(Error::OlderRoot { newest, readable: record.sequence });
                         }
-                        let mut parts = [Part { id: label.part, dev: &mut st.dev, geometry: geo }];
-                        rings::roll_back(&mut parts, &found, at, &record.encode()).map_err(Error::Device)?;
+                        let mut every = gather(core::mem::take(&mut st.parts), aside);
+                        rings::roll_back(&mut ringed(&mut every), &found, at, &record.encode()).map_err(Error::Device)?;
                         // The rings are as at any opening now, or this is one
                         // that is not to be written.
-                        let now = rings::look(&mut parts, &mut decode);
+                        let now = rings::look(&mut ringed(&mut every), &mut decode);
+                        (st.parts, aside) = arrange(every, record)?;
                         match now.verdict() {
                             Verdict::Opens(at) if now.records()[at] == *record => spare = now.spare(at),
                             Verdict::ReadOnly(why) => return Err(Error::Unsure(why)),
@@ -860,6 +944,8 @@ impl<D: BlockDevice> Fs<D> {
                     let rolled_back_from = (older && record.sequence != newest).then_some(newest);
                     return Ok(Self {
                         st,
+                        aside,
+                        smallest_part: UNIT,
                         label,
                         parts: record.parts,
                         next_first: record.next_first,
@@ -884,6 +970,7 @@ impl<D: BlockDevice> Fs<D> {
                         read_only,
                         rolled_back_from,
                         unsure: unsure.filter(|_| read_only),
+                        missing_part,
                         failed: false,
                         give_up_runs: u64::MAX,
                         too_many: BTreeSet::new(),
@@ -905,6 +992,7 @@ impl<D: BlockDevice> Fs<D> {
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
+                    all = gather(st.parts, aside);
                 }
             }
         }
@@ -1005,20 +1093,74 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     /// Gives the device back. Changes not in a checkpoint are lost, as in a
-    /// crash.
-    pub fn into_device(self) -> D {
-        self.st.dev
+    /// crash. Of a pool of several parts it is the first's, as in
+    /// [`Fs::device`].
+    pub fn into_device(mut self) -> D {
+        self.st.parts.swap_remove(0).dev
     }
 
-    /// The device.
+    /// All its devices, the parts' in their order and then those aside.
+    pub fn into_devices(self) -> Vec<D> {
+        self.st.parts.into_iter().chain(self.aside).map(|part| part.dev).collect()
+    }
+
+    /// The device of the first part.
     pub fn device(&self) -> &D {
-        &self.st.dev
+        &self.st.parts[0].dev
     }
 
-    /// The device, to inject faults.
+    /// The same, to inject faults.
     pub fn device_mut(&mut self) -> &mut D {
         self.st.forget_run();
-        &mut self.st.dev
+        &mut self.st.parts[0].dev
+    }
+
+    /// Every part's device, in the parts' order.
+    pub fn devices(&self) -> impl Iterator<Item = &D> {
+        self.st.parts.iter().map(|part| &part.dev)
+    }
+
+    /// What the root says of each part.
+    pub fn parts(&self) -> &[PartEntry] {
+        &self.parts
+    }
+
+    /// The identifiers of the partitions that [`Fs::open_parts`] was given and
+    /// that are no part of the pool: [`Fs::join`] may take them.
+    pub fn aside(&self) -> Vec<rings::PartId> {
+        self.aside.iter().map(|part| part.label.part).collect()
+    }
+
+    /// Gives back the device of one of them, before it is joined, or closed.
+    pub fn take_aside(&mut self, id: &rings::PartId) -> Option<D> {
+        let at = self.aside.iter().position(|part| part.label.part == *id)?;
+        Some(self.aside.remove(at).dev)
+    }
+
+    /// The first address of a part that joins now.
+    pub(crate) fn next_first(&self) -> u64 {
+        self.next_first
+    }
+
+    /// For a test: the fewest blocks of a partition that [`Fs::join`] takes.
+    #[doc(hidden)]
+    pub fn set_smallest_part(&mut self, blocks: u64) {
+        self.smallest_part = blocks;
+    }
+
+    /// The checkpoint that joins `part` (format note, 14.1, step 4). `table` is
+    /// the parts with it. Its blocks are free for this checkpoint already:
+    /// nothing counts before the root does, so a full pool can be joined.
+    pub(crate) fn add_part(&mut self, part: PartHere<D>, table: PartTable) -> Result<u64, Error> {
+        debug_assert!(!self.unsaved() && self.doubt.is_none(), "a joining with other changes");
+        self.run_change(|fs| {
+            fs.st.space.grow(part.geo.addresses())?;
+            fs.next_first = part.geo.next_first();
+            fs.parts = table;
+            fs.st.parts.push(part);
+            fs.pool_dirty = true;
+            fs.checkpoint_now()
+        })
     }
 
     /// The volume's name, as it was formatted with.
@@ -1078,14 +1220,15 @@ impl<D: BlockDevice> Fs<D> {
             pool: self.label.pool,
             sequence: self.seq,
             epoch: self.epoch,
-            blocks: self.st.geo.blocks,
-            data_blocks: self.st.geo.data_blocks(),
+            blocks: self.st.parts.iter().map(|part| part.geo.blocks).sum(),
+            data_blocks: self.st.data_blocks(),
             free_blocks: self.st.space.free_blocks + due,
             waiting_blocks: self.st.space.waiting_blocks - due,
             reserve_blocks: self.reserve(),
             read_only: self.read_only,
             rolled_back_from: self.rolled_back_from,
             unsure: self.unsure,
+            missing_part: self.missing_part,
             failed: self.failed,
             experimental: self.label.flags & FLAG_EXPERIMENTAL != 0,
             given_up_for_room: self.given_up_for_room,
@@ -1172,7 +1315,7 @@ impl<D: BlockDevice> Fs<D> {
     }
 
     pub(crate) fn reserve(&self) -> u64 {
-        (self.st.geo.data_blocks() / 64).max(64)
+        (self.st.data_blocks() / 64).max(64)
     }
 
     pub(crate) fn writable(&self) -> Result<(), Error> {
@@ -2121,31 +2264,26 @@ impl<D: BlockDevice> Fs<D> {
         self.run_change(|fs| {
             debug_assert!(fs.st.queue_is_empty(), "writes queued before the pool was taken over");
             fs.st.forget_run();
-            let fua = fs.st.dev.info().fua;
-            // The spare, and zeros in eight slots, in both rings. Counted
-            // first: if it fails, some of it may have been written.
-            fs.st.written.root_bytes += 18 * BLOCK as u64;
-            rings::take_over(&mut fs.here(), &record, &record.encode(), spare).map_err(Error::Device)?;
+            let fua = fs.st.parts.iter().all(|part| part.dev.info().fua);
+            // The spare, and zeros in eight slots, in both rings of each part.
+            // Counted first: if it fails, some of it may have been written.
+            fs.st.written.root_bytes += (18 * BLOCK * fs.st.parts.len()) as u64;
+            rings::take_over(&mut ringed(&mut fs.st.parts), &record,&record.encode(), spare).map_err(Error::Device)?;
             fs.st.written.flushes += if fua { 1 } else { 3 };
             fs.doubt = None;
             fs.durable(record.sequence)
         })
     }
 
-    /// The parts that are here, for the rings.
-    fn here(&mut self) -> [Part<'_, D>; 1] {
-        [Part { id: self.label.part, geometry: self.st.geo, dev: &mut self.st.dev }]
-    }
-
-    /// Writes a root to both rings. Everything that it names is on the medium.
+    /// Writes a root to both rings of every part. Everything that it names is on the medium.
     fn write_root(&mut self, record: &RootRecord) -> Result<(), Error> {
         self.st.forget_run();
         // Nothing is queued: the flush before emptied it.
         debug_assert!(self.st.queue_is_empty(), "writes queued behind the root records");
-        let fua = self.st.dev.info().fua;
-        rings::write_root(&mut self.here(), record, &record.encode()).map_err(Error::Device)?;
+        let fua = self.st.parts.iter().all(|part| part.dev.info().fua);
+        rings::write_root(&mut ringed(&mut self.st.parts), record, &record.encode()).map_err(Error::Device)?;
         self.st.written.flushes += u64::from(!fua);
-        self.st.written.root_bytes += 2 * BLOCK as u64;
+        self.st.written.root_bytes += (2 * BLOCK * self.st.parts.len()) as u64;
         self.st.written.checkpoints += 1;
         Ok(())
     }
@@ -2369,7 +2507,7 @@ impl<D: BlockDevice> Fs<D> {
         let mut held: BTreeSet<u64> = BTreeSet::new();
         // It aims for room to spare, in blocks and in runs, so that a pool
         // that lives at its limit does not come back here at every commit.
-        let spare = self.st.geo.data_blocks() / 16;
+        let spare = self.st.data_blocks() / 16;
         let blocks = needs.blocks + self.dirty_blocks + extra + spare;
         let roomy = Needs {
             blocks: needs.blocks,

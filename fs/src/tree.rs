@@ -922,7 +922,7 @@ mod tests {
 
     fn store(blocks: u64) -> Store<MemDevice> {
         let geo = Geometry::new(blocks).unwrap();
-        let mut st = Store::new(MemDevice::new(blocks), geo);
+        let mut st = Store::new(alloc::vec![crate::store::one_part(MemDevice::new(blocks), geo)]);
         st.space.release(geo.first, geo.data_blocks()).unwrap();
         st
     }
@@ -1045,6 +1045,6 @@ mod tests {
         }
         assert_eq!(tree.height(), 1);
         assert_eq!(tree.dirty_nodes(), 1);
-        assert_eq!(st.space.free_blocks + NODE_BLOCKS, st.geo.data_blocks());
+        assert_eq!(st.space.free_blocks + NODE_BLOCKS, st.data_blocks());
     }
 }
